@@ -30,14 +30,13 @@ static TablePoint table_point(const float* axis, int count, float x) {
     TablePoint p;
     if (x <= axis[0]) { p.lo = 0; p.u = 0.0f; return p; }
     if (x >= axis[count - 1]) { p.lo = count - 2; p.u = 1.0f; return p; }
-    for (int i = 0; i < count - 1; i++) {
-        if (x <= axis[i + 1]) {
-            p.lo = i;
-            p.u = (x - axis[i]) / (axis[i + 1] - axis[i]);
-            return p;
-        }
-    }
-    p.lo = count - 2; p.u = 1.0f;
+    /* axes are (nearly) uniform: jump to the expected cell, then correct locally - O(1) instead of a scan */
+    int lo = (int)((x - axis[0]) * ((float)(count - 1) / (axis[count - 1] - axis[0])));
+    if (lo > count - 2) lo = count - 2;
+    while (lo > 0 && x < axis[lo]) lo--;
+    while (lo < count - 2 && x > axis[lo + 1]) lo++;
+    p.lo = lo;
+    p.u = (x - axis[lo]) / (axis[lo + 1] - axis[lo]);
     return p;
 }
 

@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--init", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--total-steps", type=float, default=None)
+    ap.add_argument("--critic-warmup-iters", type=int, default=None)
     ap.add_argument("--minutes", type=float, default=None, help="stop after this wall-clock budget")
     a = ap.parse_args()
     c = load_config(a.config)
@@ -47,12 +48,12 @@ def main():
         ck = torch.load(a.init, map_location=dev)
         net.load_state_dict(ck["model"] if "model" in ck else ck)
         print("initialised from", a.init)
-    opt = torch.optim.Adam(net.parameters(), lr=float(c.get("lr", 1e-4)), eps=1e-5)
+    opt = torch.optim.Adam(net.parameters(), lr=float(c.get("lr", 1e-4)), eps=1e-5, fused=(dev.type == "cuda"))
     gamma, lam = float(c.get("gamma", 0.995)), float(c.get("gae_lambda", 0.95))
     clip, ent_c, vf_c = float(c.get("clip", 0.2)), float(c.get("ent_coef", 0.002)), float(c.get("vf_coef", 0.5))
     epochs, n_mb = int(c.get("epochs", 3)), int(c.get("minibatches", 4))
     bc0, bc_iters = float(c.get("bc_coef", 0.3)), int(c.get("bc_decay_iters", 150))
-    warm = int(c.get("critic_warmup_iters", 6))
+    warm = int(a.critic_warmup_iters if a.critic_warmup_iters is not None else c.get("critic_warmup_iters", 10))
     up_thresh = float(c.get("advance_success", 0.8))
     curriculum_min = int(c.get("curriculum_min_episodes", 200))
     mode_window = int(c.get("curriculum_mode_window", curriculum_min))
@@ -192,16 +193,18 @@ def main():
                 A = adv[:, mb]
                 A = (A - A.mean()) / (A.std() + 1e-8)
                 with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                    logits, v, _ = net.unroll(obs_b[:, mb], h0[mb], dprev_b[:, mb], priv_b[:, mb] if dev_priv else None)
+                    logits, v, _ = net.unroll(obs_b[:, mb], h0[mb], dprev_b[:, mb], priv_b[:, mb] if dev_priv else None,
+                                              detach_value=not pg_on)
                     nlp, ent = evaluate_actions(logits, act_b[:, mb])
                     ratio = (nlp - logp_b[:, mb]).exp()
                     pg = -torch.min(ratio * A, ratio.clamp(1 - clip, 1 + clip) * A).mean()
                     vl = 0.5 * (v - ret[:, mb]).pow(2).mean()
-                    loss = vf_c * vl - ent_c * ent.mean()
-                    if pg_on:
-                        loss = loss + pg
-                    if bc_coef > 0:
-                        loss = loss + bc_coef * bc_loss(logits, teach_b[:, mb])
+                    if pg_on:       # actor learns only after the critic has been warmed up on the frozen BC policy
+                        loss = vf_c * vl - ent_c * ent.mean() + pg
+                        if bc_coef > 0:
+                            loss = loss + bc_coef * bc_loss(logits, teach_b[:, mb])
+                    else:           # critic warm-up: value head only, trunk/actor untouched (value reads detached features)
+                        loss = vf_c * vl
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)

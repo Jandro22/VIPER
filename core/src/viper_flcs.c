@@ -43,6 +43,7 @@ void viper_flcs_prime(JetState* j) {
     /* Solve the tabulated zero-rate pitching moment for a bumpless trim. */
     float de_trim = trim_elevator(j->alpha, j->qbar, j->rho);
     j->flcs_integ = -de_trim;
+    j->flcs_cache_age = 0;
     j->de_cmd = de_trim;
     j->de = j->de_cmd;
     j->r_wash = j->rb.omega.z;
@@ -55,6 +56,7 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
     if (ground != j->flcs_ground_mode) {            /* bumpless transfer */
         j->flcs_integ = -j->de_cmd;
         j->flcs_ground_mode = (uint8_t)ground;
+        j->flcs_cache_age = 0;
     }
     float s = sched(j->qbar);
     float de;
@@ -64,12 +66,20 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
         float nzmax = fminf(w->preset.max_g, 14.0f);
         float nz_cmd = vclampf(c->pitch, F16_NZ_MIN, nzmax);
         /* AoA limiter: never command more Nz than the limit alpha can generate */
-        float W = j->mass * VIPER_G0;
-        float nz_hi = j->qbar * F16_S * viper_aero_cl_at(F16_ALPHA_LIM, j->qbar, j->rho) / W;
-        float nz_lo = j->qbar * F16_S * viper_aero_cl_at(-12.0f * DEG2RAD, j->qbar, j->rho) / W;
+        /* The AoA/Nz envelope and the tabulated trim elevator vary slowly: refresh them at 25 Hz, not 100 Hz
+           (each refresh costs ~14 tabulated-aero evaluations). */
+        if (j->flcs_cache_age == 0 || j->flcs_cache_age >= 4 || ground != j->flcs_ground_mode) {
+            float W = j->mass * VIPER_G0;
+            j->flcs_nz_hi = j->qbar * F16_S * viper_aero_cl_at(F16_ALPHA_LIM, j->qbar, j->rho) / W;
+            j->flcs_nz_lo = j->qbar * F16_S * viper_aero_cl_at(-12.0f * DEG2RAD, j->qbar, j->rho) / W;
+            j->flcs_de_trim = trim_elevator(j->alpha, j->qbar, j->rho);
+            j->flcs_cache_age = 0;
+        }
+        j->flcs_cache_age++;
+        float nz_hi = j->flcs_nz_hi, nz_lo = j->flcs_nz_lo;
         nz_cmd = vclampf(nz_cmd, fminf(nz_lo, 0.0f), fmaxf(nz_hi, 0.0f));
         float err = nz_cmd - j->nz;
-        float de_trim = trim_elevator(j->alpha, j->qbar, j->rho);
+        float de_trim = j->flcs_de_trim;
         de = de_trim - (K_NZ * s * err + j->flcs_integ) + K_Q * s * q;
         /* The measured AoA guard unloads before the high-alpha tables enter
            their post-stall region; the normal-G loop remains the primary command. */

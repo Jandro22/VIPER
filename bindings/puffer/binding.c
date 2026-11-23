@@ -406,6 +406,14 @@ static PyObject* py_set_red_actions(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+static PyObject* py_last_crash(PyObject* self, PyObject* args) {
+    PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    PyObject* l = PyList_New(v->n_envs);
+    for (int i = 0; i < v->n_envs; i++) PyList_SET_ITEM(l, i, Py_BuildValue("(iff)", v->envs[i].log.last_crash, v->envs[i].log.last_x, v->envs[i].log.last_agl));
+    return l;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -430,6 +438,7 @@ static PyMethodDef methods[] = {
     { "set_red_envs", py_set_red_envs, METH_VARARGS, "set_red_envs(handle,mask,profiles)" },
     { "red_obs", py_red_obs, METH_VARARGS, "red_obs(handle,out,valid)" },
     { "set_red_actions", py_set_red_actions, METH_VARARGS, "set_red_actions(handle,act)" },
+    { "last_crash", py_last_crash, METH_VARARGS, "last_crash(handle)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }

@@ -6,6 +6,9 @@
 #include "viper_dynamics.h"
 
 #define DEG2RAD 0.017453293f
+#ifndef VIPER_INTEGRATOR
+#define VIPER_INTEGRATOR 2
+#endif
 
 typedef union { ViperRB s; float a[13]; } RBU;
 
@@ -171,11 +174,17 @@ void viper_jet_step(JetState* j, const ViperCmd* cmd, const ViperWorld* w, float
     uint8_t was_wow = j->wow;
     Derived d1;
     deriv(&x0, &c, &k1, &d1);
+#if VIPER_INTEGRATOR == 4
     axpy(&tmp, &x0, &k1, 0.5f * dt);  deriv(&tmp, &c, &k2, 0);
     axpy(&tmp, &x0, &k2, 0.5f * dt);  deriv(&tmp, &c, &k3, 0);
     axpy(&tmp, &x0, &k3, dt);         deriv(&tmp, &c, &k4, 0);
     for (int i = 0; i < 13; i++)
         x0.a[i] += dt * (k1.a[i] + 2.0f * k2.a[i] + 2.0f * k3.a[i] + k4.a[i]) * (1.0f / 6.0f);
+#else   /* midpoint (RK2): half the aero/gear evaluations; the 100 Hz tick is far below the airframe's fastest mode */
+    (void)k3; (void)k4;
+    axpy(&tmp, &x0, &k1, 0.5f * dt);  deriv(&tmp, &c, &k2, 0);
+    for (int i = 0; i < 13; i++) x0.a[i] += dt * k2.a[i];
+#endif
     x0.s.q = qnormalize(x0.s.q);
     j->rb = x0.s;
 

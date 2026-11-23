@@ -15,7 +15,7 @@ from common import ViperVecEnv, ACT_BINS, ViperNet, device, evaluate, print_eval
 from models.entity_attention import bc_loss, split_logits, sample_actions, OWN_DIM
 
 
-def collect(env, steps, rng, p_shift=0.25, p_random=0.02, student=None, student_prob=0.0, dev=None):
+def collect(env, steps, rng, p_shift=0.25, p_random=0.02, student=None, student_prob=0.0, dev=None, levels=None):
     N = env.total_agents
     amp_enabled = dev is not None and dev.type == "cuda" and torch.cuda.is_bf16_supported()
     obs = np.empty((steps, N, env.observations.shape[1]), dtype=np.float16)
@@ -26,6 +26,8 @@ def collect(env, steps, rng, p_shift=0.25, p_random=0.02, student=None, student_
     h = student.initial_state(N, dev) if student is not None and student_prob > 0.0 else None
     use_student = rng.random(N) < student_prob if h is not None else None
     for t in range(steps):
+        if levels and t % 100 == 0:                  # mix curriculum levels (final length / traffic) across the dataset
+            env.set_curriculum(int(rng.choice(levels)))
         teacher = env.teacher_actions()
         obs[t] = env.observations
         lab[t] = teacher
@@ -71,6 +73,7 @@ def main():
     ap.add_argument("--low-alt-weight", type=float, default=4.0,
                     help="BC loss multiplier for landing states below 150 m AGL")
     ap.add_argument("--out", default=os.path.join(ROOT, "train", "checkpoints", "bc.pt"))
+    ap.add_argument("--levels", default="", help="comma list of curriculum levels to mix during collection, e.g. 0,1,2,3")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
 
@@ -87,7 +90,8 @@ def main():
         print("initialized from", a.init)
     net.eval()
     obs, lab, don = collect(env, steps, rng, p_shift=a.p_shift, p_random=a.p_random,
-                            student=net if a.student_prob > 0.0 else None, student_prob=a.student_prob, dev=dev)
+                            student=net if a.student_prob > 0.0 else None, student_prob=a.student_prob, dev=dev,
+                            levels=[int(x) for x in a.levels.split(',') if x])
     env.close()
     print(f"collected {steps * a.envs:,} transitions in {time.time() - t0:.0f}s "
           f"({don.sum()} episode ends); obs {obs.nbytes / 1e9:.2f} GB")

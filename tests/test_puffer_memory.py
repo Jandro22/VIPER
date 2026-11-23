@@ -177,13 +177,15 @@ def test_speed():
     rng = np.random.default_rng(0)
     env = ViperVecEnv(512, 1, "mixed", 3, seed=1, num_threads=None)
     env.reset()
-    acts = rand_actions(rng, env.total_agents)
-    for _ in range(20):
-        env.step(acts)
+    pool = [rand_actions(rng, env.total_agents) for _ in range(32)]   # actions pre-generated: measure the bridge, not numpy RNG
+    for k in range(20):
+        env.step(pool[k % 32])
     steps = 0
     t0 = time.perf_counter()
+    k = 0
     while time.perf_counter() - t0 < 4.0:
-        env.step(rand_actions(rng, env.total_agents))
+        env.step(pool[k % 32])
+        k += 1
         steps += env.total_agents
     sps = steps / (time.perf_counter() - t0)
     check(sps > 200_000, f"{sps:,.0f} agent-steps/s with {os.cpu_count()} cpus (gate 200k)")

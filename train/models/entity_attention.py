@@ -1,4 +1,4 @@
-"""entity_attention.py - Set-attention entity encoder + GRU actor with an asymmetric (CTDE) critic.
+"""entity_attention.py - Gated-DeepSets entity encoder + GRU actor with an asymmetric (CTDE) critic.
 
 obs layout (289) = ownship/airspace 49 | commander intent 16 | 16 entity slots x 14 (slot[0] = valid mask)
 Actor : entity encoder -> fusion MLP -> GRUCell(128) -> 7 factorised categorical heads (11,11,7,5,2,5,4)
@@ -23,31 +23,25 @@ N_LOGITS = sum(ACT_BINS)                 # 45
 
 
 class EntityEncoder(nn.Module):
-    """Shared per-entity MLP (14->64) + 2-head self-attention + ownship-queried 2-head pooling -> 128-d context.
-    A learned null token is always attendable so a fully-masked battlefield never produces NaNs."""
+    """Gated DeepSets pooling: shared per-entity MLP (14->64->64), then masked mean and masked max pooling over the
+    16 slots -> 128-d context. Permutation invariant, handles any number of valid entities (including zero, which
+    yields an all-zero context), and costs a handful of kernels instead of two attention blocks."""
 
-    def __init__(self, d=64, heads=2, ctx=128):
+    def __init__(self, d=64, ctx=128):
         super().__init__()
         self.mlp = nn.Sequential(nn.Linear(SLOT_DIM, d), nn.SiLU(), nn.Linear(d, d), nn.SiLU())
-        self.null = nn.Parameter(torch.zeros(1, 1, d))
-        self.self_attn = nn.MultiheadAttention(d, heads, batch_first=True)
-        self.ln1 = nn.LayerNorm(d)
-        self.query = nn.Linear(HEAD_DIM, d)
-        self.pool = nn.MultiheadAttention(d, heads, batch_first=True)
-        self.out = nn.Sequential(nn.Linear(d, ctx), nn.SiLU())
+        self.gate = nn.Linear(HEAD_DIM, d)               # ownship-conditioned gate on entity features
+        self.out = nn.Sequential(nn.Linear(2 * d, ctx), nn.SiLU())
 
     def forward(self, head, slots):
-        # head [B,60]  slots [B,16,14]
-        valid = slots[..., 0] > 0.5                                   # [B,16]
-        e = self.mlp(slots) * valid.unsqueeze(-1)                     # padded slots -> 0
-        B = e.shape[0]
-        tok = torch.cat([self.null.expand(B, -1, -1), e], dim=1)      # [B,17,d]
-        pad = torch.cat([torch.zeros(B, 1, dtype=torch.bool, device=e.device), ~valid], dim=1)   # True = ignore
-        a, _ = self.self_attn(tok, tok, tok, key_padding_mask=pad, need_weights=False)
-        tok = self.ln1(tok + a)
-        q = self.query(head).unsqueeze(1)
-        p, _ = self.pool(q, tok, tok, key_padding_mask=pad, need_weights=False)
-        return self.out(p.squeeze(1))
+        valid = (slots[..., 0] > 0.5).unsqueeze(-1)                    # [B,16,1]
+        e = self.mlp(slots) * torch.sigmoid(self.gate(head)).unsqueeze(1)
+        vf = valid.to(e.dtype)
+        n = vf.sum(1).clamp(min=1.0)
+        mean = (e * vf).sum(1) / n
+        mx = e.masked_fill(~valid, -1e4).max(1).values
+        mx = mx * (valid.any(1)).to(e.dtype)                           # no valid entity -> 0
+        return self.out(torch.cat([mean, mx], dim=-1))
 
 
 class ViperNet(nn.Module):
@@ -94,41 +88,41 @@ class ViperNet(nn.Module):
             priv = h.new_zeros(h.shape[0], PRIV_DIM)
         return self.critic(torch.cat([h, self.priv(priv)], dim=-1)).squeeze(-1)
 
-    def unroll(self, obs, h0, done_prev, priv=None):
-        """obs [T,B,289]; h0 [B,128]; done_prev [T,B] = 1 if the episode ended at t-1 (reset h before step t).
-        Returns logits [T,B,45], values [T,B], h_T."""
+    def unroll(self, obs, h0, done_prev, priv=None, detach_value=False):
+        """obs [T,B,289]; h0 [B,128]; done_prev [T,B] = 1 if the episode ended at t-1 (hidden reset before step t).
+        Exact reset semantics with ONE fused cuDNN GRU call: each env's time axis is cut at its resets into
+        segments, segments are padded into [Lmax,S,*], run in parallel, and scattered back (all index math is
+        vectorised numpy - no per-segment Python loop)."""
         T, B = obs.shape[:2]
-        z = self.features(obs)                                   # batched encoder over T*B
-        # Split each environment at episode resets, then pack the variable
-        # contiguous runs into one fused cuDNN GRU call. This preserves exact
-        # reset semantics without a Python GRUCell call at every time step.
-        reset_np = done_prev.detach().to("cpu").bool().numpy()
-        segments = []
-        for b in range(B):
-            start = 0
-            for t in np.flatnonzero(reset_np[:, b]):
-                t = int(t)
-                if t > start:
-                    segments.append((b, start, t))
-                start = t
-            if start < T:
-                segments.append((b, start, T))
-        seqs = [z[s:e, b] for b, s, e in segments]
-        h_init = torch.stack([
-            h0[b] * (0.0 if (s > 0 or reset_np[0, b]) else 1.0)
-            for b, s, _ in segments
-        ], dim=0).to(z.dtype).unsqueeze(0)
-        packed = pack_sequence(seqs, enforce_sorted=False)
-        packed_out, h_last = self.gru_seq(packed, h_init)
-        packed_H, _ = pad_packed_sequence(packed_out)
-        H = z.new_zeros(T, B, self.hidden)
-        h_T = z.new_zeros(B, self.hidden)
-        for i, (b, s, e) in enumerate(segments):
-            H[s:e, b] = packed_H[:e - s, i]
-            if e == T:
-                h_T[b] = h_last[0, i]
+        z = self.features(obs)                                       # [T,B,256]
+        reset = done_prev.detach().bool().cpu().numpy()              # [T,B]
+        starts = reset.copy(); starts[0, :] = True
+        cnt = np.cumsum(starts, axis=0) - 1
+        n_seg = cnt[-1] + 1
+        offs = np.concatenate([[0], np.cumsum(n_seg)[:-1]]).astype(np.int64)
+        sid = cnt + offs[None, :]
+        S = int(n_seg.sum())
+        t_idx = np.broadcast_to(np.arange(T)[:, None], (T, B))
+        start_t = np.zeros(S, dtype=np.int64)
+        start_t[sid[starts]] = t_idx[starts]
+        pos = t_idx - start_t[sid]
+        Lmax = int(pos.max()) + 1
+        keep = np.zeros(S, dtype=np.float32)
+        keep[offs] = (~reset[0]).astype(np.float32)                  # only the first segment of an env continues from h0
+        env_of_seg = np.repeat(np.arange(B), n_seg)
+        dev = z.device
+        sid_t = torch.from_numpy(sid).to(dev, non_blocking=True)
+        pos_t = torch.from_numpy(np.ascontiguousarray(pos)).to(dev, non_blocking=True)
+        P = z.new_zeros(Lmax, S, z.shape[-1])
+        P[pos_t, sid_t] = z
+        h_init = (h0[torch.from_numpy(env_of_seg).to(dev)] * torch.from_numpy(keep).to(dev).unsqueeze(-1)).to(z.dtype)
+        out, _ = self.gru_seq(P, h_init.unsqueeze(0).contiguous())
+        H = out[pos_t, sid_t]                                        # [T,B,128]
+        h_T = H[-1]
         logits = self.actor(H)
-        v = self.critic(torch.cat([H, self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))], dim=-1)).squeeze(-1)
+        Hc = H.detach() if detach_value else H
+        pv = self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))
+        v = self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1)
         return logits, v, h_T
 
     def initial_state(self, batch, device):
@@ -151,23 +145,48 @@ def split_logits(logits):
     return torch.split(logits, ACT_BINS, dim=-1)
 
 
+_PAD_IDX = {}
+
+
+def _pad_index(device):
+    """[7,11] gather index + validity mask turning 7 ragged branches into one padded [B,7,11] tensor."""
+    if device not in _PAD_IDX:
+        idx = torch.zeros(len(ACT_BINS), max(ACT_BINS), dtype=torch.long)
+        ok = torch.zeros(len(ACT_BINS), max(ACT_BINS), dtype=torch.bool)
+        o = 0
+        for i, n in enumerate(ACT_BINS):
+            idx[i, :n] = torch.arange(o, o + n); ok[i, :n] = True; o += n
+        _PAD_IDX[device] = (idx.to(device), ok.to(device))
+    return _PAD_IDX[device]
+
+
+for _d in ([torch.device('cpu')] + ([torch.device('cuda', torch.cuda.current_device())] if torch.cuda.is_available() else [])):
+    _pad_index(_d)      # build outside inference_mode so training can reuse the cached tensors
+
+
+def padded_logp(logits):
+    idx, ok = _pad_index(logits.device)
+    pad = logits[..., idx].float().masked_fill(~ok, -1e4)         # [...,7,11]
+    return torch.log_softmax(pad, dim=-1)
+
+
 def sample_actions(logits, deterministic=False):
-    acts, logp, ent = [], 0.0, 0.0
-    for l in split_logits(logits):
-        lp = F.log_softmax(l.float(), dim=-1)
-        a = lp.argmax(-1) if deterministic else torch.multinomial(lp.exp().reshape(-1, l.shape[-1]), 1).reshape(lp.shape[:-1])
-        acts.append(a)
-        logp = logp + lp.gather(-1, a.unsqueeze(-1)).squeeze(-1)
-        ent = ent - (lp.exp() * lp).sum(-1)
-    return torch.stack(acts, dim=-1), logp, ent
+    """All 7 branches in a handful of kernels: padded log-softmax + Gumbel-max."""
+    lp = padded_logp(logits)
+    if deterministic:
+        a = lp.argmax(-1)
+    else:
+        u = torch.rand_like(lp).clamp_(1e-9, 1.0)
+        a = (lp - torch.log(-torch.log(u))).argmax(-1)
+    logp = lp.gather(-1, a.unsqueeze(-1)).squeeze(-1).sum(-1)
+    ent = -(lp.exp() * lp).sum(-1).sum(-1)
+    return a, logp, ent
 
 
 def evaluate_actions(logits, actions):
-    logp, ent = 0.0, 0.0
-    for i, l in enumerate(split_logits(logits)):
-        lp = F.log_softmax(l.float(), dim=-1)
-        logp = logp + lp.gather(-1, actions[..., i].long().unsqueeze(-1)).squeeze(-1)
-        ent = ent - (lp.exp() * lp).sum(-1)
+    lp = padded_logp(logits)
+    logp = lp.gather(-1, actions.long().unsqueeze(-1)).squeeze(-1).sum(-1)
+    ent = -(lp.exp() * lp).sum(-1).sum(-1)
     return logp, ent
 
 

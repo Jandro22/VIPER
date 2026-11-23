@@ -16,10 +16,10 @@ gae_lambda: 0.95
 clip: 0.2
 ent_coef: 0.002
 vf_coef: 0.5
-epochs: 3
-minibatches: 4
+epochs: 2
+minibatches: 2
 bc_coef: 0.3
 bc_decay_iters: 150
-critic_warmup_iters: 6
+critic_warmup_iters: 10
 use_privileged: true
 seed: 1

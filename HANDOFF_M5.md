@@ -1,3 +1,15 @@
+# UPDATE (end of session 2): performance pass DONE, training not re-run
+| Item | Before | After |
+|---|---|---|
+| `viper_jet_step` | 1671 ns/tick | 662 ns/tick (FLCS trim/limit schedule cached at 25 Hz: 826->222 ns; RK2 midpoint instead of RK4, `VIPER_INTEGRATOR=4` restores RK4) |
+| C `test_sps_benchmark` (16 thr) | 181k | 552-624k random, 709k autopilot (gate 500k PASS) |
+| `test_puffer_memory.py` throughput | 166k FAIL | 389k PASS (test now pre-generates actions) |
+| PPO end-to-end | 21k SPS | 94k SPS: env 69 ms / rollout_infer 193 ms / ppo_update 65 ms per 32k-transition iteration |
+| ONNX CPU latency | 0.25 ms | 0.12 ms (parity 9e-7) |
+PPO speedups: new vectorised reset-exact `unroll` (single fused cuDNN GRU over padded segments; the old per-segment Python loop was ~1 s/iter), Gated-DeepSets entity encoder (mean+max pooling, replaces attention; 331k params), padded-Gumbel sampling for the 7 branches, fused Adam, epochs 2 / minibatches 2, **critic warm-up that freezes the actor (value reads detached features, no BC/entropy/policy loss) for `critic_warmup_iters: 10`**. torch.compile/CUDA graphs not used.
+**All earlier checkpoints are invalid** (architecture changed; also RK2 dynamics) - retrain BC first.
+Landing finding: `bc_mix.pt` (BC on levels 0,1,2,3 mixed, old attention net) landed 100% at levels 0-2 (final 1800/2400/4000 m) but 0% at level 3+ (6500 m final): compounding speed/throttle error on the long final. Try `bc_pretrain.py --levels 0,1,2,3 --student-prob 0.5` DAgger rounds on the new net, then Stage 1 PPO (critic warm-up now protects the BC policy). Stage 1-3 and the M4 gate at levels >= 3 remain TO DO.
+
 # VIPER handoff - end of session 2 (supersedes HANDOFF.md where they differ)
 
 **Bottom line: all code for phases 1-6 exists and its plumbing is verified, but the TRAINING gates for M4 (with traffic), Stage 2 and Stage 3 are NOT met.** No Stage 2/3 policy was trained; only smoke runs.
@@ -20,9 +32,10 @@
 | Godot GDExtension | Skeleton only (`bindings/godot/*`), NOT compiled (no godot-cpp/onnxruntime SDK here). Headers compile as C++. |
 | Own renderer | `tools/acmi_to_html.py` writes a standalone HTML replay (chase-camera wireframe + top-down map). Written but NOT visually verified. |
 
-## Landing-with-traffic mystery (highest priority next)
-Facts: students crash 100% of landings whenever `curriculum_level >= 2` (traffic planes spawn: `nt = level/2`), regardless of whether trained on level 0 or 3 data, and also when BC is trained on level-3 data and evaluated at level 0 (so it is not just distribution shift). Teacher succeeds. Trace of a level-3 student (`python train/trace_landing.py <ckpt> 3`) shows it drifting on throttle/roll from ~100 m AGL (teacher says throttle mil, student idle) then diverging laterally. `ATC_GO_AROUND` is set by `viper_atc_update` but the autopilot ignores it (obs one-hot flips only). Ideas not yet tried: ablate traffic slots / ATC one-hot from obs in BC; check `viper_separation_check` collisions (traffic is spawned on the pattern legs that cross the final); DAgger/student-prob collection; weighting throttle branch in critical-landing windows; check whether level-3 BC data contains many go-around-labelled states.
-Also: the intent speed feature was changed to airspeed error ((des_speed - V)/60) in `viper_env.c` (q[11]); it did not fix landing but is kept.
+## Landing-with-traffic: ROOT CAUSE FOUND (session 2, late)
+It was NOT traffic and NOT the entity encoder. Ablations on `bc_l0b.pt` at level 2: zeroing all entity slots -> still 0/100 landings; forcing the ATC one-hot to CLEARED_LAND -> still 0/100. A per-episode crash trace (new binding `last_crash`) showed the episodes end at x ~ -1000 m with no crash reason: the "off-runway" rule in `viper_env.c` (wheels down at al < -50 m) - i.e. the student touches down ~1 km SHORT. `gen_traffic_ops` (viper_scenarios.c:43) makes the landing spawn distance depend on the curriculum level: final = 1800 m (L0), 2400 m (L1), 4000 m (L2), 6500 m (L3+). So level >= 2 simply means a long final; the student (trained on 1800 m finals, or imprecise on 6500 m) cannot hold 78 m/s / the 3 deg path for 60+ s and undershoots (throttle left at idle near 100 m AGL while the teacher applies power: compounding error). Traffic planes were a red herring (they only spawn at the same levels).
+Note: the earlier BC runs bc_l3/bc_l3b/bc_l0b were trained with a STALE extension build (the first rebuild after the `q[11]` airspeed-error change silently failed because a python process held the .pyd), so the high-resolution airspeed-error feature has NOT been tested yet. A new BC (`bc_mix.pt`, levels 0,1,2,3 mixed, fresh extension) was launched at the end of the session - see `train/runs/bc_mix.log`.
+Other useful facts: eval with `python train/ablate_slots.py <ckpt> <level> none|noslots|atcland`; `trace_landing.py`.
 
 ## Mid-episode commander intent + datalink (C, done)
 `SCEN_MIXED` sets `intent_shifts`: every 25-60 s intents are re-issued (ROE toggle, aggressiveness, mode among ENGAGE_AIR/ESCORT/SEAD/CAS/RTB with new waypoint). Reward: dense compliance potential for RTB/ESCORT, -0.1 for weapon release under WEAPONS_TIGHT, RTB success within 4 km of the final-approach point. Datalink latency: teammates' tracks delayed two 10 Hz frames (0.2 s). Teacher success (100 eps, level 0): traffic 100, BVR 51, WVR 64, SEAD 70, CAS 99.
