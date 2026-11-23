@@ -152,7 +152,7 @@ def main():
                     final_h = h.index_select(0, trunc_rows)
                     _, final_h = net.step(final_obs, final_h)
                     final_priv = torch.from_numpy(env.final_privileged[trunc_np]).to(dev) if dev_priv else None
-                    trunc_next_val_b[t, trunc_rows] = net.value(final_h, final_priv)
+                    trunc_next_val_b[t, trunc_rows] = net.value(final_h, final_priv).float()
                     rollout_infer_s += time.perf_counter() - t_infer
                 for row in np.flatnonzero(done_np):
                     succeeded = bool(te[row] and r[row] > 0.5)

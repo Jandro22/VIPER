@@ -84,8 +84,10 @@ static float wrap_pi(float a) { while (a > 3.14159265f) a -= 6.2831853f; while (
 
 static void speed_throttle(AgentState* a, const JetState* j, float vcmd, ViperCmd* c) {
     float ev = vcmd - j->V;
-    a->ap_i = vclampf(a->ap_i + 0.0008f * ev, 0.0f, 1.0f);
-    c->throttle = vclampf(a->ap_i + 0.03f * ev, 0.0f, 1.0f);
+    /* Memoryless (feed-forward + proportional) so the teacher is a pure function of what the student observes:
+       a hidden integrator makes BC labels ambiguous on long approaches. */
+    (void)a;
+    c->throttle = vclampf(0.35f + 0.06f * ev, 0.0f, 1.0f);
     c->ab = (ev > 40.0f) ? 1.0f : 0.0f;
     if (c->ab > 0.0f) c->throttle = 1.0f;
 }

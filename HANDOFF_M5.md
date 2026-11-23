@@ -1,3 +1,15 @@
+# UPDATE 3 (end of session 2): Stage 1 retrained on the new net - level 2 PASS, level 3+ NOT yet
+- Level-3 "1 km short" diagnosis (`train/diag_land.py`): terminal (NOT max_ticks timeout), crash reason 2 (hard sink) / hull at x ~ -500..-900 m, V ~ 65-70 m/s (9-13 m/s slow), 0.5 below glideslope. Cause = compounding speed/pitch error of the BC student over the 60-90 s final, not an obs clamp or timeout. The teacher's speed hold used a hidden integrator (`ap_i`); it is now memoryless (`throttle = 0.35 + 0.06*speed_err`) so BC labels are a function of the observation. Teacher landing still 100% at levels 0/3/6.
+- BC alone (`bc_v2.pt`, levels 0-3 mixed, DeepSets net): landing 100% at levels 0-1, 0% at levels 2-3 (rolls off the runway end at level 2, sinks short at level 3). BC takes ~8 min.
+- PPO collapsed twice when the BC anchor decayed (entropy 0.5 -> 2.9, success -> 0). FIX that works: keep the BC anchor permanently (`bc_coef: 0.5`, `bc_decay_iters: 100000`), `lr: 4e-5`, `ent_coef: 3e-4`, critic warm-up 10 its. Config is now in `train/configs/stage1_flight_traffic.yaml`.
+- Results (deterministic, 400 eps, `evaluate()`), checkpoint `train/checkpoints/stage1_v2c.pt` (100M steps, 18 min, ~95-100k SPS):
+  level 2: takeoff 99.5% / landing 100% (M4 gate MET at level 2, 1 traffic plane present);
+  level 3: takeoff 99.6% / landing 18.5%; level 4: 97.6% / 38.6%.
+  `stage1_v2d.pt` (+~90M steps at level 3): level 3 landing 25.8% (86 timeouts, 26 crashes), level 4 43.2%. Still climbing slowly; M4 gate at level >= 3 NOT met.
+- Fixed: truncation-bootstrap dtype crash (`.float()`) that killed a 16-min run.
+- NOT done: Stage 2A/2B, distillation (`train/distill.py` does not exist), Stage 3, final ONNX export of a trained policy. The acmi spot-check at level 2 recorded only 2 episodes (1 PASS; the other ended early in the recorder - recorder/analyzer edge case, not re-investigated).
+- Suggested next: (1) continue Stage 1 at level 3 (30-60 min more, or add DAgger rounds with `--levels 3,4 --student-prob 0.5` on the v2 net); investigate the level-3 timeouts (policy flies but never touches down - likely go-arounds/porpoising); (2) then Stage 2 with the same persistent-BC-anchor recipe; (3) write distill.py.
+
 # UPDATE (end of session 2): performance pass DONE, training not re-run
 | Item | Before | After |
 |---|---|---|
