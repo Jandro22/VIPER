@@ -1,0 +1,13 @@
+build/
+*.obj
+*.exe
+*.acmi
+*.pyd
+*.pdb
+*.exp
+*.lib
+__pycache__/
+bindings/puffer/build/
+train/checkpoints/
+train/acmi/
+train/runs/

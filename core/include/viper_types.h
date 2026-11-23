@@ -1,0 +1,231 @@
+/* viper_types.h - cache-aligned POD structs, constants, enums for libviper.
+ * Pure C99, zero external dependencies. Frame: NED inertial, body X nose / Y right / Z belly. */
+#ifndef VIPER_TYPES_H
+#define VIPER_TYPES_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#if defined(_MSC_VER)
+#define VIPER_ALIGN_PRE  __declspec(align(64))
+#define VIPER_ALIGN_POST
+#else
+#define VIPER_ALIGN_PRE
+#define VIPER_ALIGN_POST __attribute__((aligned(64)))
+#endif
+
+/* ---- capacities (fixed arenas, zero malloc in step/reset) ---- */
+#define VIPER_MAX_JETS     8
+#define VIPER_MAX_MISSILES 24
+#define VIPER_MAX_SAMS     6
+#define VIPER_MAX_GROUND   16
+#define VIPER_MAX_TRAFFIC  8
+
+/* ---- timing ---- */
+#define VIPER_PHYS_DT      0.01f   /* 100 Hz physics + FLCS */
+#define VIPER_SUBSTEPS     10      /* physics ticks per 10 Hz AI decision */
+#define VIPER_AI_DT        0.1f
+
+/* ---- F-16 constants (Stevens & Lewis / NASA TP-1538 class) ---- */
+#define VIPER_G0           9.80665f
+#define F16_S              27.87f      /* wing area m^2 */
+#define F16_B              9.144f      /* span m */
+#define F16_CBAR           3.45f       /* MAC m */
+#define F16_AR             (F16_B * F16_B / F16_S)
+#define F16_IXX            12875.0f
+#define F16_IYY            75674.0f
+#define F16_IZZ            85552.0f
+#define F16_IXZ            1331.0f
+#define F16_M_NOMINAL      9295.0f     /* nominal combat mass; inertias scale with mass/this */
+#define F16_M_EMPTY        6000.0f     /* airframe + pilot + oil */
+#define F16_FUEL_INIT      2300.0f
+#define F16_STORES_INIT    995.0f
+#define F16_T_MIL_SL       76000.0f    /* N, dry */
+#define F16_T_AB_SL        129000.0f   /* N, wet */
+#define F16_ALPHA_LIM      (25.0f * 0.017453293f)
+#define F16_NZ_MIN         (-3.0f)
+#define F16_NZ_MAX         9.0f
+#define F16_DE_MAX         (25.0f * 0.017453293f)
+#define F16_DA_MAX         (21.5f * 0.017453293f)
+#define F16_DR_MAX         (30.0f * 0.017453293f)
+
+/* ---- landing gear (body frame, m) ---- */
+#define GEAR_NOSE   0
+#define GEAR_LMAIN  1
+#define GEAR_RMAIN  2
+#define GEAR_N      3
+#define GEAR_DEPLOYED_THRESH 0.95f
+#define GEAR_SINK_LIMIT     4.5f       /* m/s, structural collapse above this */
+#define GEAR_LATERAL_LIMIT  150000.0f  /* N per wheel */
+#define GEAR_DEPLOY_MAX_SPEED 154.3f   /* 300 kt */
+#define NWS_MAX_ANGLE       (32.0f * 0.017453293f)
+
+/* ---- math primitives ---- */
+typedef struct { float x, y, z; } Vec3;
+typedef struct { float w, x, y, z; } Quat;
+
+/* Rigid-body state integrated by RK4 (13 contiguous floats). */
+typedef struct {
+    Vec3 pos;     /* NED m (z down; altitude = -z + ground datum) */
+    Vec3 vel;     /* NED m/s */
+    Quat q;       /* body -> NED */
+    Vec3 omega;   /* body rates p,q,r rad/s */
+} ViperRB;
+
+/* ---- physics preset (arcade / ace-combat tuning, same brain) ---- */
+typedef struct {
+    float max_g;        /* default 9 */
+    float thrust_mult;  /* default 1 */
+    float drag_mult;    /* default 1 */
+    float ammo_mult;    /* default 1 */
+} ViperPhysicsPreset;
+
+/* ---- world environment shared across jets (read-only during step) ---- */
+typedef struct {
+    float ground_elev;      /* flat-ground MSL elevation (m) when no heightmap */
+    const float* heightmap; /* optional hm_n x hm_n grid, row = x (north), col = y (east) */
+    int   hm_n;
+    float hm_cell, hm_x0, hm_y0;
+    Vec3  wind_ned;         /* m/s */
+    ViperPhysicsPreset preset;
+} ViperWorld;
+
+/* ---- FLCS pilot command (physical units; env maps MultiDiscrete bins to this) ---- */
+typedef struct {
+    float pitch;      /* air/gear-up: Nz command (G).  gear-down/WoW: pitch rate cmd (rad/s) */
+    float roll;       /* roll rate command rad/s */
+    float nws;        /* nose-wheel steering -1..1 (ground) */
+    float rudder;     /* pedal -1..1 */
+    float throttle;   /* 0 idle .. 1 military */
+    float ab;         /* 0..1 afterburner level (needs throttle ~ 1) */
+    float brake_l;    /* 0..1 */
+    float brake_r;    /* 0..1 */
+    float speedbrake; /* 0..1 */
+    uint8_t gear;     /* 1 = deploy, 0 = retract */
+} ViperCmd;
+
+enum { CRASH_NONE = 0, CRASH_HULL = 1, CRASH_SINK = 2, CRASH_LATERAL = 3, CRASH_NAN = 4, CRASH_SHOT = 5, CRASH_TRAFFIC = 6, CRASH_FRIENDLY = 7 };
+
+/* ---- jet state ---- */
+typedef VIPER_ALIGN_PRE struct {
+    ViperRB rb;
+    /* mass properties */
+    float fuel_kg, stores_kg, mass;
+    uint8_t n_stores;
+    /* effectors (actual) */
+    float power, ab, gear_pos, speedbrake, nws_angle, brake_l, brake_r;
+    float de, da, dr;             /* rad actual surface deflections (de +TED, da +right roll, dr +nose right) */
+    /* effectors (FLCS targets) */
+    float de_cmd, da_cmd, dr_cmd;
+    float throttle_cmd, ab_cmd, speedbrake_cmd;
+    uint8_t gear_cmd;
+    /* FLCS memory */
+    float flcs_integ, r_wash;
+    uint8_t flcs_ground_mode;
+    /* derived (refreshed each physics tick) */
+    float alpha, beta, V, mach, qbar, nz, rho, cl;
+    float roll, pitch, yaw;       /* Euler rad */
+    float agl, gs;                /* m, groundspeed m/s */
+    float thrust;
+    uint8_t wow, crashed, crash_reason, alive, team, radar_on;
+    int8_t target;                /* locked entity code (see ENT_*) */
+    float health;
+    int16_t gun_rounds, n_amraam, n_aim9, n_harm, n_bomb;
+    float cm_timer;               /* s remaining of chaff/flare decoy effect */
+    uint8_t cm_charges;
+} VIPER_ALIGN_POST JetState;
+
+/* ---- M2 entity types (declared now so ViperEnv layout is stable) ---- */
+enum { MSL_NONE = 0, MSL_AMRAAM, MSL_AIM9X, MSL_HARM, MSL_SAM, MSL_BOMB };
+typedef struct {
+    Vec3 pos, vel, mem, tv_prev; /* mem = last known target position (HARM memory mode) */
+    float burn_t, age, fov;
+    int8_t owner, target;        /* ENT_* codes */
+    uint8_t type, active, team, rolled;
+} MissileState;
+
+/* entity codes: jets 0..7, SAMs 8..13, ground 14..29, traffic 30..37, -1 none */
+#define ENT_JET0     0
+#define ENT_SAM0     8
+#define ENT_GROUND0  14
+#define ENT_TRAFFIC0 30
+#define ENT_MISSILE0 40
+#define ENT_NONE     (-1)
+
+enum { SAM_RADAR_OFF = 0, SAM_SEARCH, SAM_TRACK, SAM_LAUNCH };
+typedef struct {
+    Vec3 pos; float timer, dwell, cool; int8_t target; uint8_t state, alive, missiles;
+} SamState;
+
+enum { GU_HOSTILE_ARMOR = 0, GU_HOSTILE_AAA, GU_FRIENDLY_TROOPS };
+typedef struct { Vec3 pos; uint8_t type, alive; } GroundUnit;
+
+enum { ATC_HOLD_SHORT = 0, ATC_CLEARED_TAKEOFF, ATC_CLIMB_DEPARTURE, ATC_PATTERN_ENTRY,
+       ATC_CLEARED_LAND, ATC_GO_AROUND, ATC_FREE_AIRSPACE };
+typedef struct { ViperRB rb; uint8_t active; int8_t wp; } TrafficPlane;
+
+typedef struct {
+    Vec3 threshold; float heading, length, width;  /* length 2700 m, width 45 m */
+    uint8_t left_pattern;
+    Vec3 pattern[5];   /* upwind, crosswind, downwind, base, final */
+} Airfield;
+
+enum { MODE_TAKEOFF_TRANSIT = 0, MODE_LAND, MODE_ESCORT, MODE_ENGAGE_AIR, MODE_SEAD, MODE_CAS, MODE_RTB, MODE_N };
+typedef struct {
+    uint8_t mode, roe /* 0 tight, 1 free */, override_ok;
+    float aggr;            /* 0..1 */
+    Vec3 wp;               /* NED */
+    float des_alt, des_speed;
+} CommanderIntent;
+
+typedef struct {
+    CommanderIntent intent;
+    int8_t  ent[16];        /* entity code per observation slot (for target cycling/weapons) */
+    uint8_t atc;
+    uint8_t takeoff_done, landed, done;
+    uint8_t sep_violation;
+    float   hold_timer, phi_prev, E_prev;
+    float   ep_return, ap_i;
+    int8_t  cycle;
+    uint8_t radar_toggle_prev;
+} AgentState;
+
+typedef struct {
+    float ep_return; uint32_t ep_len; uint32_t n_episodes, n_success, n_crash; uint8_t last_crash, last_mode; float last_x, last_agl;
+} ViperLog;
+
+enum { SCEN_TRAFFIC_OPS = 0, SCEN_BVR, SCEN_WVR, SCEN_SEAD, SCEN_CAS, SCEN_MIXED };
+
+/* ---- environment (layout per TDD 5.1; allocated statically by the host) ---- */
+typedef struct {
+    float*   observations;
+    int32_t* actions;
+    float*   rewards;
+    unsigned char* terminals;
+    unsigned char* truncations;
+
+    uint8_t n_agents, n_jets;
+    float time_s;
+    AgentState   agent[VIPER_MAX_JETS];
+    JetState     jets[VIPER_MAX_JETS];
+    MissileState missiles[VIPER_MAX_MISSILES];
+    SamState     sams[VIPER_MAX_SAMS];
+    GroundUnit   ground[VIPER_MAX_GROUND];
+    TrafficPlane traffic[VIPER_MAX_TRAFFIC];
+    Airfield     runway;
+    ViperWorld   world;
+    const float* heightmap;
+
+    /* sensor products (refreshed every env step) */
+    uint64_t trk_own[VIPER_MAX_JETS];   /* bit per entity code 0..63 */
+    uint64_t trk_team[2];
+    uint8_t  rwr[VIPER_MAX_JETS][VIPER_MAX_MISSILES + 40]; /* 0 none 1 search 2 lock 3 launch, by entity code */
+    float    ev[VIPER_MAX_JETS];        /* event reward accumulated this step */
+    uint8_t  n_traffic, scenario_cur;
+    uint16_t sams_total, armor_total;
+    uint32_t rng_state, tick, max_ticks;
+    uint8_t  scenario_mode, curriculum_level;
+    ViperLog log;
+} ViperEnv;
+
+#endif /* VIPER_TYPES_H */

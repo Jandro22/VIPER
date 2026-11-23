@@ -1,0 +1,249 @@
+/* viper_autopilot.c - scripted flight director / pilot. Used (a) for behavioural-cloning warm start,
+ * (b) to fly the scripted red force, traffic-capable wingmen and commanded intents in tests.
+ * Also hosts the MultiDiscrete action <-> physical command mapping. */
+#include <math.h>
+#include <string.h>
+#include "viper_types.h"
+#include "viper_math.h"
+#include "viper_sim.h"
+
+#define DEG2RAD 0.017453293f
+
+const int VIPER_BRANCH_BINS[VIPER_ACT_BRANCHES] = { 11, 11, 7, 5, 2, 5, 4 };
+
+/* nonuniform Nz bins covering -3..+9 G with 1 G (level flight) present */
+static const float NZ_BINS[11] = { -3.0f, -1.5f, 0.0f, 0.5f, 1.0f, 1.5f, 2.5f, 4.0f, 6.0f, 7.5f, 9.0f };
+/* pitch-rate bins for gear-down / ground mode, deg/s (-10 .. +20) */
+static const float QR_BINS[11] = { -10.0f, -6.0f, -3.0f, -1.0f, 0.0f, 1.0f, 3.0f, 6.0f, 10.0f, 15.0f, 20.0f };
+static const float THR_BINS[5] = { 0.0f, 0.40f, 0.65f, 0.85f, 1.0f };
+
+static int ground_mode(const JetState* j) { return j->wow || j->gear_pos > 0.5f; }
+
+void viper_action_to_cmd(const JetState* j, const int32_t* a, ViperCmd* c, int* weapon, int* cm) {
+    memset(c, 0, sizeof(*c));
+    int g = ground_mode(j);
+    int b0 = (int)vclampf((float)a[0], 0, 10), b1 = (int)vclampf((float)a[1], 0, 10);
+    c->pitch = g ? QR_BINS[b0] * DEG2RAD : NZ_BINS[b0];
+    float u = ((float)b1 - 5.0f) / 5.0f;                       /* -1..1 */
+    if (g && j->wow) { c->nws = u; c->roll = 0.0f; }
+    else { c->roll = u * 220.0f * DEG2RAD; if (g) c->nws = u; }
+    int t = (int)vclampf((float)a[2], 0, 6);
+    if (t <= 4) { c->throttle = THR_BINS[t]; c->ab = 0.0f; }
+    else { c->throttle = 1.0f; c->ab = (t == 5) ? 0.5f : 1.0f; }
+    switch ((int)vclampf((float)a[3], 0, 4)) {
+    case 1: c->brake_l = 1.0f; break;
+    case 2: c->brake_r = 1.0f; break;
+    case 3: if (j->wow) c->brake_l = c->brake_r = 1.0f; else c->speedbrake = 1.0f; break;
+    default: break;
+    }
+    c->gear = (uint8_t)(a[4] ? 1 : 0);
+    *weapon = (int)vclampf((float)a[5], 0, 4);
+    *cm = (int)vclampf((float)a[6], 0, 3);
+}
+
+static int nearest_bin(const float* t, int n, float v) {
+    int best = 0; float bd = 1e30f;
+    for (int i = 0; i < n; i++) { float d = fabsf(t[i] - v); if (d < bd) { bd = d; best = i; } }
+    return best;
+}
+
+void viper_cmd_to_action(const JetState* j, const ViperCmd* c, int weapon, int cm, int32_t* a) {
+    int g = ground_mode(j);
+    a[0] = g ? nearest_bin(QR_BINS, 11, c->pitch / DEG2RAD) : nearest_bin(NZ_BINS, 11, c->pitch);
+    float u = (g && j->wow) ? c->nws : (g ? c->roll / (220.0f * DEG2RAD) : c->roll / (220.0f * DEG2RAD));
+    int b1 = (int)floorf(u * 5.0f + 5.5f);
+    a[1] = (int)vclampf((float)b1, 0, 10);
+    if (c->ab > 0.75f) a[2] = 6; else if (c->ab > 0.25f) a[2] = 5;
+    else a[2] = nearest_bin(THR_BINS, 5, c->throttle);
+    if (c->brake_l > 0.5f && c->brake_r > 0.5f) a[3] = 3;
+    else if (c->brake_l > 0.5f) a[3] = 1;
+    else if (c->brake_r > 0.5f) a[3] = 2;
+    else if (c->speedbrake > 0.5f) a[3] = 3;
+    else a[3] = 4;
+    a[4] = c->gear ? 1 : 0;
+    a[5] = weapon; a[6] = cm;
+}
+
+/* ---------------- flight-director building blocks ---------------- */
+static float wrap_pi(float a) { while (a > 3.14159265f) a -= 6.2831853f; while (a < -3.14159265f) a += 6.2831853f; return a; }
+
+static void speed_throttle(AgentState* a, const JetState* j, float vcmd, ViperCmd* c) {
+    float ev = vcmd - j->V;
+    a->ap_i = vclampf(a->ap_i + 0.0008f * ev, 0.0f, 1.0f);
+    c->throttle = vclampf(a->ap_i + 0.03f * ev, 0.0f, 1.0f);
+    c->ab = (ev > 40.0f) ? 1.0f : 0.0f;
+    if (c->ab > 0.0f) c->throttle = 1.0f;
+}
+
+/* heading+altitude+speed cruise (gear up, Nz mode) */
+static void cruise(AgentState* a, const JetState* j, Vec3 wp, float alt, float spd, ViperCmd* c) {
+    float h = -j->rb.pos.z, vh = -j->rb.vel.z;
+    float want = atan2f(wp.y - j->rb.pos.y, wp.x - j->rb.pos.x);
+    float he = wrap_pi(want - j->yaw);
+    float bank = vclampf(1.4f * he, -60.0f * DEG2RAD, 60.0f * DEG2RAD);
+    c->roll = 2.5f * (bank - j->roll);
+    float base = 1.0f + 0.003f * (alt - h) - 0.15f * vh;
+    c->pitch = vclampf(base / fmaxf(cosf(j->roll), 0.4f), 0.3f, 3.5f);
+    if (j->agl < 200.0f && vh < 0) c->pitch = fmaxf(c->pitch, 3.0f);
+    speed_throttle(a, j, spd, c);
+    c->gear = 0;
+}
+
+static void takeoff_roll(ViperEnv* e, AgentState* a, const JetState* j, ViperCmd* c) {
+    float al, cr, hh; viper_runway_frame(&e->runway, j->rb.pos, &al, &cr, &hh);
+    float psi = wrap_pi(j->yaw - e->runway.heading);
+    c->throttle = 1.0f; c->ab = 1.0f; c->gear = 1;
+    c->nws = vsatf(-0.03f * cr - 2.0f * psi);
+    c->roll = 2.0f * (0.0f - j->roll);
+    float thetat = (j->V > 72.0f) ? 12.0f * DEG2RAD : 0.0f;
+    c->pitch = vclampf(1.2f * (thetat - j->pitch), -0.1f, 0.2f);
+    if (!j->wow && j->agl > 15.0f) { c->gear = 0; a->takeoff_done = 1; }
+}
+
+static void land_ctrl(ViperEnv* e, AgentState* a, const JetState* j, ViperCmd* c) {
+    float al, cr, h; viper_runway_frame(&e->runway, j->rb.pos, &al, &cr, &h);
+    float psi = wrap_pi(j->yaw - e->runway.heading);
+    const float gs_tan = tanf(3.0f * DEG2RAD), x_aim = 300.0f;
+    float vh = -j->rb.vel.z;
+    if (!j->wow) {
+        int gear_down = j->gear_pos > 0.5f;
+        c->gear = (al > -9000.0f && h < 1500.0f && j->V < 150.0f) ? 1 : 0;
+        float vref = gear_down ? 78.0f : 110.0f;
+        speed_throttle(a, j, vref, c);
+        if (j->V > vref + 15.0f) { c->speedbrake = 1.0f; c->throttle = 0.0f; }
+        if (h < 6.0f) c->throttle = 0.0f;
+        float h_ref = (x_aim - al) * gs_tan;
+        float vh_cmd = -gs_tan * j->gs + 0.08f * (h_ref - h);
+        if (h < 18.0f) vh_cmd = fmaxf(vh_cmd, -fmaxf(0.35f, 0.17f * h));
+        vh_cmd = vclampf(vh_cmd, -8.0f, 6.0f);
+        float des_hdg = -vclampf(0.002f * cr, -0.15f, 0.15f);
+        float hdg_err = wrap_pi(des_hdg - psi);
+        float bank = vclampf(2.5f * hdg_err, -0.30f, 0.30f);
+        c->roll = 2.0f * (bank - j->roll);
+        if (gear_down) c->pitch = vclampf(0.12f * (vh_cmd - vh), -0.15f, 0.15f);
+        else c->pitch = vclampf(1.0f + 0.15f * (vh_cmd - vh), 0.3f, 2.0f);
+    } else {
+        c->gear = 1; c->throttle = 0.0f;
+        c->pitch = (j->pitch > 1.0f * DEG2RAD) ? -0.08f : 0.0f;
+        c->nws = vsatf(-0.03f * cr - 2.0f * psi);
+        float b = (j->pitch < 3.0f * DEG2RAD) ? 1.0f : 0.0f;
+        c->brake_l = c->brake_r = b;
+        c->roll = 0.0f;
+        a->landed = (j->gs < 3.0f);
+    }
+}
+
+static int nearest_tracked_enemy(const ViperEnv* e, int i, float* range) {
+    const JetState* j = &e->jets[i];
+    uint64_t m = e->trk_own[i] | e->trk_team[j->team & 1];
+    int best = -1; float br = 1e9f;
+    for (int k = 0; k < e->n_jets; k++) {
+        const JetState* o = &e->jets[k];
+        if (!o->alive || o->team == j->team || !((m >> k) & 1)) continue;
+        float r = v3len(v3sub(o->rb.pos, j->rb.pos));
+        if (r < br) { br = r; best = k; }
+    }
+    *range = br;
+    return best;
+}
+
+static void pursue(ViperEnv* e, int i, const JetState* t, ViperCmd* c, int* weapon) {
+    JetState* j = &e->jets[i];
+    AgentState* a = &e->agent[i];
+    Vec3 rel = v3sub(t->rb.pos, j->rb.pos);
+    float r = v3len(rel);
+    float tgo = r / (j->V + 250.0f);
+    Vec3 lead = v3add(rel, v3scale(t->rb.vel, tgo * 0.8f));
+    Vec3 d = qrot_inv(j->rb.q, lead);
+    float dn = v3len(d) + 1e-3f;
+    d = v3scale(d, 1.0f / dn);
+    float phi_err = atan2f(d.y, -d.z);
+    float ang = acosf(vclampf(d.x, -1.0f, 1.0f));
+    float maxg = 3.0f + 6.0f * a->intent.aggr;
+    c->roll = vclampf(3.0f * phi_err, -3.84f, 3.84f);
+    if (fabsf(phi_err) < 1.0f || ang < 0.1f) c->pitch = vclampf(1.0f + 6.0f * ang, 1.0f, maxg);
+    else c->pitch = 1.0f;
+    if (r < 3000.0f && ang > 0.5f) c->pitch = maxg;
+    float h = -j->rb.pos.z - e->world.ground_elev;
+    if (j->agl < 600.0f && (j->pitch < -0.1f || j->agl < 300.0f)) { c->pitch = fmaxf(c->pitch, 4.0f); c->roll = 2.0f * (0 - j->roll); }
+    (void)h;
+    c->throttle = 1.0f; c->ab = (j->V < 260.0f) ? 1.0f : 0.0f;
+    c->gear = 0;
+    /* weapon employment */
+    int fire = WPN_NONE;
+    if (r < 900.0f && ang < 0.04f && j->gun_rounds >= 10) fire = WPN_GUN;
+    else if (r < 8000.0f && ang < 0.8f && j->n_aim9 > 0) fire = WPN_AIM9X;
+    else if (r > 12000.0f && r < 40000.0f && ang < 0.5f && j->n_amraam > 0 && (e->tick % 40) == (unsigned)i) fire = WPN_AMRAAM;
+    if (a->intent.roe == 0 && !(e->trk_team[j->team & 1] >> (int)(t - e->jets) & 1)) fire = WPN_NONE;
+    *weapon = fire;
+}
+
+void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) {
+    JetState* j = &e->jets[i];
+    AgentState* a = &e->agent[i];
+    viper_cmd_neutral(c);
+    *weapon = WPN_NONE; *cm = 0;
+    if (!j->alive) return;
+    const CommanderIntent* in = &a->intent;
+    j->target = ENT_NONE;
+    int on_ground_phase = (j->wow || (j->gear_pos > 0.5f && !a->takeoff_done && j->agl < 30.0f));
+
+    switch (in->mode) {
+    case MODE_TAKEOFF_TRANSIT:
+        if (!a->takeoff_done && on_ground_phase) {
+            if (a->atc == ATC_HOLD_SHORT) { c->brake_l = c->brake_r = 1.0f; c->gear = 1; c->pitch = 0.0f; c->throttle = 0.0f; }
+            else takeoff_roll(e, a, j, c);
+        } else if (j->gear_pos > 0.05f && j->agl < 1000.0f) {
+            /* gear-up transition: climb at 14 deg until clean */
+            c->gear = 0;
+            if (j->gear_pos > 0.5f) c->pitch = vclampf(1.2f * (14.0f * DEG2RAD - j->pitch), -0.1f, 0.2f);
+            else c->pitch = vclampf(cosf(j->pitch) + 4.0f * (14.0f * DEG2RAD - j->pitch), 0.5f, 3.0f);
+            c->throttle = 1.0f; c->ab = 1.0f; c->roll = 2.0f * (0 - j->roll);
+        } else {
+            cruise(a, j, in->wp, in->des_alt, in->des_speed, c);
+        }
+        break;
+    case MODE_LAND:
+        land_ctrl(e, a, j, c);
+        break;
+    case MODE_RTB: {
+        float al, cr, h; viper_runway_frame(&e->runway, j->rb.pos, &al, &cr, &h);
+        if (al > -9000.0f && al < 3000.0f && fabsf(cr) < 3000.0f) land_ctrl(e, a, j, c);
+        else cruise(a, j, v3(-8000.0f, 0, 0), 600.0f, 140.0f, c);
+    } break;
+    case MODE_ENGAGE_AIR: case MODE_ESCORT: {
+        float r; int t = nearest_tracked_enemy(e, i, &r);
+        if (t >= 0) { j->target = (int8_t)t; pursue(e, i, &e->jets[t], c, weapon); }
+        else cruise(a, j, in->wp, in->des_alt, in->des_speed, c);
+        if (j->radar_on == 0) j->radar_on = 1;
+    } break;
+    case MODE_SEAD: {
+        cruise(a, j, in->wp, in->des_alt, in->des_speed, c);
+        float d = sqrtf((in->wp.x - j->rb.pos.x) * (in->wp.x - j->rb.pos.x) + (in->wp.y - j->rb.pos.y) * (in->wp.y - j->rb.pos.y));
+        if (d < 50000.0f && j->n_harm > 0 && (e->tick % 30) == (unsigned)i) *weapon = WPN_HARM_BOMB;
+        if (j->n_harm == 0) { float s = (in->wp.x > j->rb.pos.x) ? -1.0f : 1.0f; (void)s; }
+    } break;
+    case MODE_CAS: {
+        int egress = (j->n_bomb == 0);
+        if (egress) cruise(a, j, v3(-20000.0f, 0, 0), 3500.0f, 250.0f, c);   /* leave the AAA bubble */
+        else cruise(a, j, in->wp, in->des_alt, in->des_speed, c);
+        float dx = in->wp.x - j->rb.pos.x, dy = in->wp.y - j->rb.pos.y;
+        float d = sqrtf(dx * dx + dy * dy);
+        float hgt = j->agl;
+        float range = 0.93f * j->gs * sqrtf(2.0f * hgt / VIPER_G0);
+        if (j->n_bomb > 0 && fabsf(d - range) < 120.0f && (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0 && (e->tick % 5) == 0)
+            *weapon = WPN_HARM_BOMB;
+    } break;
+    default:
+        cruise(a, j, in->wp, in->des_alt, in->des_speed, c);
+    }
+    /* defensive countermeasures when a missile warning is up */
+    for (int m = ENT_MISSILE0; m < 64; m++)
+        if (e->rwr[i][m] == 3 && j->cm_charges > 0 && j->cm_timer <= 0.0f) { *cm = 1; break; }
+}
+
+void viper_autopilot_action(ViperEnv* e, int i, int32_t* act) {
+    ViperCmd c; int w, cm;
+    viper_autopilot_cmd(e, i, &c, &w, &cm);
+    viper_cmd_to_action(&e->jets[i], &c, w, cm, act);
+}

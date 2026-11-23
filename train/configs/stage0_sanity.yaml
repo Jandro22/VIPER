@@ -1,0 +1,12 @@
+# Stage 0: sanity - takeoff-only smoke run
+name: stage0
+scenario: traffic
+num_envs: 256
+horizon: 32
+total_steps: 1000000
+curriculum_start: 0
+curriculum_max: 0
+lr: 0.0001
+bc_coef: 0.3
+bc_decay_iters: 20
+critic_warmup_iters: 3

@@ -1,0 +1,55 @@
+/* viper_dynamics.h - internal interfaces between aero / gear / FLCS / physics modules. */
+#ifndef VIPER_DYNAMICS_H
+#define VIPER_DYNAMICS_H
+
+#include "viper_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    Vec3 F, M;                       /* body-frame aero force (N) and moment (N m) */
+    float alpha, beta, V, mach, qbar, cl, rho;
+} ViperAeroOut;
+
+typedef struct {
+    Vec3 F, M;                       /* body frame */
+    int n_main, nose;                /* wheels in contact */
+    float max_lateral;               /* N */
+} ViperGearOut;
+
+/* atmosphere (1976 US Standard, to 20 km) */
+void  viper_atmosphere(float h_m, float* rho, float* T, float* a, float* p);
+
+/* aero */
+void  viper_aero_eval(const JetState* j, Vec3 vb, Vec3 omega, float h_msl, float h_wing_agl,
+                      const ViperWorld* w, ViperAeroOut* out);
+float viper_aero_cl_table(float alpha_rad);              /* CL at alpha (subsonic table) */
+float viper_aero_cm0(float alpha_rad);                   /* pitching moment coeff at de = 0 */
+float viper_engine_thrust(const JetState* j, float rho, float mach, const ViperWorld* w);
+float viper_engine_fuel_flow(const JetState* j, float thrust_dry, float thrust_wet);
+
+/* gear / ground */
+float viper_ground_height(const ViperWorld* w, float x, float y);
+int   viper_los_clear(const ViperWorld* w, Vec3 a, Vec3 b);
+void  viper_gear_eval(const JetState* j, const ViperRB* rb, const ViperWorld* w, ViperGearOut* out);
+int   viper_hull_contact(const ViperRB* rb, const ViperWorld* w);   /* 1 if fuselage/wing/tail strike */
+void  viper_gear_update(JetState* j, float dt);                      /* gear actuator + NWS angle */
+
+/* FLCS */
+void  viper_flcs_prime(JetState* j);                                 /* set integrator to trim */
+void  viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, float dt);
+
+/* 6-DOF */
+void  viper_jet_spawn_air(JetState* j, float x, float y, float alt_msl, float heading, float speed);
+void  viper_jet_spawn_ground(JetState* j, float x, float y, float heading, const ViperWorld* w);
+void  viper_world_default(ViperWorld* w);
+void  viper_jet_step(JetState* j, const ViperCmd* c, const ViperWorld* w, float dt);  /* one 100 Hz tick */
+void  viper_jet_refresh(JetState* j, const ViperWorld* w);           /* recompute derived values */
+void  viper_cmd_neutral(ViperCmd* c);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
