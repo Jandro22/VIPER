@@ -11,3 +11,6 @@ bindings/puffer/build/
 train/checkpoints/
 train/acmi/
 train/runs/
+tmp/
+live_harness.acmi
+sanity.acmi

@@ -1,0 +1,54 @@
+/* viper_live.h - live-game ABI: variable-dt stepping, presets, flat getters/setters (C, usable from C++/GDScript). */
+#ifndef VIPER_LIVE_H
+#define VIPER_LIVE_H
+
+#include "viper_types.h"
+#include "viper_env.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define VIPER_HUD_TRACKS 16
+#define VIPER_HUD_RWR    12
+enum { VIPER_ENT_MISSILE = 0, VIPER_ENT_SAM, VIPER_ENT_GROUND, VIPER_ENT_TRAFFIC };
+
+typedef struct {
+    float pos[3], vel[3], quat[4] /* w,x,y,z body->NED */, omega[3];
+    float gear, elevator, aileron, rudder, speedbrake, afterburner, throttle;
+    float mass, fuel, nz, alpha, mach, agl, health;
+    uint8_t alive, wow, team, crashed, radar_on, cm_charges; int8_t target;
+    int16_t gun, amraam, aim9, harm, bomb;
+} ViperJetView;
+
+typedef struct { float pos[3], vel[3]; uint8_t type, team, state; } ViperEntityView;
+
+typedef struct { int16_t code; int8_t kind; float pos[3], vel[3], range, az, el; } ViperHudTrack;
+typedef struct { int16_t code; uint8_t state, is_sam, is_missile; float bearing, range; } ViperHudRwr;
+typedef struct {
+    int n_tracks, n_rwr;
+    ViperHudTrack tracks[VIPER_HUD_TRACKS];
+    ViperHudRwr rwr[VIPER_HUD_RWR];
+    float ccip[3]; uint8_t ccip_valid;        /* NED bomb impact point */
+    float ils_loc, ils_gs, runway_range;      /* needles in [-1,1] */
+    uint8_t atc, intent_mode, intent_roe;
+} ViperHud;
+
+void viper_preset_realistic(ViperPhysicsPreset* p);   /* REALISTIC_F16 */
+void viper_preset_arcade(ViperPhysicsPreset* p);      /* ARCADE_ACE */
+
+void viper_live_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int curriculum, int arcade);
+void viper_step_live(ViperEnv* e, float dt);          /* accumulator stepping; any frame dt */
+void viper_set_ai_hook(ViperEnv* e, ViperAiHook hook, void* user);     /* e.g. ONNX pilot for blue jets */
+void viper_set_player(ViperEnv* e, int jet, const ViperCmd* cmd, int weapon, int cm);
+void viper_set_intent(ViperEnv* e, int jet, int mode, int roe, float aggr, float wx, float wy, float wz, float alt, float speed);
+
+int   viper_get_jet(const ViperEnv* e, int i, ViperJetView* v);
+int   viper_get_entity(const ViperEnv* e, int kind, int i, ViperEntityView* v);
+int   viper_get_hud(const ViperEnv* e, int jet, ViperHud* h);
+float viper_heightmap_sample(const ViperEnv* e, float x, float y);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

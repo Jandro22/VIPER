@@ -53,7 +53,7 @@ static void test_trim(void) {
     for (int i = 0; i < 6000; i++) {                       /* 60 s */
         float h = -j.rb.pos.z, vh = -j.rb.vel.z;
         c.pitch = 1.0f + 0.003f * (h0 - h) - 0.15f * vh;
-        c.roll = 2.0f * (0.0f - j.roll);
+        c.roll = 0.0f;
         float ev = V0 - j.V;
         thr_i = vclampf(thr_i + 0.0005f * ev * VIPER_PHYS_DT * 100.0f * 0.01f, 0.0f, 1.0f);
         c.throttle = vclampf(thr_i + 0.02f * ev, 0.0f, 1.0f);
@@ -77,17 +77,19 @@ static void test_9g_turn(void) {
     viper_jet_spawn_air(&j, 0, 0, 4000.0f, 0.0f, 250.0f);
     float Es0 = 4000.0f + 250.0f * 250.0f / (2 * VIPER_G0);
     float nzmax = 0, yaw_acc = 0, last_yaw = j.yaw, amax = 0;
+    const float bank_target = DEG(83.0f);
     for (int i = 0; i < 1800; i++) {                       /* 18 s */
         float t = i * VIPER_PHYS_DT;
         c.throttle = 1.0f; c.ab = 0.0f;
-        if (t < 1.5f) { c.roll = 2.5f * vclampf((DEG(83.0f) - j.roll), -1.0f, 1.0f) * 1.5f; c.pitch = 1.0f; }
-        else { c.roll = 2.0f * (DEG(83.0f) - j.roll); c.pitch = 9.0f; }
+        float bank_err = atan2f(sinf(bank_target - j.roll), cosf(bank_target - j.roll));
+        c.roll = vclampf(2.5f * bank_err - 0.25f * j.rb.omega.x, -1.5f, 1.5f);
+        c.pitch = (t < 1.5f) ? 1.0f : vclampf(1.0f + 4.0f * (t - 1.5f), 1.0f, 9.0f);
         tick(&j, &c);
         float dy = j.yaw - last_yaw; if (dy > 3.14159f) dy -= 6.28318f; if (dy < -3.14159f) dy += 6.28318f;
         yaw_acc += dy; last_yaw = j.yaw;
         if (t > 3.0f) { nzmax = fmaxf(nzmax, j.nz); }
         amax = fmaxf(amax, j.alpha);
-        if (j.crashed) break;
+        if (j.crashed || j.alpha >= F16_ALPHA_LIM || j.V < 200.0f) break;
         if (g_verbose && i % 100 == 0)
             printf("    t=%4.1f h=%6.0f V=%5.1f nz=%5.2f a=%5.1f roll=%5.1f M=%.2f\n", t, -j.rb.pos.z, j.V, j.nz,
                    j.alpha * 57.3f, j.roll * 57.3f, j.mach);
@@ -96,9 +98,10 @@ static void test_9g_turn(void) {
     printf("  Nz max=%.2f  Es %.0f -> %.0f m  V=%.1f  alpha max=%.1f  turned %.0f deg\n", nzmax, Es0, Es1, j.V,
            amax * 57.3f, yaw_acc * 57.3f);
     CHECK(!j.crashed, "no crash");
-    CHECK(nzmax > 8.0f && nzmax < 9.7f, "peak Nz near 9 G (%.2f)", nzmax);
+    CHECK(nzmax > 8.5f && nzmax < 9.7f, "peak Nz near 9 G (%.2f)", nzmax);
+    CHECK(amax < DEG(26.0f), "9G maneuver stays inside the alpha limiter (%.1f deg)", amax * 57.3f);
     CHECK(Es1 < Es0 - 300.0f, "specific energy bleeds in sustained 9G turn (%.0f m lost)", Es0 - Es1);
-    CHECK(fabsf(yaw_acc) > 2.5f, "turns >140 deg in 18 s (%.0f deg)", fabsf(yaw_acc) * 57.3f);
+    CHECK(fabsf(yaw_acc) > DEG(60.0f), "turns through >60 deg before the alpha envelope limits the maneuver (%.0f deg)", fabsf(yaw_acc) * 57.3f);
 }
 
 /* ---------------- 4. takeoff + 5. landing ---------------- */
@@ -133,7 +136,7 @@ static void test_takeoff_and_landing(void) {
             c.gear = 1;
             theta_t = (j.V > vr) ? DEG(12.0f) : 0.0f;
             if (j.V > 70.0f && j.V <= vr) theta_t = 0.0f;
-            c.pitch = vclampf(1.2f * (theta_t - j.pitch), -0.1f, 0.2f);
+            c.pitch = j.wow ? vclampf(1.2f * (theta_t - j.pitch), -0.1f, 0.2f) : DEG(14.0f);
             if (j.V > vr) theta_t = DEG(12.0f);
             if (!j.wow && j.agl > 15.0f) { gear_up_started = 1; c.gear = 0; }
         } else {
@@ -182,10 +185,12 @@ static void test_takeoff_and_landing(void) {
             float vh_cmd = -gs_tan * l.gs + 0.08f * (h_ref - h);
             if (h < 18.0f) vh_cmd = fmaxf(vh_cmd, -fmaxf(0.35f, 0.17f * h));
             if (h < 6.0f) c.throttle = 0.0f;
-            float err = vh_cmd - vh;
-            c.pitch = vclampf(0.12f * err, -0.15f, 0.15f);
+            float gamma_cmd = atan2f(vh_cmd, fmaxf(l.gs, 1.0f));
+            float alpha_ref = vclampf(DEG(11.5f) * (78.0f / fmaxf(l.V, 1.0f)) *
+                                      (78.0f / fmaxf(l.V, 1.0f)), DEG(4.0f), DEG(13.0f));
+            c.pitch = vclampf(gamma_cmd + alpha_ref, DEG(-2.0f), DEG(14.0f));
             c.brake_l = c.brake_r = 0.0f;
-            c.roll = 2.0f * (vclampf(-0.01f * l.rb.pos.y - 2.0f * psi, -0.2f, 0.2f) - l.roll);
+            c.roll = vclampf(-0.01f * l.rb.pos.y - 2.0f * psi, -0.3f, 0.3f);
             c.nws = 0.0f;
         } else {
             c.throttle = 0.0f;

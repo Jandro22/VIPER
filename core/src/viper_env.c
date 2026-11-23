@@ -12,6 +12,7 @@
 
 /* ------------------------------------------------------------------ helpers */
 static float lg_range(float r) { return vclampf(log10f(1.0f + r) / 2.5f - 1.0f, -1.0f, 1.0f); }   /* 0..~316 km */
+static float smooth_abs(float x) { return sqrtf(x * x + 0.01f) - 0.1f; }
 
 static float specific_energy(const JetState* j) { return -j->rb.pos.z + j->V * j->V / (2.0f * VIPER_G0); }
 
@@ -26,6 +27,16 @@ void viper_env_reset(ViperEnv* e) {
     e->log.ep_return = 0.0f; e->log.ep_len = 0;
     memset(e->trk_own, 0, sizeof(e->trk_own)); memset(e->trk_team, 0, sizeof(e->trk_team));
     memset(e->rwr, 0, sizeof(e->rwr));
+    memset(e->trk_hist, 0, sizeof(e->trk_hist));
+    e->intent_shifts = (e->scenario_mode == SCEN_MIXED);
+    e->next_shift_s = 20.0f + (float)(viper_rnd(e) % 30);
+    for (int i = e->n_agents; i < e->n_jets; i++) {          /* exploiter / opponent profiles */
+        AgentState* a = &e->agent[i];
+        if (e->jets[i].team != 1) continue;
+        if (e->red_profile == 1) { a->intent.aggr = 0.3f; a->intent.des_speed = 280.0f; }
+        else if (e->red_profile == 2) { a->intent.aggr = 0.15f; a->intent.roe = 0; }
+        else if (e->red_profile == 3) { a->intent.aggr = 1.0f; }
+    }
     viper_sensors_update(e);
     for (int i = 0; i < e->n_jets; i++) {
         AgentState* a = &e->agent[i];
@@ -37,12 +48,15 @@ void viper_env_reset(ViperEnv* e) {
 }
 
 void viper_env_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int curriculum) {
-    float* o = e->observations; int32_t* ac = e->actions; float* r = e->rewards;
+    float* o = e->observations; float* fo = e->final_observations; float* fp = e->final_privileged;
+    int32_t* ac = e->actions; float* r = e->rewards;
     unsigned char* t = e->terminals; unsigned char* tr = e->truncations; const float* hm = e->heightmap;
     memset(e, 0, sizeof(*e));
-    e->observations = o; e->actions = ac; e->rewards = r; e->terminals = t; e->truncations = tr; e->heightmap = hm;
+    e->observations = o; e->final_observations = fo; e->final_privileged = fp;
+    e->actions = ac; e->rewards = r; e->terminals = t; e->truncations = tr; e->heightmap = hm;
     if (n_agents < 1) n_agents = 1;
     if (n_agents > 4) n_agents = 4;
+    e->player_jet = 255;
     e->n_agents = (uint8_t)n_agents;
     e->scenario_mode = (uint8_t)scenario; e->curriculum_level = (uint8_t)curriculum;
     e->rng_state = seed ? seed : 0xC0FFEEu;
@@ -109,6 +123,18 @@ static void write_obs(ViperEnv* e, int i, float* o) {
     p[36] = sinf(j->yaw - e->runway.heading);
     if (a->atc < 7) p[37 + a->atc] = 1.0f;
 
+    /* High-resolution ILS cues preserve the broad global features above while
+       giving the actor meter/degree-scale feedback in the flare window. */
+    float glide_angle_deg = atan2f(hh, fmaxf(300.0f - al, 50.0f)) / DEG2RAD;
+    float glide_error_deg = glide_angle_deg - 3.0f;
+    float heading_error = atan2f(sinf(j->yaw - e->runway.heading),
+                                 cosf(j->yaw - e->runway.heading));
+    p[44] = tanhf(j->agl / 50.0f);              /* radar altitude */
+    p[45] = tanhf(vh / 10.0f);                  /* vertical speed, positive up */
+    p[46] = tanhf(cr / 50.0f);                  /* localizer */
+    p[47] = tanhf(glide_error_deg / 3.0f);      /* glideslope error */
+    p[48] = tanhf(heading_error / 0.2f);       /* runway heading error */
+
     /* commander intent */
     float* q = o + VIPER_OWN_DIM;
     const CommanderIntent* in = &a->intent;
@@ -121,7 +147,7 @@ static void write_obs(ViperEnv* e, int i, float* o) {
     q[8] = atan2f(wb.y, wb.x) / PI_F;
     q[9] = atan2f(-wb.z, sqrtf(wb.x * wb.x + wb.y * wb.y)) / (0.5f * PI_F);
     q[10] = vclampf(in->des_alt / 10000.0f, -1, 1);
-    q[11] = vclampf(in->des_speed / 600.0f, -1, 1);
+    q[11] = vclampf((in->des_speed - j->V) / 60.0f, -1.0f, 1.0f);   /* airspeed error vs commanded speed (high resolution: 10 m/s = 0.17) */
     q[12] = in->roe ? 1.0f : -1.0f;
     q[13] = in->aggr * 2.0f - 1.0f;
     q[14] = in->override_ok ? 1.0f : -1.0f;
@@ -193,6 +219,8 @@ static void write_obs(ViperEnv* e, int i, float* o) {
         f[13] = vclampf(spd / 600.0f, -1, 1);
     }
 }
+
+void viper_env_write_obs_agent(ViperEnv* e, int i, float* out) { write_obs(e, i, out); }
 
 void viper_env_write_obs(ViperEnv* e) {
     for (int i = 0; i < e->n_agents; i++) write_obs(e, i, e->observations + (size_t)i * VIPER_OBS_DIM);
@@ -268,6 +296,41 @@ static int count_enemy_jets(const ViperEnv* e, int team) {
     return n;
 }
 
+/* ------------------------------------------------------------------ commander intent shifts */
+static float intent_potential(const ViperEnv* e, int i) {
+    const JetState* j = &e->jets[i];
+    const CommanderIntent* in = &e->agent[i].intent;
+    float dx = in->wp.x - j->rb.pos.x, dy = in->wp.y - j->rb.pos.y, d = sqrtf(dx * dx + dy * dy);
+    if (in->mode == MODE_RTB) return -d / 40000.0f;
+    if (in->mode == MODE_ESCORT) return -d / 12000.0f;
+    return combat_potential(e, i);
+}
+
+static void apply_intent_shift(ViperEnv* e, int i) {
+    JetState* j = &e->jets[i];
+    AgentState* a = &e->agent[i];
+    CommanderIntent* in = &a->intent;
+    uint32_t r = viper_rnd(e) % 4;
+    if (r == 0) in->roe ^= 1;                                           /* WEAPONS_TIGHT <-> WEAPONS_FREE */
+    else if (r == 1) in->aggr = viper_rndf(e, 0.1f, 1.0f);
+    else {
+        static const uint8_t air[3] = { MODE_ENGAGE_AIR, MODE_ESCORT, MODE_RTB };
+        static const uint8_t sead[3] = { MODE_SEAD, MODE_ESCORT, MODE_RTB };
+        static const uint8_t cas[3] = { MODE_CAS, MODE_ESCORT, MODE_RTB };
+        const uint8_t* tbl = (e->scenario_cur == SCEN_SEAD) ? sead : (e->scenario_cur == SCEN_CAS ? cas : air);
+        uint8_t m = tbl[viper_rnd(e) % 3];
+        in->mode = m;
+        if (m == MODE_RTB) { in->wp = v3(-8000.0f, 0.0f, -600.0f); in->des_alt = 600.0f; in->des_speed = 160.0f; }
+        else if (m == MODE_ESCORT) {
+            float hd = j->yaw;
+            in->wp = v3(j->rb.pos.x + 9000.0f * cosf(hd), j->rb.pos.y + 9000.0f * sinf(hd), j->rb.pos.z);
+            in->des_alt = -j->rb.pos.z; in->des_speed = 230.0f;
+        }
+    }
+    a->phi_intent_prev = intent_potential(e, i);
+    a->phi_prev = combat_potential(e, i);
+}
+
 /* ------------------------------------------------------------------ step */
 void viper_env_step(ViperEnv* e) {
     const int n = e->n_agents;
@@ -282,6 +345,7 @@ void viper_env_step(ViperEnv* e) {
         wpn[i] = 0; cm[i] = 0;
         if (!j->alive) { viper_cmd_neutral(&cmd[i]); continue; }
         if (i < n && !e->agent[i].done) viper_action_to_cmd(j, e->actions + i * VIPER_ACT_BRANCHES, &cmd[i], &wpn[i], &cm[i]);
+        else if (e->red_external && i >= n && j->team == 1) viper_action_to_cmd(j, e->red_actions + i * VIPER_ACT_BRANCHES, &cmd[i], &wpn[i], &cm[i]);
         else viper_autopilot_cmd(e, i, &cmd[i], &wpn[i], &cm[i]);
     }
 
@@ -355,9 +419,15 @@ void viper_env_step(ViperEnv* e) {
     }
 
     enemies_alive = count_enemy_jets(e, 0);
-    int sams_alive = 0, armor_alive = 0;
+    int sams_alive = 0, cas_targets_alive = 0;
     for (int s = 0; s < VIPER_MAX_SAMS; s++) sams_alive += e->sams[s].alive;
-    for (int g = 0; g < VIPER_MAX_GROUND; g++) if (e->ground[g].alive && e->ground[g].type != GU_FRIENDLY_TROOPS) armor_alive++;
+    for (int g = 0; g < VIPER_MAX_GROUND; g++)
+        if (e->ground[g].alive && e->ground[g].type == GU_HOSTILE_ARMOR) cas_targets_alive++;
+
+    if (e->intent_shifts && e->scenario_cur != SCEN_TRAFFIC_OPS && e->time_s >= e->next_shift_s) {
+        e->next_shift_s = e->time_s + viper_rndf(e, 25.0f, 60.0f);
+        for (int i = 0; i < n; i++) if (e->jets[i].alive && !e->agent[i].done) apply_intent_shift(e, i);
+    }
 
     all_done = 1;
     for (int i = 0; i < n; i++) {
@@ -379,10 +449,22 @@ void viper_env_step(ViperEnv* e) {
                 if (j->wow) r -= 0.002f * fminf(fabsf(cr) / 10.0f, 1.0f);
                 if (a->atc == ATC_FREE_AIRSPACE) success = 1;
             } else {
-                Vec3 aim = v3(300.0f, 0, 0);
-                phi = -v3len(v3sub(aim, j->rb.pos)) / 8000.0f;
-                if (!j->wow && al < 300.0f && al > -4000.0f)
-                    r -= 0.003f * fabsf(vclampf((atan2f(hh, fmaxf(300.0f - al, 50.0f)) / DEG2RAD - 3.0f) / 5.0f, -1, 1));
+                float dx = al - 300.0f;
+                float dist = sqrtf(dx * dx + cr * cr);
+                float h_ref = fmaxf(300.0f - al, 0.0f) * tanf(3.0f * DEG2RAD);
+                float glide_err = hh - h_ref;
+                float heading_err = atan2f(sinf(j->yaw - e->runway.heading),
+                                           cosf(j->yaw - e->runway.heading));
+                float vh = -j->rb.vel.z;
+                float sink_ref = -vclampf(j->gs * tanf(3.0f * DEG2RAD), 1.0f, 8.0f);
+                if (hh < 18.0f) sink_ref = -fmaxf(0.35f, 0.17f * hh);
+                /* Potential shaping supplies dense localizer, glideslope,
+                   runway-heading and safe-flare sink feedback. */
+                phi = -dist / 8000.0f
+                      -0.20f * smooth_abs(cr / 50.0f)
+                      -0.20f * smooth_abs(glide_err / 50.0f)
+                      -0.10f * smooth_abs(heading_err / 0.2f)
+                      -0.10f * smooth_abs((vh - sink_ref) / 5.0f);
                 if (j->wow && al > 0.0f && al < 2700.0f && fabsf(cr) < 22.5f && j->gs < 3.0f) success = 1;
                 if (j->wow && (al < -50.0f || al > 2700.0f || fabsf(cr) > 22.5f)) { r -= 0.5f; dead = 1; j->alive = 0; }  /* off-runway */
             }
@@ -401,10 +483,25 @@ void viper_env_step(ViperEnv* e) {
         case SCEN_CAS:
             phi = combat_potential(e, i);
             r += 0.2f * (phi - a->phi_prev);
-            if (armor_alive == 0) success = 1;
+            if (cas_targets_alive == 0) success = 1;
             break;
         }
         a->phi_prev = phi;
+        if (e->intent_shifts && e->scenario_cur != SCEN_TRAFFIC_OPS && j->alive) {
+            /* intent compliance: dense progress toward the commander's current tasking (bounded autonomy:
+               no penalty while a missile warning is active - the pilot may break off and resume) */
+            int mode = a->intent.mode;
+            if (mode == MODE_RTB || mode == MODE_ESCORT) {
+                float pi = intent_potential(e, i);
+                r += 0.3f * (pi - a->phi_intent_prev);
+                a->phi_intent_prev = pi;
+                float dx = a->intent.wp.x - j->rb.pos.x, dy = a->intent.wp.y - j->rb.pos.y;
+                if (mode == MODE_RTB && dx * dx + dy * dy < 4000.0f * 4000.0f) success = 1;   /* returned to base */
+            }
+            int ammo = j->n_amraam + j->n_aim9 + j->n_harm + j->n_bomb + j->gun_rounds / 10;
+            if (a->ammo_prev > 0 && ammo < a->ammo_prev && a->intent.roe == 0) r -= 0.1f;   /* weapons-tight violation */
+            a->ammo_prev = (int16_t)ammo;
+        }
         if (e->scenario_cur != SCEN_TRAFFIC_OPS && j->alive && j->agl < 150.0f && j->V > 80.0f) r -= 0.01f;   /* low-altitude hazard */
         if (dead) { r -= 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_crash++; }
         else if (success) { r += 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_success++; }
@@ -416,6 +513,14 @@ void viper_env_step(ViperEnv* e) {
     e->log.ep_len = e->tick;
 
     if (all_done || truncate) {
+        /* Preserve the actual final state before auto-reset replaces observations.
+           The trainer consumes this only for truncations; terminal episodes do not bootstrap. */
+        if (e->final_observations)
+            for (int i = 0; i < n; i++)
+                write_obs(e, i, e->final_observations + (size_t)i * VIPER_OBS_DIM);
+        if (e->final_privileged)
+            for (int i = 0; i < n; i++)
+                viper_env_privileged(e, i, e->final_privileged + (size_t)i * VIPER_PRIV_DIM);
         for (int i = 0; i < n; i++) {
             if (!e->agent[i].done) {
                 if (truncate) e->truncations[i] = 1; else e->terminals[i] = 1;

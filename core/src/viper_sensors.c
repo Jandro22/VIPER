@@ -89,8 +89,13 @@ void viper_sensors_update(ViperEnv* e) {
             if (seen) m |= (1ull << c);
         }
         e->trk_own[i] = m;
-        e->trk_team[j->team & 1] |= m;
     }
+    /* Link-16 style datalink: teammates' tracks arrive 0.2 s (two 10 Hz frames) late; own tracks are current. */
+    for (int i = 0; i < e->n_jets; i++) {
+        if (!e->jets[i].alive) continue;
+        e->trk_team[e->jets[i].team & 1] |= e->trk_hist[1][i];
+    }
+    for (int i = 0; i < VIPER_MAX_JETS; i++) { e->trk_hist[1][i] = e->trk_hist[0][i]; e->trk_hist[0][i] = e->trk_own[i]; }
     /* ESM geolocation of emitting SAMs is shared with the blue datalink */
     for (int s = 0; s < VIPER_MAX_SAMS; s++)
         if (e->sams[s].alive && e->sams[s].state != SAM_RADAR_OFF) e->trk_team[0] |= 1ull << (ENT_SAM0 + s);

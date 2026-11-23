@@ -10,7 +10,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "bindings", "puffer"))
 sys.path.insert(0, os.path.join(ROOT, "train"))
 from viper_puffer import ViperVecEnv, ACT_BINS, OBS_DIM, SCENARIOS  # noqa: E402,F401
-from models.entity_attention import ViperNet, sample_actions  # noqa: E402,F401
+from models.entity_attention import ViperNet, sample_actions, OWN_DIM  # noqa: E402,F401
 
 MODE_NAMES = ["takeoff", "land", "escort", "air", "sead", "cas", "rtb"]
 
@@ -56,15 +56,17 @@ def evaluate(net, dev, scenario="traffic", level=0, n_envs=128, episodes=400, de
     env.reset()
     net.eval()
     h = net.initial_state(env.total_agents, dev)
+    amp_enabled = dev.type == "cuda" and torch.cuda.is_bf16_supported()
     res = {}
     done_total = 0
     rec_n = 0
     recording = False
-    mode_prev = env.observations[:, 44:51].argmax(1).copy()
+    mode_prev = env.observations[:, OWN_DIM:OWN_DIM + 7].argmax(1).copy()
     t0 = time.time()
     for it in range(max_vec_steps):
         obs = torch.from_numpy(env.observations).to(dev)
-        logits, h = net.step(obs, h)
+        with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp_enabled):
+            logits, h = net.step(obs, h)
         a, _, _ = sample_actions(logits, deterministic)
         o, r, t, tr = env.step(a.cpu().numpy().astype(np.int32))
         done = (t | tr).astype(bool)
@@ -78,10 +80,10 @@ def evaluate(net, dev, scenario="traffic", level=0, n_envs=128, episodes=400, de
             done_total += 1
         if done.any():
             h[torch.from_numpy(done).to(dev)] = 0.0
-        mode_prev = np.where(done, env.observations[:, 44:51].argmax(1), mode_prev)
-        if acmi_dir and not recording and rec_n < acmi_count and env.observations[0, 44:51].max() > 0:
+        mode_prev = np.where(done, env.observations[:, OWN_DIM:OWN_DIM + 7].argmax(1), mode_prev)
+        if acmi_dir and not recording and rec_n < acmi_count and env.observations[0, OWN_DIM:OWN_DIM + 7].max() > 0:
             os.makedirs(acmi_dir, exist_ok=True)
-            mname = MODE_NAMES[int(env.observations[0, 44:51].argmax())]
+            mname = MODE_NAMES[int(env.observations[0, OWN_DIM:OWN_DIM + 7].argmax())]
             env.acmi_start(0, os.path.join(acmi_dir, f"ep{rec_n}_{mname}.acmi"), f"VIPER {scenario} {mname}")
             recording = True
             rec_n += 1

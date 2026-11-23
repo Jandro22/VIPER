@@ -1,0 +1,24 @@
+# Stage 2: mission specialists - BVR/WVR, SEAD, CAS in mixed batches with ~20% traffic replay (mixed = uniform over 5 scenarios)
+name: stage2
+scenario: mixed
+num_envs: 512
+num_agents: 1
+horizon: 64
+total_steps: 60000000
+curriculum_start: 1
+curriculum_max: 6
+advance_success: 0.7
+curriculum_min_episodes: 300
+lr: 0.00007
+gamma: 0.995
+gae_lambda: 0.95
+clip: 0.2
+ent_coef: 0.003
+vf_coef: 0.5
+epochs: 3
+minibatches: 4
+bc_coef: 0.3
+bc_decay_iters: 200
+critic_warmup_iters: 6
+use_privileged: true
+seed: 2

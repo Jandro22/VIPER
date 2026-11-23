@@ -92,8 +92,8 @@ typedef struct {
 
 /* ---- FLCS pilot command (physical units; env maps MultiDiscrete bins to this) ---- */
 typedef struct {
-    float pitch;      /* air/gear-up: Nz command (G).  gear-down/WoW: pitch rate cmd (rad/s) */
-    float roll;       /* roll rate command rad/s */
+    float pitch;      /* gear-up: Nz (G); gear-down airborne: pitch target (rad); WoW: pitch rate (rad/s) */
+    float roll;       /* gear-down airborne: bank target (rad); otherwise roll rate (rad/s) */
     float nws;        /* nose-wheel steering -1..1 (ground) */
     float rudder;     /* pedal -1..1 */
     float throttle;   /* 0 idle .. 1 military */
@@ -185,8 +185,10 @@ typedef struct {
     uint8_t takeoff_done, landed, done;
     uint8_t sep_violation;
     float   hold_timer, phi_prev, E_prev;
-    float   ep_return, ap_i;
+    float   ep_return, ap_i, phi_intent_prev;
+    int16_t ammo_prev;
     int8_t  cycle;
+    int8_t  evade_dir;         /* stable bank direction while responding to a radar/missile threat */
     uint8_t radar_toggle_prev;
 } AgentState;
 
@@ -197,8 +199,13 @@ typedef struct {
 enum { SCEN_TRAFFIC_OPS = 0, SCEN_BVR, SCEN_WVR, SCEN_SEAD, SCEN_CAS, SCEN_MIXED };
 
 /* ---- environment (layout per TDD 5.1; allocated statically by the host) ---- */
-typedef struct {
+struct ViperEnv;
+typedef void (*ViperAiHook)(struct ViperEnv* e, int jet, ViperCmd* cmd, int* weapon, int* cm, void* user);
+
+typedef struct ViperEnv {
     float*   observations;
+    float*   final_observations; /* terminal state saved before auto-reset; truncated PPO bootstrap */
+    float*   final_privileged;   /* matching CTDE critic state for the final observation */
     int32_t* actions;
     float*   rewards;
     unsigned char* terminals;
@@ -219,6 +226,8 @@ typedef struct {
     /* sensor products (refreshed every env step) */
     uint64_t trk_own[VIPER_MAX_JETS];   /* bit per entity code 0..63 */
     uint64_t trk_team[2];
+    uint64_t trk_hist[2][VIPER_MAX_JETS]; /* own-track history for 0.2 s datalink latency */
+    uint8_t  intent_shifts; float next_shift_s;
     uint8_t  rwr[VIPER_MAX_JETS][VIPER_MAX_MISSILES + 40]; /* 0 none 1 search 2 lock 3 launch, by entity code */
     float    ev[VIPER_MAX_JETS];        /* event reward accumulated this step */
     uint8_t  n_traffic, scenario_cur;
@@ -226,6 +235,17 @@ typedef struct {
     uint32_t rng_state, tick, max_ticks;
     uint8_t  scenario_mode, curriculum_level;
     ViperLog log;
+
+    /* ---- live (game) mode and externally driven opponents ---- */
+    float    live_accum;
+    uint8_t  live_phase, player_jet /* 255 = none */, player_weapon, player_cm;
+    ViperCmd player_cmd;
+    ViperCmd live_cmd[VIPER_MAX_JETS];
+    int8_t   live_wpn[VIPER_MAX_JETS], live_cm[VIPER_MAX_JETS];
+    ViperAiHook ai_hook; void* ai_user;
+    uint8_t  red_external;                         /* 1: red jets read red_actions instead of the scripted pilot */
+    int32_t  red_actions[VIPER_MAX_JETS * 7];      /* indexed by jet*7 */
+    uint8_t  red_profile;                          /* 0 default, 1 BVR sniper, 2 defensive evader, 3 aggressive WVR */
 } ViperEnv;
 
 #endif /* VIPER_TYPES_H */

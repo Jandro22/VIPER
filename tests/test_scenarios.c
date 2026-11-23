@@ -17,6 +17,7 @@ int main(int argc, char** argv) {
         e.observations = obs; e.actions = act; e.rewards = rew; e.terminals = te; e.truncations = tr;
         viper_env_init(&e, 777u + sc, 1, sc, level);
         int ok = 0, crash = 0, trunc = 0, n = 0;
+        int traffic_n[2] = {0, 0}, traffic_ok[2] = {0, 0};
         float ret = 0;
         long guard = 0;
         while (n < episodes && guard++ < 4000000) {
@@ -25,11 +26,20 @@ int main(int argc, char** argv) {
             ret += rew[0];
             if (te[0] || tr[0]) {
                 n++;
+                if (sc == 0 && e.log.last_mode < 2) {
+                    int mode = e.log.last_mode;
+                    traffic_n[mode]++;
+                    if (te[0] && rew[0] > 0.5f) traffic_ok[mode]++;
+                }
                 if (tr[0]) trunc++; else if (rew[0] > 0.5f) ok++; else crash++;
                 if (getenv("VERBOSE")) printf("   ep mode=%d term=%d trunc=%d r=%.2f reason=%d x=%.0f agl=%.0f\n", e.log.last_mode, te[0], tr[0], rew[0], e.log.last_crash, e.log.last_x, e.log.last_agl);
             }
         }
         printf("%-12s episodes=%d success=%d crash/dead=%d timeout=%d  mean_ret_per_step=%.4f\n", NAMES[sc], n, ok, crash, trunc, ret / (float)(guard + 1));
+        if (sc == 0)
+            printf("  teacher takeoff=%d/%d (%.1f%%), landing=%d/%d (%.1f%%)\n",
+                   traffic_ok[0], traffic_n[0], 100.0f * traffic_ok[0] / (float)(traffic_n[0] ? traffic_n[0] : 1),
+                   traffic_ok[1], traffic_n[1], 100.0f * traffic_ok[1] / (float)(traffic_n[1] ? traffic_n[1] : 1));
         if (sc == 0 && ok < n * 0.6) fail = 1;
     }
     printf(fail ? "SCENARIOS: traffic-ops autopilot success below 60%%\n" : "SCENARIOS: done\n");

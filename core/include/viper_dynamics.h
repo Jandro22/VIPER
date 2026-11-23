@@ -26,7 +26,10 @@ void  viper_atmosphere(float h_m, float* rho, float* T, float* a, float* p);
 void  viper_aero_eval(const JetState* j, Vec3 vb, Vec3 omega, float h_msl, float h_wing_agl,
                       const ViperWorld* w, ViperAeroOut* out);
 float viper_aero_cl_table(float alpha_rad);              /* CL at alpha (subsonic table) */
+float viper_aero_cl_at(float alpha_rad, float qbar, float rho); /* CL including LEF schedule */
 float viper_aero_cm0(float alpha_rad);                   /* pitching moment coeff at de = 0 */
+float viper_aero_cm_at(float alpha_rad, float de_rad);    /* zero-rate pitching moment at alpha/de */
+float viper_aero_cm_at_state(float alpha_rad, float de_rad, float qbar, float rho);
 float viper_engine_thrust(const JetState* j, float rho, float mach, const ViperWorld* w);
 float viper_engine_fuel_flow(const JetState* j, float thrust_dry, float thrust_wet);
 

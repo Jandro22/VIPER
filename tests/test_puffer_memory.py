@@ -13,7 +13,9 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "bindings", "puffer"))
+sys.path.insert(0, os.path.join(HERE, "..", "train"))
 from viper_puffer import ViperVecEnv, ACT_BINS, OBS_DIM, SCENARIOS  # noqa: E402
+from models.entity_attention import OWN_DIM  # noqa: E402
 
 FAILS = []
 
@@ -89,10 +91,53 @@ def test_hygiene():
     import viper_binding as vb
     try:
         vb.create(4, 1, 0, 0, 1, np.zeros((3, OBS_DIM), np.float32), np.zeros((4, 7), np.int32), np.zeros(4, np.float32),
-                  np.zeros(4, np.uint8), np.zeros(4, np.uint8), 1)
+                  np.zeros(4, np.uint8), np.zeros(4, np.uint8), np.zeros((4, OBS_DIM), np.float32),
+                  np.zeros((4, 16), np.float32), 1)
         check(False, "undersized obs buffer should be rejected")
     except ValueError:
         check(True, "undersized observation buffer rejected with ValueError")
+    env.close()
+
+
+def test_ils_features():
+    print("[high-resolution ILS observations]")
+    env = ViperVecEnv(128, 1, "traffic", 3, seed=29, num_threads=4)
+    env.reset()
+    o = env.observations.copy()
+    land = o[:, OWN_DIM + 1] > 0.5
+    check(OBS_DIM == 289, f"observation ABI includes 5 ILS features (dim={OBS_DIM})")
+    check(land.any(), "traffic batch contains landing-mode arrivals")
+    if land.any():
+        x = o[land]
+        expected = np.stack((np.tanh(x[:, 1] * 100.0),
+                             np.tanh(x[:, 22] * 15.0),
+                             np.tanh(x[:, 35] * 4.0)), axis=1)
+        check(np.isfinite(x[:, 44:49]).all() and (np.abs(x[:, 44:49]) <= 1.0001).all(),
+              "all five terminal cues are finite and bounded")
+        check(np.allclose(x[:, 44:47], expected, atol=1e-5),
+              "radar altitude, sink rate, and localizer retain high-resolution scale")
+    env.close()
+
+
+def test_truncation_buffers():
+    print("[truncation bootstrap buffers]")
+    env = ViperVecEnv(128, 1, "cas", 0, seed=137, num_threads=4)
+    env.reset()
+    found = False
+    for _ in range(3200):
+        _, _, term, trunc = env.step(env.teacher_actions())
+        rows = trunc.astype(bool)
+        if rows.any():
+            final_obs = env.final_observations[rows]
+            final_priv = env.final_privileged[rows]
+            reset_obs = env.observations[rows]
+            check(np.isfinite(final_obs).all() and np.isfinite(final_priv).all(),
+                  "final observation and privileged state are finite at timeout")
+            check(not np.allclose(final_obs, reset_obs),
+                  "timeout bootstrap reads the terminal state, not the auto-reset observation")
+            found = True
+            break
+    check(found, "a scripted CAS timeout exercised the truncation path")
     env.close()
 
 
@@ -150,6 +195,8 @@ def test_speed():
 if __name__ == "__main__":
     test_scaling()
     test_hygiene()
+    test_ils_features()
+    test_truncation_buffers()
     test_stagger()
     test_memory()
     test_speed()

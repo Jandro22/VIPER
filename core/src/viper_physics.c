@@ -104,7 +104,8 @@ void viper_jet_spawn_air(JetState* j, float x, float y, float alt, float hdg, fl
     float lo = 0.0f, hi = 25.0f * DEG2RAD;
     for (int i = 0; i < 30; i++) {
         float mid = 0.5f * (lo + hi);
-        if (viper_aero_cl_table(mid) < cl_req) lo = mid; else hi = mid;
+        float qbar = 0.5f * rho * speed * speed;
+        if (viper_aero_cl_at(mid, qbar, rho) < cl_req) lo = mid; else hi = mid;
     }
     float alpha = 0.5f * (lo + hi);
     j->rb.pos = v3(x, y, -alt);

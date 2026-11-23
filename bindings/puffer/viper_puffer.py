@@ -40,12 +40,15 @@ class ViperVecEnv:
         n = self.total_agents
         # contiguous buffers allocated ONCE; C writes into them in place
         self.observations = np.zeros((n, OBS_DIM), dtype=np.float32)
+        self.final_observations = np.zeros((n, OBS_DIM), dtype=np.float32)
+        self.final_privileged = np.zeros((n, PRIV_DIM), dtype=np.float32)
         self.actions = np.zeros((n, N_BRANCH), dtype=np.int32)
         self.rewards = np.zeros(n, dtype=np.float32)
         self.terminals = np.zeros(n, dtype=np.uint8)
         self.truncations = np.zeros(n, dtype=np.uint8)
         self._h = vb.create(self.num_envs, self.num_agents, int(scenario), int(curriculum), int(seed) & 0xFFFFFFFF,
                             self.observations, self.actions, self.rewards, self.terminals, self.truncations,
+                            self.final_observations, self.final_privileged,
                             int(num_threads))
         self.single_observation_shape = (OBS_DIM,)
         self.single_action_nvec = np.array(ACT_BINS, dtype=np.int64)
@@ -85,6 +88,22 @@ class ViperVecEnv:
 
     def ticks(self):
         return vb.ticks(self._h)
+
+    # ---- league / external red control ----
+    def set_red_envs(self, mask, profiles):
+        vb.set_red_envs(self._h, np.ascontiguousarray(mask, dtype=np.uint8), np.ascontiguousarray(profiles, dtype=np.uint8))
+
+    def red_obs(self):
+        out = np.zeros((self.num_envs, 4, OBS_DIM), dtype=np.float32)
+        valid = np.zeros((self.num_envs, 4), dtype=np.uint8)
+        vb.red_obs(self._h, out, valid)
+        return out, valid
+
+    def set_red_actions(self, act):
+        vb.set_red_actions(self._h, np.ascontiguousarray(act, dtype=np.int32))
+
+    def scenario_of(self):
+        return np.array(vb.scenario_of(self._h))
 
     def set_curriculum(self, level):
         vb.set_curriculum(self._h, int(level))

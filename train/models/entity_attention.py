@@ -1,6 +1,6 @@
 """entity_attention.py - Set-attention entity encoder + GRU actor with an asymmetric (CTDE) critic.
 
-obs layout (284) = ownship/airspace 44 | commander intent 16 | 16 entity slots x 14 (slot[0] = valid mask)
+obs layout (289) = ownship/airspace 49 | commander intent 16 | 16 entity slots x 14 (slot[0] = valid mask)
 Actor : entity encoder -> fusion MLP -> GRUCell(128) -> 7 factorised categorical heads (11,11,7,5,2,5,4)
 Critic: GRU output + privileged encoder (16 critic-only floats) -> scalar value (training only)
 Export path (`ActorOnly`) contains no critic / privileged inputs and is ONNX friendly (GRUCell, no loops).
@@ -8,11 +8,13 @@ Export path (`ActorOnly`) contains no critic / privileged inputs and is ONNX fri
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
+from torch.nn.utils.rnn import pack_sequence, pad_packed_sequence
 
-OBS_DIM = 284
-OWN_DIM = 44
+OBS_DIM = 289
+OWN_DIM = 49
 INTENT_DIM = 16
-HEAD_DIM = OWN_DIM + INTENT_DIM          # 60
+HEAD_DIM = OWN_DIM + INTENT_DIM          # 65
 SLOTS = 16
 SLOT_DIM = 14
 PRIV_DIM = 16
@@ -56,6 +58,14 @@ class ViperNet(nn.Module):
         self.fuse = nn.Sequential(nn.Linear(HEAD_DIM + 128, 256), nn.LayerNorm(256), nn.SiLU(),
                                   nn.Linear(256, 256), nn.LayerNorm(256), nn.SiLU())
         self.gru = nn.GRUCell(256, hidden)
+        # PPO/BC updates use cuDNN's fused sequence kernel. Share the exact
+        # GRUCell parameters so one-step inference/export remains unchanged.
+        self.gru_seq = nn.GRU(256, hidden)
+        self.gru_seq.weight_ih_l0 = self.gru.weight_ih
+        self.gru_seq.weight_hh_l0 = self.gru.weight_hh
+        self.gru_seq.bias_ih_l0 = self.gru.bias_ih
+        self.gru_seq.bias_hh_l0 = self.gru.bias_hh
+        self.gru_seq._init_flat_weights()
         self.actor = nn.Linear(hidden, N_LOGITS)
         self.priv = nn.Sequential(nn.Linear(PRIV_DIM, 128), nn.SiLU())
         self.critic = nn.Sequential(nn.Linear(hidden + 128, 128), nn.SiLU(), nn.Linear(128, 1))
@@ -74,7 +84,7 @@ class ViperNet(nn.Module):
         return z.reshape(*lead, -1)
 
     def step(self, obs, h):
-        """One decision step. obs [B,284], h [B,128] -> logits [B,45], h'."""
+        """One decision step. obs [B,289], h [B,128] -> logits [B,45], h'."""
         z = self.features(obs)
         h2 = self.gru(z, h)
         return self.actor(h2), h2
@@ -85,20 +95,41 @@ class ViperNet(nn.Module):
         return self.critic(torch.cat([h, self.priv(priv)], dim=-1)).squeeze(-1)
 
     def unroll(self, obs, h0, done_prev, priv=None):
-        """obs [T,B,284]; h0 [B,128]; done_prev [T,B] = 1 if the episode ended at t-1 (reset h before step t).
+        """obs [T,B,289]; h0 [B,128]; done_prev [T,B] = 1 if the episode ended at t-1 (reset h before step t).
         Returns logits [T,B,45], values [T,B], h_T."""
         T, B = obs.shape[:2]
         z = self.features(obs)                                   # batched encoder over T*B
-        h = h0
-        hs = []
-        for t in range(T):
-            h = h * (1.0 - done_prev[t]).unsqueeze(-1)
-            h = self.gru(z[t], h)
-            hs.append(h)
-        H = torch.stack(hs)                                      # [T,B,128]
+        # Split each environment at episode resets, then pack the variable
+        # contiguous runs into one fused cuDNN GRU call. This preserves exact
+        # reset semantics without a Python GRUCell call at every time step.
+        reset_np = done_prev.detach().to("cpu").bool().numpy()
+        segments = []
+        for b in range(B):
+            start = 0
+            for t in np.flatnonzero(reset_np[:, b]):
+                t = int(t)
+                if t > start:
+                    segments.append((b, start, t))
+                start = t
+            if start < T:
+                segments.append((b, start, T))
+        seqs = [z[s:e, b] for b, s, e in segments]
+        h_init = torch.stack([
+            h0[b] * (0.0 if (s > 0 or reset_np[0, b]) else 1.0)
+            for b, s, _ in segments
+        ], dim=0).to(z.dtype).unsqueeze(0)
+        packed = pack_sequence(seqs, enforce_sorted=False)
+        packed_out, h_last = self.gru_seq(packed, h_init)
+        packed_H, _ = pad_packed_sequence(packed_out)
+        H = z.new_zeros(T, B, self.hidden)
+        h_T = z.new_zeros(B, self.hidden)
+        for i, (b, s, e) in enumerate(segments):
+            H[s:e, b] = packed_H[:e - s, i]
+            if e == T:
+                h_T[b] = h_last[0, i]
         logits = self.actor(H)
         v = self.critic(torch.cat([H, self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))], dim=-1)).squeeze(-1)
-        return logits, v, h
+        return logits, v, h_T
 
     def initial_state(self, batch, device):
         return torch.zeros(batch, self.hidden, device=device)
@@ -123,7 +154,7 @@ def split_logits(logits):
 def sample_actions(logits, deterministic=False):
     acts, logp, ent = [], 0.0, 0.0
     for l in split_logits(logits):
-        lp = F.log_softmax(l, dim=-1)
+        lp = F.log_softmax(l.float(), dim=-1)
         a = lp.argmax(-1) if deterministic else torch.multinomial(lp.exp().reshape(-1, l.shape[-1]), 1).reshape(lp.shape[:-1])
         acts.append(a)
         logp = logp + lp.gather(-1, a.unsqueeze(-1)).squeeze(-1)
@@ -134,16 +165,22 @@ def sample_actions(logits, deterministic=False):
 def evaluate_actions(logits, actions):
     logp, ent = 0.0, 0.0
     for i, l in enumerate(split_logits(logits)):
-        lp = F.log_softmax(l, dim=-1)
+        lp = F.log_softmax(l.float(), dim=-1)
         logp = logp + lp.gather(-1, actions[..., i].long().unsqueeze(-1)).squeeze(-1)
         ent = ent - (lp.exp() * lp).sum(-1)
     return logp, ent
 
 
-def bc_loss(logits, actions):
+def bc_loss(logits, actions, sample_weight=None):
     loss = 0.0
     for i, l in enumerate(split_logits(logits)):
-        loss = loss + F.cross_entropy(l.reshape(-1, l.shape[-1]), actions[..., i].reshape(-1).long())
+        ce = F.cross_entropy(l.reshape(-1, l.shape[-1]), actions[..., i].reshape(-1).long(),
+                             reduction="none").reshape(actions.shape[:-1])
+        if sample_weight is not None:
+            w = sample_weight.to(device=ce.device, dtype=ce.dtype)
+            loss = loss + (ce * w).sum() / w.sum().clamp_min(1.0)
+        else:
+            loss = loss + ce.mean()
     return loss
 
 

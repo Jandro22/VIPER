@@ -1,6 +1,6 @@
 /* binding.c - zero-copy CPython bridge from numpy/shared-memory buffers to libviper.
  *
- * The caller (PufferLib vecenv, or viper_puffer.py) allocates the five contiguous buffers once:
+ * The caller (PufferLib vecenv, or viper_puffer.py) allocates the shared contiguous buffers once:
  *   obs  float32 [n_envs*n_agents, OBS_DIM]     actions int32 [n_envs*n_agents, 7]
  *   rew  float32 [n_envs*n_agents]              term/trunc uint8 [n_envs*n_agents]
  * Each ViperEnv gets pointers into a slice of those buffers; nothing is copied. step() releases the GIL
@@ -51,7 +51,7 @@ typedef struct Pool Pool;
 typedef struct {
     int n_envs, n_agents, n_threads;
     ViperEnv* envs;                 /* calloc'd once at create time (never during step) */
-    Py_buffer b_obs, b_act, b_rew, b_term, b_trunc;
+    Py_buffer b_obs, b_act, b_rew, b_term, b_trunc, b_final_obs, b_final_priv;
     Pool* pool;
     ViperAcmi acmi; int acmi_env; uint32_t acmi_last;
 } Vec;
@@ -150,6 +150,8 @@ static void vec_free(Vec* v) {
     if (v->b_rew.obj) PyBuffer_Release(&v->b_rew);
     if (v->b_term.obj) PyBuffer_Release(&v->b_term);
     if (v->b_trunc.obj) PyBuffer_Release(&v->b_trunc);
+    if (v->b_final_obs.obj) PyBuffer_Release(&v->b_final_obs);
+    if (v->b_final_priv.obj) PyBuffer_Release(&v->b_final_priv);
     free(v);
 }
 static void capsule_destructor(PyObject* cap) { vec_free((Vec*)PyCapsule_GetPointer(cap, "viper.vec")); }
@@ -165,12 +167,13 @@ static int check_buf(Py_buffer* b, const char* name, Py_ssize_t need_bytes, int 
     return 1;
 }
 
-/* create(n_envs, n_agents, scenario, curriculum, seed, obs, actions, rewards, terminals, truncations, n_threads) */
+/* create(n_envs, n_agents, scenario, curriculum, seed, obs, actions, rewards, terminals, truncations,
+ *        final_obs, final_privileged, n_threads) */
 static PyObject* py_create(PyObject* self, PyObject* args) {
     int n_envs, n_agents, scenario, curriculum, n_threads; unsigned int seed;
-    PyObject *o_obs, *o_act, *o_rew, *o_term, *o_trunc;
-    if (!PyArg_ParseTuple(args, "iiiiIOOOOOi", &n_envs, &n_agents, &scenario, &curriculum, &seed,
-                          &o_obs, &o_act, &o_rew, &o_term, &o_trunc, &n_threads)) return 0;
+    PyObject *o_obs, *o_act, *o_rew, *o_term, *o_trunc, *o_final_obs, *o_final_priv;
+    if (!PyArg_ParseTuple(args, "iiiiIOOOOOOOi", &n_envs, &n_agents, &scenario, &curriculum, &seed,
+                          &o_obs, &o_act, &o_rew, &o_term, &o_trunc, &o_final_obs, &o_final_priv, &n_threads)) return 0;
     if (n_envs < 1 || n_agents < 1 || n_agents > 4) { PyErr_SetString(PyExc_ValueError, "bad n_envs/n_agents"); return 0; }
     Vec* v = (Vec*)calloc(1, sizeof(Vec));
     v->n_envs = n_envs; v->n_agents = n_agents; v->n_threads = n_threads;
@@ -179,8 +182,12 @@ static PyObject* py_create(PyObject* self, PyObject* args) {
         PyObject_GetBuffer(o_act, &v->b_act, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
         PyObject_GetBuffer(o_rew, &v->b_rew, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
         PyObject_GetBuffer(o_term, &v->b_term, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
-        PyObject_GetBuffer(o_trunc, &v->b_trunc, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) { vec_free(v); return 0; }
+        PyObject_GetBuffer(o_trunc, &v->b_trunc, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
+        PyObject_GetBuffer(o_final_obs, &v->b_final_obs, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
+        PyObject_GetBuffer(o_final_priv, &v->b_final_priv, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) { vec_free(v); return 0; }
     if (!check_buf(&v->b_obs, "observations", (Py_ssize_t)(na * VIPER_OBS_DIM * sizeof(float)), 1) ||
+        !check_buf(&v->b_final_obs, "final observations", (Py_ssize_t)(na * VIPER_OBS_DIM * sizeof(float)), 1) ||
+        !check_buf(&v->b_final_priv, "final privileged state", (Py_ssize_t)(na * VIPER_PRIV_DIM * sizeof(float)), 1) ||
         !check_buf(&v->b_act, "actions", (Py_ssize_t)(na * VIPER_ACT_BRANCHES * sizeof(int32_t)), 1) ||
         !check_buf(&v->b_rew, "rewards", (Py_ssize_t)(na * sizeof(float)), 1) ||
         !check_buf(&v->b_term, "terminals", (Py_ssize_t)na, 1) ||
@@ -190,6 +197,8 @@ static PyObject* py_create(PyObject* self, PyObject* args) {
     for (int i = 0; i < n_envs; i++) {
         ViperEnv* e = &v->envs[i];
         e->observations = (float*)v->b_obs.buf + (size_t)i * n_agents * VIPER_OBS_DIM;
+        e->final_observations = (float*)v->b_final_obs.buf + (size_t)i * n_agents * VIPER_OBS_DIM;
+        e->final_privileged = (float*)v->b_final_priv.buf + (size_t)i * n_agents * VIPER_PRIV_DIM;
         e->actions = (int32_t*)v->b_act.buf + (size_t)i * n_agents * VIPER_ACT_BRANCHES;
         e->rewards = (float*)v->b_rew.buf + (size_t)i * n_agents;
         e->terminals = (unsigned char*)v->b_term.buf + (size_t)i * n_agents;
@@ -335,6 +344,76 @@ static PyObject* py_acmi_stop(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+/* set_red(handle, external, profile) : external=1 -> red jets are driven by red_actions; profile applies from next reset */
+static PyObject* py_set_red(PyObject* self, PyObject* args) {
+    PyObject* cap; int ext, prof; if (!PyArg_ParseTuple(args, "Oii", &cap, &ext, &prof)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) { v->envs[i].red_external = (uint8_t)ext; v->envs[i].red_profile = (uint8_t)prof; }
+    Py_RETURN_NONE;
+}
+
+/* set_red_envs(handle, mask uint8[n_envs], profiles uint8[n_envs]) : per-env external flag + exploiter profile */
+static PyObject* py_set_red_envs(PyObject* self, PyObject* args) {
+    PyObject *cap, *m, *pr; if (!PyArg_ParseTuple(args, "OOO", &cap, &m, &pr)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    Py_buffer bm, bp;
+    if (PyObject_GetBuffer(m, &bm, PyBUF_C_CONTIGUOUS) < 0) return 0;
+    if (PyObject_GetBuffer(pr, &bp, PyBUF_C_CONTIGUOUS) < 0) { PyBuffer_Release(&bm); return 0; }
+    if (bm.len != v->n_envs || bp.len != v->n_envs) { PyBuffer_Release(&bm); PyBuffer_Release(&bp); PyErr_SetString(PyExc_ValueError, "bad mask size"); return 0; }
+    for (int i = 0; i < v->n_envs; i++) { v->envs[i].red_external = ((unsigned char*)bm.buf)[i]; v->envs[i].red_profile = ((unsigned char*)bp.buf)[i]; }
+    PyBuffer_Release(&bm); PyBuffer_Release(&bp);
+    Py_RETURN_NONE;
+}
+
+/* red_obs(handle, out float32[n_envs,4,OBS_DIM], valid uint8[n_envs,4]) */
+static PyObject* py_red_obs(PyObject* self, PyObject* args) {
+    PyObject *cap, *out, *valid; if (!PyArg_ParseTuple(args, "OOO", &cap, &out, &valid)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    Py_buffer bo, bv;
+    if (PyObject_GetBuffer(out, &bo, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) return 0;
+    if (PyObject_GetBuffer(valid, &bv, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) { PyBuffer_Release(&bo); return 0; }
+    if ((size_t)bo.len != (size_t)v->n_envs * 4 * VIPER_OBS_DIM * sizeof(float) || (size_t)bv.len != (size_t)v->n_envs * 4) {
+        PyBuffer_Release(&bo); PyBuffer_Release(&bv); PyErr_SetString(PyExc_ValueError, "bad red buffer size"); return 0; }
+    for (int i = 0; i < v->n_envs; i++) {
+        ViperEnv* e = &v->envs[i];
+        for (int k = 0; k < 4; k++) {
+            int j = e->n_agents + k;
+            float* o = (float*)bo.buf + ((size_t)i * 4 + k) * VIPER_OBS_DIM;
+            unsigned char* vl = (unsigned char*)bv.buf + (size_t)i * 4 + k;
+            if (j < e->n_jets && e->jets[j].team == 1) { viper_env_write_obs_agent(e, j, o); *vl = e->jets[j].alive; }
+            else { memset(o, 0, VIPER_OBS_DIM * sizeof(float)); *vl = 0; }
+        }
+    }
+    PyBuffer_Release(&bo); PyBuffer_Release(&bv);
+    Py_RETURN_NONE;
+}
+
+/* set_red_actions(handle, act int32[n_envs,4,7]) */
+static PyObject* py_set_red_actions(PyObject* self, PyObject* args) {
+    PyObject *cap, *act; if (!PyArg_ParseTuple(args, "OO", &cap, &act)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    Py_buffer ba;
+    if (PyObject_GetBuffer(act, &ba, PyBUF_C_CONTIGUOUS) < 0) return 0;
+    if ((size_t)ba.len != (size_t)v->n_envs * 4 * VIPER_ACT_BRANCHES * sizeof(int32_t)) { PyBuffer_Release(&ba); PyErr_SetString(PyExc_ValueError, "bad red action size"); return 0; }
+    for (int i = 0; i < v->n_envs; i++) {
+        ViperEnv* e = &v->envs[i];
+        for (int k = 0; k < 4; k++) {
+            int j = e->n_agents + k;
+            if (j < VIPER_MAX_JETS) memcpy(&e->red_actions[j * VIPER_ACT_BRANCHES], (int32_t*)ba.buf + ((size_t)i * 4 + k) * VIPER_ACT_BRANCHES, VIPER_ACT_BRANCHES * sizeof(int32_t));
+        }
+    }
+    PyBuffer_Release(&ba);
+    Py_RETURN_NONE;
+}
+
+static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
+    PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    PyObject* l = PyList_New(v->n_envs);
+    for (int i = 0; i < v->n_envs; i++) PyList_SET_ITEM(l, i, PyLong_FromLong(v->envs[i].scenario_cur));
+    return l;
+}
+
 static PyMethodDef methods[] = {
     { "create", py_create, METH_VARARGS, "create(n_envs,n_agents,scenario,curriculum,seed,obs,act,rew,term,trunc,n_threads)" },
     { "reset", py_reset, METH_VARARGS, "reset(handle)" },
@@ -347,6 +426,11 @@ static PyMethodDef methods[] = {
     { "acmi_start", py_acmi_start, METH_VARARGS, "acmi_start(handle,env,path,title)" },
     { "acmi_record", py_acmi_record, METH_VARARGS, "acmi_record(handle)" },
     { "acmi_stop", py_acmi_stop, METH_VARARGS, "acmi_stop(handle)" },
+    { "set_red", py_set_red, METH_VARARGS, "set_red(handle,external,profile)" },
+    { "set_red_envs", py_set_red_envs, METH_VARARGS, "set_red_envs(handle,mask,profiles)" },
+    { "red_obs", py_red_obs, METH_VARARGS, "red_obs(handle,out,valid)" },
+    { "set_red_actions", py_set_red_actions, METH_VARARGS, "set_red_actions(handle,act)" },
+    { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }
 };

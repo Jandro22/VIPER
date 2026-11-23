@@ -37,9 +37,12 @@ static void agent_intent(ViperEnv* e, int i, int mode, Vec3 wp, float alt, float
 }
 
 static void gen_traffic_ops(ViperEnv* e) {
-    int landing = (viper_rnd(e) % 100) < 40;
+    int landing = (viper_rnd(e) % 100) < 50;
     e->n_jets = e->n_agents;
     int nt = e->curriculum_level / 2; if (nt > 5) nt = 5;
+    float final_range = e->curriculum_level == 0 ? 1800.0f :
+                        e->curriculum_level == 1 ? 2400.0f :
+                        e->curriculum_level == 2 ? 4000.0f : 6500.0f;
     for (int i = 0; i < e->n_agents; i++) {
         AgentState* a = &e->agent[i];
         if (!landing) {
@@ -50,9 +53,15 @@ static void gen_traffic_ops(ViperEnv* e) {
             a->atc = ATC_HOLD_SHORT; a->hold_timer = 1.0f + 6.0f * (float)i + viper_rndf(e, 0, 3.0f);
             agent_intent(e, i, MODE_TAKEOFF_TRANSIT, v3(9000.0f, viper_rndf(e, -3000, 3000), -2000.0f), 1500.0f, 200.0f, 0);
         } else {
-            spawn_air(e, i, -6500.0f - 700.0f * (float)i, viper_rndf(e, -60.0f, 60.0f), 380.0f + 40.0f * (float)i,
-                      viper_rndf(e, -0.03f, 0.03f), 110.0f, 0, 0, 0, 0, 0);
+            /* Arrivals enter on a stabilized final; lateral pattern variation
+               belongs in ATC/pattern-entry scenarios, not the landing teacher gate. */
+            float along_start = final_range + 700.0f * (float)i;
+            float alt_start = (along_start + 300.0f) * tanf(3.0f * 0.017453293f) + 20.0f;
+            spawn_air(e, i, -along_start, 0.0f, alt_start,
+                      e->runway.heading, 110.0f, 0, 0, 0, 0, 0);
             e->jets[i].stores_kg = 400.0f; e->jets[i].n_stores = 2;
+            e->jets[i].gear_pos = 1.0f; e->jets[i].gear_cmd = 1;
+            e->jets[i].flcs_ground_mode = 1;
             a->atc = ATC_CLEARED_LAND; a->takeoff_done = 1;
             agent_intent(e, i, MODE_LAND, v3(300.0f, 0, 0), 0.0f, 78.0f, 0);
         }
@@ -108,7 +117,11 @@ static void gen_cas(ViperEnv* e) {
     Vec3 c = v3(22000.0f, viper_rndf(e, -3000, 3000), -(e->world.ground_elev));
     int g = 0;
     for (int k = 0; k < 4; k++, g++) {
-        e->ground[g].pos = v3(c.x + viper_rndf(e, -150, 150), c.y + viper_rndf(e, -150, 150), c.z);
+        /* A compact convoy gives the scripted single-pass teacher a tractable
+           run while retaining randomized placement within the attack lane. */
+        float along = ((float)k - 1.5f) * 50.0f + viper_rndf(e, -12.0f, 12.0f);
+        float cross = viper_rndf(e, -10.0f, 10.0f);
+        e->ground[g].pos = v3(c.x + along, c.y + cross, c.z);
         e->ground[g].type = GU_HOSTILE_ARMOR; e->ground[g].alive = 1;
     }
     for (int k = 0; k < 2; k++, g++) {
@@ -123,8 +136,8 @@ static void gen_cas(ViperEnv* e) {
         e->ground[g].type = GU_FRIENDLY_TROOPS; e->ground[g].alive = 1;
     }
     for (int i = 0; i < n; i++) {
-        spawn_air(e, i, -3000.0f, ((float)i - 0.5f * (float)(n - 1)) * 1200.0f, 3000.0f, 0.0f, 220.0f, 0, 0, 2, 0, 4);
-        agent_intent(e, i, MODE_CAS, v3(c.x, c.y, 0), 2000.0f, 220.0f, 1);
+        spawn_air(e, i, -3000.0f, c.y + ((float)i - 0.5f * (float)(n - 1)) * 300.0f, 3000.0f, 0.0f, 220.0f, 0, 0, 2, 0, 4);
+        agent_intent(e, i, MODE_CAS, v3(c.x, c.y, 0), 3000.0f, 220.0f, 1);
     }
     e->max_ticks = 3000;
 }

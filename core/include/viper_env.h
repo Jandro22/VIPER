@@ -9,11 +9,11 @@
 extern "C" {
 #endif
 
-#define VIPER_OWN_DIM     44
+#define VIPER_OWN_DIM     49
 #define VIPER_INTENT_DIM  16
 #define VIPER_SLOTS       16
 #define VIPER_SLOT_DIM    14
-#define VIPER_OBS_DIM     (VIPER_OWN_DIM + VIPER_INTENT_DIM + VIPER_SLOTS * VIPER_SLOT_DIM)   /* 284 */
+#define VIPER_OBS_DIM     (VIPER_OWN_DIM + VIPER_INTENT_DIM + VIPER_SLOTS * VIPER_SLOT_DIM)   /* 289 */
 #define VIPER_PRIV_DIM    16
 #define VIPER_ACT_BRANCHES 7
 
@@ -22,10 +22,12 @@ extern const int VIPER_BRANCH_BINS[VIPER_ACT_BRANCHES];
 
 /* Initialise (once) and reset. n_agents = RL-controlled blue jets (1..4); scenario = SCEN_*;
  * curriculum 0..10. Buffers (observations/actions/rewards/terminals/truncations) must be set by the host
- * before the first step: [n_agents*VIPER_OBS_DIM], [n_agents*7], [n_agents], [n_agents], [n_agents]. */
+ * before the first step: observations, actions, rewards, terminals, truncations, and optional terminal-state
+ * observation/privileged buffers for correct time-limit bootstrap before auto-reset. */
 void viper_env_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int curriculum);
 void viper_env_reset(ViperEnv* e);
 void viper_env_step(ViperEnv* e);                 /* one 10 Hz decision = 10 physics sub-steps */
+void viper_env_write_obs_agent(ViperEnv* e, int jet, float* out);   /* obs for ANY jet (red policy / live AI) */
 void viper_env_write_obs(ViperEnv* e);            /* refresh observation buffer (after reset) */
 void viper_env_privileged(const ViperEnv* e, int agent, float* out);   /* CTDE critic-only state */
 

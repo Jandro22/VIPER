@@ -1,13 +1,15 @@
 # Stage 1: airspace & flight - runway takeoff, terminal traffic, full-stop landing
-name: stage1
+name: stage1_final
 scenario: traffic
 num_envs: 512
 num_agents: 1
 horizon: 64
 total_steps: 30000000
-curriculum_start: 2
+curriculum_start: 0
 curriculum_max: 8
-advance_success: 0.85
+advance_success: 0.9
+curriculum_min_episodes: 200
+curriculum_mode_window: 200
 lr: 0.0001
 gamma: 0.995
 gae_lambda: 0.95

@@ -1,0 +1,16 @@
+#!/usr/bin/env python
+# scons platform=windows target=template_release godot_cpp=../../third_party/godot-cpp [onnx=C:/onnxruntime]
+import os
+
+godot_cpp = ARGUMENTS.get("godot_cpp", "../../third_party/godot-cpp")
+env = SConscript(os.path.join(godot_cpp, "SConstruct"))
+root = os.path.abspath("../..")
+env.Append(CPPPATH=[os.path.join(root, "core", "include")])
+src = Glob("viper_gdext.cpp")
+core = Glob(os.path.join(root, "core", "src", "*.c"))
+onnx = ARGUMENTS.get("onnx", "")
+if onnx:
+    env.Append(CPPDEFINES=["VIPER_USE_ONNX"], CPPPATH=[os.path.join(onnx, "include")],
+               LIBPATH=[os.path.join(onnx, "lib")], LIBS=["onnxruntime"])
+lib = env.SharedLibrary("bin/libviper{}{}".format(env["suffix"], env["SHLIBSUFFIX"]), source=[src, core])
+Default(lib)

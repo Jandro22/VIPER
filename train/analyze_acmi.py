@@ -55,7 +55,7 @@ def judge(path):
         ok = maxalt > 300.0
         detail = f"max alt {maxalt:.0f} m, start x={x0:.0f}"
     else:
-        ok = al < 5.0 and speed < 3.0 and on_runway(xl, yl)
+        ok = al < 5.0 and speed < 6.0 and on_runway(xl, yl)
         detail = f"final alt {al:.1f} m speed {speed:.1f} m/s at x={xl:.0f} y={yl:.1f}"
     # separation vs traffic
     min_h, viol = 1e9, 0

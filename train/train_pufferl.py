@@ -17,7 +17,8 @@ import numpy as np
 import torch
 
 from common import (ViperVecEnv, ViperNet, device, evaluate, print_eval, load_config, ROOT)
-from models.entity_attention import sample_actions, evaluate_actions, bc_loss
+from models.entity_attention import sample_actions, evaluate_actions, bc_loss, OWN_DIM
+from league import League, LeagueDriver
 
 
 def main():
@@ -32,6 +33,7 @@ def main():
     total = int(a.total_steps if a.total_steps else c.get("total_steps", 20_000_000))
     out = a.out or os.path.join(ROOT, "train", "checkpoints", c.get("name", "stage") + ".pt")
     dev = device()
+    amp_enabled = dev.type == "cuda" and torch.cuda.is_bf16_supported()
     torch.manual_seed(int(c.get("seed", 0)))
     N, T = int(c.get("num_envs", 512)), int(c.get("horizon", 64))
     scenario = c.get("scenario", "traffic")
@@ -52,8 +54,22 @@ def main():
     bc0, bc_iters = float(c.get("bc_coef", 0.3)), int(c.get("bc_decay_iters", 150))
     warm = int(c.get("critic_warmup_iters", 6))
     up_thresh = float(c.get("advance_success", 0.8))
+    curriculum_min = int(c.get("curriculum_min_episodes", 200))
+    mode_window = int(c.get("curriculum_mode_window", curriculum_min))
     lr0 = opt.param_groups[0]["lr"]
     dev_priv = bool(c.get("use_privileged", True))
+
+    league = League(int(c.get("league_size", 64)))
+    driver = None
+    na_env = env.num_agents
+    if c.get("league", False):
+        driver = LeagueDriver(env, net, league, dev, np.random.default_rng(int(c.get("seed", 0)) + 5),
+                              p_current=float(c.get("p_current", 0.5)), p_hist=float(c.get("p_hist", 0.3)))
+        league.add(net, "init")
+        for ex in c.get("exploiter_profiles", []) if isinstance(c.get("exploiter_profiles"), list) else []:
+            pass
+    league_every = int(c.get("league_every", 10))
+    prev_ticks = np.array(env.ticks())
 
     obs_b = torch.zeros(T, NA, env.observations.shape[1], device=dev)
     act_b = torch.zeros(T, NA, 7, dtype=torch.long, device=dev)
@@ -61,18 +77,25 @@ def main():
     logp_b = torch.zeros(T, NA, device=dev)
     rew_b = torch.zeros(T, NA, device=dev)
     done_b = torch.zeros(T, NA, device=dev)
+    term_b = torch.zeros(T, NA, device=dev)
+    trunc_b = torch.zeros(T, NA, device=dev)
+    trunc_next_val_b = torch.zeros(T, NA, device=dev)
     val_b = torch.zeros(T, NA, device=dev)
     priv_b = torch.zeros(T, NA, 16, device=dev)
 
     env.reset()
+    if driver:
+        driver.assign()
+    prev_ticks = np.array(env.ticks())
     h = net.initial_state(NA, dev)
     done_prev = torch.zeros(NA, device=dev)
     steps_done, it = 0, 0
     t_start = time.time()
-    ep_hist = deque(maxlen=20)            # (episodes, successes) deltas per iteration
+    ep_hist = deque(maxlen=curriculum_min)
+    mode_hist = {0: deque(maxlen=mode_window), 1: deque(maxlen=mode_window)}
     last_log = env.log()
     best = -1.0
-    print(f"PPO: {NA} agents x {T} horizon = {NA * T:,} steps/iter, scenario={scenario}, level={level}, device={dev}")
+    print(f"PPO: {NA} agents x {T} horizon = {NA * T:,} steps/iter, scenario={scenario}, level={level}, device={dev}, bf16={amp_enabled}")
 
     while steps_done < total:
         if a.minutes and (time.time() - t_start) / 60.0 > a.minutes:
@@ -81,8 +104,11 @@ def main():
         h0 = h.clone()
         dprev_b = torch.zeros(T, NA, device=dev)
         t_roll = time.time()
-        with torch.inference_mode():
+        env_step_s = 0.0
+        rollout_infer_s = 0.0
+        with torch.inference_mode(), torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp_enabled):
             for t in range(T):
+                t_infer = time.perf_counter()
                 obs = torch.from_numpy(env.observations).to(dev)
                 obs_b[t] = obs
                 dprev_b[t] = done_prev
@@ -96,15 +122,48 @@ def main():
                 act_b[t], logp_b[t] = acts, logp
                 if bc0 > 0 and it < bc_iters:
                     teach_b[t] = torch.from_numpy(env.teacher_actions()).to(dev).long()
-                _, r, te, tr = env.step(acts.cpu().numpy().astype(np.int32))
+                act_np = acts.cpu().numpy().astype(np.int32)
+                rollout_infer_s += time.perf_counter() - t_infer
+                episode_modes = env.observations[:, OWN_DIM:OWN_DIM + 7].argmax(1).copy()
+                t_env = time.perf_counter()
+                if driver:
+                    driver.act()
+                _, r, te, tr = env.step(act_np)
+                env_step_s += time.perf_counter() - t_env
                 rew_b[t] = torch.from_numpy(r).to(dev)
-                d = torch.from_numpy((te | tr).astype(np.float32)).to(dev)
+                term_b[t] = torch.from_numpy(te.astype(np.float32)).to(dev)
+                trunc_b[t] = torch.from_numpy(tr.astype(np.float32)).to(dev)
+                done_np = (te | tr).astype(bool)
+                if driver:
+                    ticks = np.array(env.ticks())
+                    env_done = ticks < prev_ticks
+                    prev_ticks = ticks
+                    won = ((te.astype(bool)) & (r > 0.5)).reshape(env.num_envs, na_env).any(1)
+                    driver.on_done(env_done, won)
+                trunc_np = tr.astype(bool)
+                d = torch.from_numpy(done_np.astype(np.float32)).to(dev)
                 done_b[t] = d
                 done_prev = d
+                if trunc_np.any():
+                    t_infer = time.perf_counter()
+                    trunc_rows = torch.from_numpy(np.flatnonzero(trunc_np)).to(dev)
+                    final_obs = torch.from_numpy(env.final_observations[trunc_np]).to(dev)
+                    final_h = h.index_select(0, trunc_rows)
+                    _, final_h = net.step(final_obs, final_h)
+                    final_priv = torch.from_numpy(env.final_privileged[trunc_np]).to(dev) if dev_priv else None
+                    trunc_next_val_b[t, trunc_rows] = net.value(final_h, final_priv)
+                    rollout_infer_s += time.perf_counter() - t_infer
+                for row in np.flatnonzero(done_np):
+                    succeeded = bool(te[row] and r[row] > 0.5)
+                    ep_hist.append(succeeded)
+                    if episode_modes[row] in mode_hist:
+                        mode_hist[int(episode_modes[row])].append(succeeded)
+            t_infer = time.perf_counter()
             obs = torch.from_numpy(env.observations).to(dev)
             h_last = h * (1.0 - done_prev).unsqueeze(-1)
             _, h_last = net.step(obs, h_last)
             nv = net.value(h_last, torch.from_numpy(env.privileged()).to(dev) if dev_priv else None)
+            rollout_infer_s += time.perf_counter() - t_infer
         t_roll = time.time() - t_roll
 
         # GAE
@@ -112,13 +171,15 @@ def main():
         last = torch.zeros(NA, device=dev)
         for t in reversed(range(T)):
             nxt = nv if t == T - 1 else val_b[t + 1]
-            nonterm = 1.0 - done_b[t]
+            nxt = torch.where(trunc_b[t].bool(), trunc_next_val_b[t], nxt)
+            nonterm = 1.0 - term_b[t]
             delta = rew_b[t] + gamma * nxt * nonterm - val_b[t]
-            last = delta + gamma * lam * nonterm * last
+            last = delta + gamma * lam * (1.0 - done_b[t]) * last
             adv[t] = last
         ret = adv + val_b
 
         # PPO update over env-subsets (full sequences, GRU re-unrolled from the stored h0)
+        t_update = time.perf_counter()
         net.train()
         for g in opt.param_groups:
             g["lr"] = lr0 * max(0.1, 1.0 - steps_done / total)
@@ -128,48 +189,66 @@ def main():
         for ep in range(epochs):
             perm = torch.randperm(NA, device=dev)
             for mb in perm.chunk(n_mb):
-                logits, v, _ = net.unroll(obs_b[:, mb], h0[mb], dprev_b[:, mb], priv_b[:, mb] if dev_priv else None)
-                nlp, ent = evaluate_actions(logits, act_b[:, mb])
-                ratio = (nlp - logp_b[:, mb]).exp()
                 A = adv[:, mb]
                 A = (A - A.mean()) / (A.std() + 1e-8)
-                pg = -torch.min(ratio * A, ratio.clamp(1 - clip, 1 + clip) * A).mean()
-                vl = 0.5 * (v - ret[:, mb]).pow(2).mean()
-                loss = vf_c * vl - ent_c * ent.mean()
-                if pg_on:
-                    loss = loss + pg
-                if bc_coef > 0:
-                    loss = loss + bc_coef * bc_loss(logits, teach_b[:, mb])
+                with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp_enabled):
+                    logits, v, _ = net.unroll(obs_b[:, mb], h0[mb], dprev_b[:, mb], priv_b[:, mb] if dev_priv else None)
+                    nlp, ent = evaluate_actions(logits, act_b[:, mb])
+                    ratio = (nlp - logp_b[:, mb]).exp()
+                    pg = -torch.min(ratio * A, ratio.clamp(1 - clip, 1 + clip) * A).mean()
+                    vl = 0.5 * (v - ret[:, mb]).pow(2).mean()
+                    loss = vf_c * vl - ent_c * ent.mean()
+                    if pg_on:
+                        loss = loss + pg
+                    if bc_coef > 0:
+                        loss = loss + bc_coef * bc_loss(logits, teach_b[:, mb])
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
                 opt.step()
                 stats += np.array([pg.item(), vl.item(), ent.mean().item(), ratio.mean().item()])
         stats /= epochs * n_mb
+        ppo_update_s = time.perf_counter() - t_update
 
         steps_done += NA * T
         it += 1
         lg = env.log()
         d_ep, d_ok = lg["episodes"] - last_log["episodes"], lg["successes"] - last_log["successes"]
         last_log = lg
-        ep_hist.append((d_ep, d_ok))
-        te_, ts_ = sum(x[0] for x in ep_hist), sum(x[1] for x in ep_hist)
-        rate = ts_ / te_ if te_ > 20 else 0.0
+        rate = sum(ep_hist) / len(ep_hist) if ep_hist else 0.0
+        takeoff_rate = sum(mode_hist[0]) / len(mode_hist[0]) if mode_hist[0] else 0.0
+        landing_rate = sum(mode_hist[1]) / len(mode_hist[1]) if mode_hist[1] else 0.0
         if it % 5 == 0 or it == 1:
-            sps = NA * T / max(1e-6, (time.time() - t_roll - t_start) if False else (t_roll + 1e-6))
+            total_iter_s = t_roll + ppo_update_s
+            timing = (f"env_step {env_step_s*1000:.0f}ms, rollout_infer {rollout_infer_s*1000:.0f}ms, "
+                      f"ppo_update {ppo_update_s*1000:.0f}ms, end2end {(NA*T)/max(total_iter_s,1e-6)/1000:.0f}k SPS")
+            gates = f"takeoff {len(mode_hist[0])}/{mode_window} {takeoff_rate:.1%}, landing {len(mode_hist[1])}/{mode_window} {landing_rate:.1%}"
             print(f"it {it:4d} steps {steps_done / 1e6:6.2f}M lvl {level} succ(20it) {rate:5.1%} "
                   f"R/step {rew_b.mean().item():+.4f} ent {stats[2]:.2f} vl {stats[1]:.4f} bc {bc_coef:.2f} "
-                  f"rollout {NA * T / t_roll / 1000:.0f}k sps  [{(time.time() - t_start) / 60:.1f} min]", flush=True)
-        if te_ > 100 and rate >= up_thresh and level < max_level:
+                  f"{timing}; {gates} [{(time.time() - t_start) / 60:.1f} min]", flush=True)
+        if scenario == "traffic":
+            gate_ready = (len(mode_hist[0]) >= curriculum_min and len(mode_hist[1]) >= curriculum_min and
+                          takeoff_rate >= up_thresh and landing_rate >= up_thresh)
+        else:
+            gate_ready = len(ep_hist) >= curriculum_min and rate >= up_thresh
+        if gate_ready and level < max_level:
             level += 1
             env.set_curriculum(level)
             ep_hist.clear()
+            for hist in mode_hist.values():
+                hist.clear()
             print(f"  >>> curriculum -> level {level}")
+        if driver and it % league_every == 0:
+            league.add(net, f"it{it}")
+        if driver and it % 10 == 0:
+            print(f"  league: {len(league)} ckpts ({league.ram_mb():.0f} MB RAM) opp mix current/hist/exploiter = {driver.counts.tolist()}", flush=True)
         if it % 25 == 0:
             torch.save({"model": net.state_dict(), "steps": steps_done, "level": level}, out)
 
     torch.save({"model": net.state_dict(), "steps": steps_done, "level": level}, out)
     env.close()
+    final_rate = sum(ep_hist) / len(ep_hist) if ep_hist else 0.0
+    print(f"RESULT mission_rate={final_rate:.4f} level={level} steps={steps_done}", flush=True)
     print("saved", out, f"after {steps_done:,} steps in {(time.time() - t_start) / 60:.1f} min")
 
 
