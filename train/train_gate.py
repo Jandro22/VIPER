@@ -16,6 +16,7 @@ from common import ViperNet, load_config, device, ROOT
 from gpu_env import GpuVecEnv
 from models.entity_attention import sample_actions, evaluate_actions
 from plr import PrioritizedLevelReplay
+from dr_curriculum import DrCurriculum, add_args as add_dr_args
 
 
 class GateNet(nn.Module):
@@ -55,6 +56,7 @@ def main():
     ap.add_argument("--minibatches", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--no-plr", action="store_true")
+    add_dr_args(ap)
     ap.add_argument("--log-every", type=int, default=10)
     a = ap.parse_args()
     cfg = load_config(a.config); dev = device()
@@ -62,6 +64,8 @@ def main():
     N, T = a.envs, a.horizon
     level = int(cfg.get("curriculum_start", 2)); max_level = int(cfg.get("curriculum_max", 10))
     env = GpuVecEnv(N, cfg.get("scenario", "mixed"), level, seed=int(cfg.get("seed", 0)) + 71)
+    drc = DrCurriculum.from_args(a)
+    if drc is not None: env.set_dr_scale(drc.scale)
     paths = [a.traffic, a.bvr, a.wvr, a.sead, a.cas]
     experts = [load_expert(p, dev) for p in paths]
     hs = [net.initial_state(N, dev) for net in experts]
@@ -152,6 +156,13 @@ def main():
             wins = env.log(); plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
             print(f"gate it {it:4d} steps {steps/1e6:.2f}M level {level} successes {wins[1]}{plr_txt} "
                   f"gate_entropy {ent_last.item():.3f} elapsed {(time.time()-start)/60:.1f} min | per-iter ms: rollout {tm['rollout']/it*1000:.0f} plr/gae {tm['plr']/it*1000:.0f} update {tm['update']/it*1000:.0f} | {steps/(time.time()-start)/1000:.0f}k steps/s", flush=True)
+            if drc is not None:
+                drc.observe_cumulative(wins[0], wins[1])
+                pre_rate = drc.rate; nd = drc.maybe_advance(it)
+                if nd is not None:
+                    env.set_dr_scale(nd)
+                    if plr is not None: plr.decay_for_new_dr()
+                    print(f"  >>> dr_scale -> {nd:.2f} (rolling success {pre_rate:.1%})", flush=True)
             total = max(1, wins[0]); rate = wins[1] / total
             if total >= int(cfg.get("curriculum_min_episodes", 400)) and rate >= float(cfg.get("advance_success", 0.7)) and level < max_level:
                 level += 1; env.set_curriculum(level)
