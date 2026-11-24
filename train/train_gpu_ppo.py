@@ -1,17 +1,31 @@
-"""train_gpu_ppo.py - fully GPU-resident recurrent PPO: the simulator (viper_cuda_env.dll), the policy, rollout buffers and
-the PPO update all live in VRAM; the only host traffic is logging. Recipe = the verified-stable one: branch-weighted entropy,
-target_kl early stop, KL anchor, critic warm-up (value-only, detached trunk), timeout bootstrapping from the saved final
-observation. usage: python train/train_gpu_ppo.py --config train/configs/stage1_flight_traffic.yaml --init bc.pt --minutes 3"""
+"""train_gpu_ppo.py - fully GPU-resident recurrent PPO (sim in VRAM via viper_cuda_env.dll).
+
+Speed design: one rollout step (env kernel + bf16 actor + sampling + all buffer writes) is captured in a CUDA graph and
+replayed T times; the KL-anchor reference logits are computed once per rollout; the teacher kernel only runs when the BC
+anchor is on; the PPO update uses 1-2 large bf16 minibatches with fused Adam.
+Stability recipe (verified earlier): branch-weighted entropy, target_kl early stop, KL anchor, value-only critic warm-up,
+timeout bootstrapping from the saved final observation.
+usage: python train/train_gpu_ppo.py --config train/configs/stage2_a2a.yaml --init bc.pt --fast-net --minutes 3
+"""
 import argparse
 import os
 import time
 
-import numpy as np
 import torch
 
 from common import ViperNet, load_config, device, ROOT
 from gpu_env import GpuVecEnv
 from models.entity_attention import sample_actions, evaluate_actions, bc_loss, padded_logp
+
+
+def build_net(init, fast, dev):
+    if init:
+        ck = torch.load(init, map_location=dev)
+        sd = ck["model"] if "model" in ck else ck
+        net = ViperNet.from_state_dict(sd).to(dev)
+        net.load_state_dict(sd)
+        return net
+    return (ViperNet.fast() if fast else ViperNet()).to(dev)
 
 
 def main():
@@ -20,28 +34,31 @@ def main():
     ap.add_argument("--init", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--envs", type=int, default=4096)
+    ap.add_argument("--horizon", type=int, default=32)
     ap.add_argument("--minutes", type=float, default=2.0)
     ap.add_argument("--total-steps", type=float, default=None)
+    ap.add_argument("--fast-net", action="store_true")
+    ap.add_argument("--no-graph", action="store_true")
+    ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
     ap.add_argument("--critic-warmup-iters", type=int, default=None)
     a = ap.parse_args()
     c = load_config(a.config)
     dev = device()
     torch.manual_seed(int(c.get("seed", 0)))
-    N, T = a.envs, int(c.get("horizon", 64))
+    N, T = a.envs, a.horizon
     level = int(c.get("curriculum_start", 0)); max_level = int(c.get("curriculum_max", 6))
     env = GpuVecEnv(N, c.get("scenario", "traffic"), level, seed=int(c.get("seed", 0)) + 3)
-    net = ViperNet().to(dev)
-    anchor = None
-    if a.init:
-        ck = torch.load(a.init, map_location=dev); net.load_state_dict(ck["model"] if "model" in ck else ck)
+    net = build_net(a.init, a.fast_net, dev)
+    H = net.hidden
     kl_coef = float(c.get("kl_coef", 0.0))
-    if kl_coef > 0 and a.init:
-        anchor = ViperNet().to(dev); anchor.load_state_dict(net.state_dict()); anchor.eval()
+    anchor = None
+    if kl_coef > 0:
+        anchor = ViperNet.from_state_dict(net.state_dict()).to(dev); anchor.load_state_dict(net.state_dict()); anchor.eval()
         for p_ in anchor.parameters(): p_.requires_grad_(False)
     opt = torch.optim.Adam(net.parameters(), lr=float(c.get("lr", 1e-4)), eps=1e-5, fused=True)
     gamma, lam = float(c.get("gamma", 0.995)), float(c.get("gae_lambda", 0.95))
     clip, ent_c, vf_c = float(c.get("clip", 0.2)), float(c.get("ent_coef", 0.0005)), float(c.get("vf_coef", 0.5))
-    epochs, n_mb = int(c.get("epochs", 2)), int(c.get("minibatches", 4))
+    epochs, n_mb = int(c.get("epochs", 2)), int(c.get("minibatches", 2))
     bc0, bc_iters, bc_floor = float(c.get("bc_coef", 0.0)), int(c.get("bc_decay_iters", 1000)), float(c.get("bc_floor", 0.0))
     target_kl = float(c.get("target_kl", 0.0))
     warm = a.critic_warmup_iters if a.critic_warmup_iters is not None else int(c.get("critic_warmup_iters", 10))
@@ -49,6 +66,18 @@ def main():
     up = float(c.get("advance_success", 0.9)); min_eps = int(c.get("curriculum_min_episodes", 400))
     out = a.out or os.path.join(ROOT, "train", "checkpoints", c.get("name", "gpu") + "_gpu.pt")
     lr0 = opt.param_groups[0]["lr"]
+    use_teacher = bc0 > 0
+    league = a.league or bool(c.get("league", False))
+    nc, nh = int(0.5 * N), int(0.3 * N)
+    if league:
+        net_h = ViperNet.from_state_dict(net.state_dict()).to(dev); net_h.load_state_dict(net.state_dict()); net_h.eval()
+        for p_ in net_h.parameters(): p_.requires_grad_(False)
+        hr = torch.zeros(N, 4, net.hidden, device=dev); ra = torch.zeros(N, 4, 7, dtype=torch.int32, device=dev)
+        ext = torch.zeros(N, dtype=torch.uint8, device=dev); ext[:nc + nh] = 1
+        prof = torch.zeros(N, dtype=torch.uint8, device=dev)
+        prof[nc + nh:] = (1 + (torch.arange(N - nc - nh, device=dev) * 3) // max(1, N - nc - nh)).to(torch.uint8)
+        env.red_obs(); env.configure_red(ext, prof)
+        archive = []
 
     f32 = dict(device=dev, dtype=torch.float32)
     obs_b = torch.zeros(T, N, 289, **f32); act_b = torch.zeros(T, N, 7, dtype=torch.long, device=dev)
@@ -56,37 +85,79 @@ def main():
     logp_b = torch.zeros(T, N, **f32); rew_b = torch.zeros(T, N, **f32); done_b = torch.zeros(T, N, **f32)
     term_b = torch.zeros(T, N, **f32); trunc_b = torch.zeros(T, N, **f32); val_b = torch.zeros(T, N, **f32)
     priv_b = torch.zeros(T, N, 16, **f32); fobs_b = torch.zeros(T, N, 289, **f32); fpriv_b = torch.zeros(T, N, 16, **f32)
-    hpost_b = torch.zeros(T, N, 128, **f32); dprev_b = torch.zeros(T, N, **f32)
-    h = net.initial_state(N, dev); done_prev = torch.zeros(N, device=dev)
+    hpost_b = torch.zeros(T, N, H, **f32); dprev_b = torch.zeros(T, N, **f32)
+    hS = net.initial_state(N, dev); dpS = torch.zeros(N, **f32); idx = torch.zeros(1, dtype=torch.long, device=dev)
+
+    def put(buf, x):
+        buf.index_copy_(0, idx, x.unsqueeze(0).to(buf.dtype))
+
+    def rollout_step():                      # fixed shapes, no host syncs -> CUDA-graph capturable
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            obs = env.obs
+            put(obs_b, obs); put(dprev_b, dpS)
+            hS.mul_((1 - dpS).unsqueeze(-1))
+            logits, hn = net.step(obs, hS)
+            hS.copy_(hn.float())
+            pv = env.privileged(); put(priv_b, pv)
+            put(val_b, net.value(hS, pv).float())
+            acts, logp, _ = sample_actions(logits)
+            put(act_b, acts); put(logp_b, logp)
+            env.act.copy_(acts.int())
+            if league:
+                ro = env.red_obs(); hr.mul_((1 - dpS).view(N, 1, 1))
+                lc, hc = net.step(ro[:nc].reshape(-1, 289), hr[:nc].reshape(-1, H)); hr[:nc] = hc.float().view(nc, 4, H)
+                ra[:nc] = sample_actions(lc)[0].view(nc, 4, 7).int()
+                if nh:
+                    lh, hh = net_h.step(ro[nc:nc + nh].reshape(-1, 289), hr[nc:nc + nh].reshape(-1, H)); hr[nc:nc + nh] = hh.float().view(nh, 4, H)
+                    ra[nc:nc + nh] = sample_actions(lh)[0].view(nh, 4, 7).int()
+                env.set_red_actions(ra)
+            env.step()
+            put(rew_b, env.rew); put(term_b, env.term.float()); put(trunc_b, env.trunc.float())
+            put(fobs_b, env.fobs); put(fpriv_b, env.fpriv); put(hpost_b, hS)
+            dpS.copy_(((env.term | env.trunc) > 0).float()); put(done_b, dpS)
+            idx.add_(1)
+
+    graph = None
+    net.eval()
+    if not a.no_graph and not use_teacher:
+        try:
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                for _ in range(3): rollout_step()
+            torch.cuda.current_stream().wait_stream(s); torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                rollout_step()
+            print("rollout step captured in a CUDA graph", flush=True)
+        except Exception as e:                    # fall back cleanly, say why
+            graph = None
+            print("CUDA-graph capture failed, using eager rollout:", repr(e)[:300], flush=True)
+
     steps, it = 0, 0
     t_start = time.time(); last = env.log(); hist = []
-    print(f"GPU PPO: {N} envs x {T} = {N*T:,} steps/iter, scenario={c.get('scenario')} level={level}", flush=True)
+    print(f"GPU PPO: {N} envs x {T} = {N*T:,} steps/iter, net {sum(p.numel() for p in net.parameters())/1e3:.0f}k params, "
+          f"scenario={c.get('scenario')} level={level}", flush=True)
 
     while steps < total and (time.time() - t_start) / 60 < a.minutes:
-        net.eval(); h0 = h.clone()
+        net.eval(); h0 = hS.clone(); idx.zero_()
         torch.cuda.synchronize(); t_r = time.time()
+        for t in range(T):
+            if graph is not None: graph.replay()
+            else:
+                if use_teacher and (it < bc_iters or bc_floor > 0): teach_b[t] = env.teacher_actions().long()
+                rollout_step()
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            for t in range(T):
-                obs_b[t].copy_(env.obs); dprev_b[t] = done_prev
-                h = h * (1 - done_prev).unsqueeze(-1)
-                logits, h = net.step(env.obs, h)
-                pv = env.privileged(); priv_b[t].copy_(pv)
-                val_b[t] = net.value(h, pv).float()
-                acts, logp, _ = sample_actions(logits)
-                act_b[t] = acts; logp_b[t] = logp
-                if bc0 > 0 and (it < bc_iters or bc_floor > 0):
-                    teach_b[t] = env.teacher_actions().long()
-                env.act.copy_(acts.int())
-                env.step()
-                rew_b[t] = env.rew; term_b[t] = env.term.float(); trunc_b[t] = env.trunc.float()
-                fobs_b[t].copy_(env.fobs); fpriv_b[t].copy_(env.fpriv); hpost_b[t] = h
-                done_prev = ((env.term | env.trunc) > 0).float(); done_b[t] = done_prev
-            nv = net.value(net.step(env.obs, h * (1 - done_prev).unsqueeze(-1))[1], env.privileged()).float()
-            tmask = trunc_b > 0                                          # timeout bootstrap from the saved final observation
+            nv = net.value(net.step(env.obs, hS * (1 - dpS).unsqueeze(-1))[1], env.privileged()).float()
+            tmask = trunc_b > 0
             trunc_val = torch.zeros(T, N, device=dev)
-            if tmask.any():
-                fh = net.step(fobs_b[tmask], hpost_b[tmask])[1]
-                trunc_val[tmask] = net.value(fh, fpriv_b[tmask]).float()
+            fh = net.step(fobs_b.view(-1, 289), hpost_b.view(-1, H))[1]          # all rows (fixed shape, no host sync)
+            tv = net.value(fh, fpriv_b.view(-1, 16)).float().view(T, N)
+            trunc_val = torch.where(tmask, tv, trunc_val)
+            ref_lp = None
+            if anchor is not None and warm <= it + 1:
+                ref_lp = torch.cat([padded_logp(anchor.unroll(obs_b[:, m], h0[m], dprev_b[:, m], None)[0].float())
+                                    for m in torch.arange(N, device=dev).chunk(2)], dim=1)   # once per rollout
         torch.cuda.synchronize(); t_roll = time.time() - t_r
 
         adv = torch.zeros(T, N, device=dev); last_a = torch.zeros(N, device=dev)
@@ -99,7 +170,8 @@ def main():
         ret = adv + val_b
 
         t_u = time.time(); net.train()
-        for g in opt.param_groups: g["lr"] = lr0 * max(0.1, 1 - steps / total) if total < 1e9 else lr0
+        if total < 1e9:
+            for g in opt.param_groups: g["lr"] = lr0 * max(0.1, 1 - steps / total)
         pg_on = it >= warm
         bc_coef = max(bc_floor if bc0 > 0 else 0.0, bc0 * max(0.0, 1 - it / max(1, bc_iters)))
         stop = False
@@ -117,10 +189,9 @@ def main():
                     if pg_on:
                         loss = vf_c * vl - ent_c * ent.mean() + pg
                         if bc_coef > 0: loss = loss + bc_coef * bc_loss(logits, teach_b[:, mb])
-                        if anchor is not None:
-                            with torch.no_grad(): al, _, _ = anchor.unroll(obs_b[:, mb], h0[mb], dprev_b[:, mb], None)
-                            ap_, cp_ = padded_logp(al), padded_logp(logits)
-                            loss = loss + kl_coef * (ap_.exp() * (ap_ - cp_)).sum(-1).sum(-1).mean()
+                        if ref_lp is not None:
+                            cp_ = padded_logp(logits.float()); rp = ref_lp[:, mb]
+                            loss = loss + kl_coef * (rp.exp() * (rp - cp_)).sum(-1).sum(-1).mean()
                     else:
                         loss = vf_c * vl
                 opt.zero_grad(set_to_none=True); loss.backward()
@@ -129,12 +200,15 @@ def main():
                     stop = True; break
         torch.cuda.synchronize(); t_upd = time.time() - t_u
         steps += N * T; it += 1
-        if it % 5 == 0 or it == 1:
+        if league and it % 10 == 0:
+            archive.append({k: v.detach().cpu().clone() for k, v in net.state_dict().items()}); archive = archive[-64:]
+            net_h.load_state_dict(archive[int(torch.randint(len(archive), (1,)))])        # rotate the historical VRAM slot
+        if it % 10 == 0 or it == 1:
             cur = env.log(); dE, dS = cur[0] - last[0], cur[1] - last[1]; last = cur
-            hist.append((dE, dS)); hist = hist[-8:]
+            hist.append((dE, dS)); hist = hist[-6:]
             te, ts = sum(x[0] for x in hist), sum(x[1] for x in hist); rate = ts / max(1, te)
             print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ent {ent.mean().item():.2f} "
-                  f"rollout {t_roll*1000:.0f}ms update {t_upd*1000:.0f}ms end2end {N*T/(t_roll+t_upd)/1000:.0f}k SPS "
+                  f"rollout_ms {t_roll*1000:.0f} update_ms {t_upd*1000:.0f} end2end {N*T/(t_roll+t_upd)/1000:.0f}k SPS "
                   f"[{(time.time()-t_start)/60:.1f} min]", flush=True)
             if te >= min_eps and rate >= up and level < max_level:
                 level += 1; env.set_curriculum(level); hist = []; print(f"  >>> curriculum -> level {level}", flush=True)

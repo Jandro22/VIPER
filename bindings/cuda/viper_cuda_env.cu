@@ -137,3 +137,39 @@ VEXPORT int viper_cuda_env_set_curriculum(void* envs, int n, int level, void* st
 VEXPORT int viper_cuda_env_log(void* envs, int n, void* out, void* stream) {
     k_log<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (int32_t*)out); return (int)cudaGetLastError();
 }
+
+// ---- league hooks: externally driven red jets, entirely on the device ----
+__global__ void k_red_obs(ViperEnv* envs, int n, float* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    ViperEnv* e = &envs[i];
+    for (int k = 0; k < 4; k++) {
+        float* o = out + ((size_t)i * 4 + k) * VIPER_OBS_DIM;
+        int j = e->n_agents + k;
+        if (j < e->n_jets && e->jets[j].team == 1) viper_env_write_obs_agent(e, j, o);
+        else for (int q = 0; q < VIPER_OBS_DIM; q++) o[q] = 0.0f;
+    }
+}
+__global__ void k_red_act(ViperEnv* envs, int n, const int32_t* act) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    ViperEnv* e = &envs[i];
+    for (int k = 0; k < 4; k++) {
+        int j = e->n_agents + k;
+        if (j < VIPER_MAX_JETS)
+            for (int b = 0; b < VIPER_ACT_BRANCHES; b++) e->red_actions[j * VIPER_ACT_BRANCHES + b] = act[((size_t)i * 4 + k) * VIPER_ACT_BRANCHES + b];
+    }
+}
+__global__ void k_red_cfg(ViperEnv* envs, int n, const unsigned char* ext, const unsigned char* prof) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { envs[i].red_external = ext[i]; envs[i].red_profile = prof[i]; }
+}
+VEXPORT int viper_cuda_env_red_obs(void* envs, int n, void* out, void* stream) {
+    k_red_obs<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (float*)out); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_red_act(void* envs, int n, void* act, void* stream) {
+    k_red_act<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (const int32_t*)act); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_red_cfg(void* envs, int n, void* ext, void* prof, void* stream) {
+    k_red_cfg<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (const unsigned char*)ext, (const unsigned char*)prof); return (int)cudaGetLastError();
+}

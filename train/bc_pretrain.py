@@ -75,6 +75,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "train", "checkpoints", "bc.pt"))
     ap.add_argument("--levels", default="", help="comma list of curriculum levels to mix during collection, e.g. 0,1,2,3")
     ap.add_argument("--trigger-weight", type=float, default=2.0, help="extra CE weight on non-zero weapon/CM labels")
+    ap.add_argument("--fast-net", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
 
@@ -84,10 +85,13 @@ def main():
     env = ViperVecEnv(a.envs, 1, a.scenario, a.level, seed=a.seed + 1)
     steps = a.transitions // a.envs
     t0 = time.time()
-    net = ViperNet().to(dev)
     if a.init:
         ck = torch.load(a.init, map_location=dev)
-        net.load_state_dict(ck["model"] if "model" in ck else ck)
+        sd = ck["model"] if "model" in ck else ck
+        net = ViperNet.from_state_dict(sd).to(dev)
+        net.load_state_dict(sd)
+    else:
+        net = (ViperNet.fast() if a.fast_net else ViperNet()).to(dev)
         print("initialized from", a.init)
     net.eval()
     obs, lab, don = collect(env, steps, rng, p_shift=a.p_shift, p_random=a.p_random,

@@ -24,6 +24,9 @@ def _lib():
         d.viper_cuda_env_teacher.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_set_curriculum.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         d.viper_cuda_env_log.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+        d.viper_cuda_env_red_obs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+        d.viper_cuda_env_red_act.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+        d.viper_cuda_env_red_cfg.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         assert d.viper_cuda_env_setup() == 0
         _dll = d
     return _dll
@@ -51,7 +54,11 @@ class GpuVecEnv:
         self._chk(d.viper_cuda_env_bind(self.envs.data_ptr(), num_envs, 1, self.obs.data_ptr(), self.act.data_ptr(),
                                         self.rew.data_ptr(), self.term.data_ptr(), self.trunc.data_ptr(),
                                         self.fobs.data_ptr(), self.fpriv.data_ptr(), None))
-        self.stream = torch.cuda.current_stream().cuda_stream
+
+    @property
+    def stream(self):
+        # resolved at call time so CUDA-graph capture streams are honoured
+        return torch.cuda.current_stream().cuda_stream
 
     @staticmethod
     def _chk(e):
@@ -69,6 +76,21 @@ class GpuVecEnv:
     def teacher_actions(self):
         self._chk(_lib().viper_cuda_env_teacher(self.envs.data_ptr(), self.n, 1, self.teach.data_ptr(), ctypes.c_void_p(self.stream)))
         return self.teach
+
+    def red_obs(self):
+        if not hasattr(self, "_red_obs"):
+            self._red_obs = torch.zeros(self.n, 4, OBS_DIM, device="cuda")
+            self._red_act = torch.zeros(self.n, 4, NB, dtype=torch.int32, device="cuda")
+        self._chk(_lib().viper_cuda_env_red_obs(self.envs.data_ptr(), self.n, self._red_obs.data_ptr(), ctypes.c_void_p(self.stream)))
+        return self._red_obs
+
+    def set_red_actions(self, act):
+        self._red_act.copy_(act)
+        self._chk(_lib().viper_cuda_env_red_act(self.envs.data_ptr(), self.n, self._red_act.data_ptr(), ctypes.c_void_p(self.stream)))
+
+    def configure_red(self, external, profile):
+        ext = external.to(torch.uint8).contiguous(); prof = profile.to(torch.uint8).contiguous()
+        self._chk(_lib().viper_cuda_env_red_cfg(self.envs.data_ptr(), self.n, ext.data_ptr(), prof.data_ptr(), ctypes.c_void_p(self.stream)))
 
     def set_curriculum(self, level):
         self._chk(_lib().viper_cuda_env_set_curriculum(self.envs.data_ptr(), self.n, int(level), ctypes.c_void_p(self.stream)))

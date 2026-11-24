@@ -1,3 +1,18 @@
+# GPU PIPELINE RESULT (supersedes older tables): `viper_pilot.onnx` = `unified_gpu.pt` (--fast-net, 91k params)
+Speed (RTX 5060): GPU-resident PPO with a CUDA-graph-captured rollout step, cached KL reference, fast-net, 4096 envs x 32 steps: **410-500k end-to-end SPS** (rollout ~100-130 ms + update ~165-190 ms per 131k steps; was 21k originally, 145k before this pass). With the GPU league (3 slices, 2 resident nets): ~300k SPS. Every stage below took 2-5 minutes of wall clock.
+Evaluation is always in the ORIGINAL CPU C99 env (`common.evaluate`, deterministic, 240 eps) = cross-backend transfer check:
+| policy | traffic takeoff / land (L3) | BVR | WVR | SEAD | CAS | mixed |
+|---|---|---|---|---|---|---|
+| stage1_gpu (3 min GPU PPO from BC) | **100 / 100** (L2,L3), 95.4 / 100 (L5) | | | | | |
+| stage2_a2a_gpu (4 min) | | 52.5 | 71.8 | | | |
+| stage2_sead_gpu (3 min) | | | | **93.8** | | |
+| bc_cas_fast / stage2_cas_gpu | | | | | **0** (PPO 70M steps at L0: 0.0% success) | |
+| unified_gpu (3-min GPU distill, KL 0.046) **EXPORTED** | 99.4 / 92.9 | 49.6 | 73.3 | 19.6 | 0 | 49.2 |
+| stage3_gpu (5 min, 80M steps, league, kl 0.2) | 100 / 97.7 | 46.7 | 76.2 | 0 | 0 | 49.2 |
+Gates: Stage 1 >= 95/95 MET; SEAD specialist >= 75 MET; A2A (>=70 BVR / >=78 WVR) NOT met (PPO ~= BC level); CAS NOT met (0); unified >= 70% on combat NOT met (SEAD collapsed 94 -> 20 in distillation, CAS 0); Stage 3 did not beat unified (SEAD 0) so unified_gpu is exported. ONNX parity 1.6e-5, CPU latency p50 0.094 ms.
+What I learned: (1) a fast-net BC policy sampled stochastically fails (traffic 1-18% vs 49-58% greedy) - it needs a long BC schedule or PPO with the BC anchor to sharpen; stage1 recovered fully within 3 minutes of PPO. (2) PPO from BC does not improve BVR/WVR beyond the scripted-teacher level. (3) CAS needs a dense bomb-release shaping term (reward for being inside the ballistic release window / near-miss distance) - sparse kills are never discovered; the post-release upset was not root-caused. (4) distillation needs a SEAD-weighted loss or more minutes (teacher 94% -> student 20%).
+Tools added: `train/train_gpu_ppo.py` (`--fast-net --league --no-graph`), `train/distill_gpu.py`, `train/gpu_env.py`, `ViperNet.fast()/from_state_dict()` (all loaders infer the preset from tensor shapes), `bindings/cuda/build_env.ps1`, `train/run_gpu_bc.sh`.
+
 # GPU PORT - STAGE B DONE: the FULL env runs on the GPU (read this first for speed work)
 - `bindings/cuda/build_env.ps1` -> `viper_cuda_env.dll`: all of core (aero..env incl. sensors, weapons, SAMs, traffic/ATC, scenarios, autopilot teacher, rewards, obs, privileged obs, auto-reset) compiled for CUDA from the auto-annotated sources; 1 thread = 1 env stepped in place in VRAM (`sizeof(ViperEnv)` = 6976 B, 57 MB for 8192 envs); per-thread stack raised to 32 KB (`viper_cuda_env_setup`). `train/gpu_env.py` (`GpuVecEnv`) exposes obs/act/rew/term/trunc/final obs/priv/teacher as torch CUDA tensors.
 - Equivalence vs the ORIGINAL C99 `ViperVecEnv` (`python tests/test_cuda_env_equivalence.py 64 40`): step-0 max|dobs| 2.4e-7, |drew| <3e-8 in all 5 scenarios; over the first 20-40 random-action steps (200-400 ticks) max|dobs| 2e-4..7e-4, |drew| <3e-5 before float-level chaos (different libm/FMA rounding) pushes individual trajectories apart. So the 1e-4 gate holds for single steps / short horizons, not for long chaotic rollouts - that is inherent to float32 physics, not a logic difference.

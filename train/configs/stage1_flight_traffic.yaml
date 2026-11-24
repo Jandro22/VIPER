@@ -5,7 +5,7 @@ num_envs: 512
 num_agents: 1
 horizon: 64
 total_steps: 30000000
-curriculum_start: 3
+curriculum_start: 2
 curriculum_max: 8
 advance_success: 0.9
 curriculum_min_episodes: 200

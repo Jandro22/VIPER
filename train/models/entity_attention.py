@@ -29,6 +29,7 @@ class EntityEncoder(nn.Module):
 
     def __init__(self, d=64, ctx=128):
         super().__init__()
+        self.d, self.ctx = d, ctx
         self.mlp = nn.Sequential(nn.Linear(SLOT_DIM, d), nn.SiLU(), nn.Linear(d, d), nn.SiLU())
         self.gate = nn.Linear(HEAD_DIM, d)               # ownship-conditioned gate on entity features
         self.out = nn.Sequential(nn.Linear(2 * d, ctx), nn.SiLU())
@@ -45,26 +46,37 @@ class EntityEncoder(nn.Module):
 
 
 class ViperNet(nn.Module):
-    def __init__(self, hidden=128):
+    def __init__(self, hidden=128, d=64, ctx=128, trunk=256, priv=128):
         super().__init__()
         self.hidden = hidden
-        self.enc = EntityEncoder()
-        self.fuse = nn.Sequential(nn.Linear(HEAD_DIM + 128, 256), nn.LayerNorm(256), nn.SiLU(),
-                                  nn.Linear(256, 256), nn.LayerNorm(256), nn.SiLU())
-        self.gru = nn.GRUCell(256, hidden)
+        self.enc = EntityEncoder(d=d, ctx=ctx)
+        self.fuse = nn.Sequential(nn.Linear(HEAD_DIM + ctx, trunk), nn.LayerNorm(trunk), nn.SiLU(),
+                                  nn.Linear(trunk, trunk), nn.LayerNorm(trunk), nn.SiLU())
+        self.gru = nn.GRUCell(trunk, hidden)
         # PPO/BC updates use cuDNN's fused sequence kernel. Share the exact
         # GRUCell parameters so one-step inference/export remains unchanged.
-        self.gru_seq = nn.GRU(256, hidden)
+        self.gru_seq = nn.GRU(trunk, hidden)
         self.gru_seq.weight_ih_l0 = self.gru.weight_ih
         self.gru_seq.weight_hh_l0 = self.gru.weight_hh
         self.gru_seq.bias_ih_l0 = self.gru.bias_ih
         self.gru_seq.bias_hh_l0 = self.gru.bias_hh
         self.gru_seq._init_flat_weights()
         self.actor = nn.Linear(hidden, N_LOGITS)
-        self.priv = nn.Sequential(nn.Linear(PRIV_DIM, 128), nn.SiLU())
-        self.critic = nn.Sequential(nn.Linear(hidden + 128, 128), nn.SiLU(), nn.Linear(128, 1))
+        self.priv = nn.Sequential(nn.Linear(PRIV_DIM, priv), nn.SiLU())
+        self.critic = nn.Sequential(nn.Linear(hidden + priv, priv), nn.SiLU(), nn.Linear(priv, 1))
         nn.init.orthogonal_(self.actor.weight, gain=0.01)
         nn.init.zeros_(self.actor.bias)
+
+    @classmethod
+    def fast(cls):
+        """--fast-net preset: ~100k parameters (entity 32, trunk 128, GRU 64)."""
+        return cls(hidden=64, d=32, ctx=64, trunk=128, priv=64)
+
+    @classmethod
+    def from_state_dict(cls, sd):
+        """Rebuild whichever preset a checkpoint was trained with from its tensor shapes."""
+        return cls(hidden=sd["gru.weight_hh"].shape[1], d=sd["enc.mlp.0.weight"].shape[0], ctx=sd["enc.out.0.weight"].shape[0],
+                   trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0])
 
     # ---- pieces ----
     def features(self, obs):

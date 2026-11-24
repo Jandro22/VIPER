@@ -26,10 +26,13 @@ class ExportActor(nn.Module):
 
 
 def export(ckpt, out, opset=17):
-    net = ViperNet()
     if ckpt:
         ck = torch.load(ckpt, map_location="cpu")
-        net.load_state_dict(ck["model"] if "model" in ck else ck)
+        sd = ck["model"] if "model" in ck else ck
+        net = ViperNet.from_state_dict(sd)          # works for both the 331k and the --fast-net (91k) presets
+        net.load_state_dict(sd)
+    else:
+        net = ViperNet()
     net.eval()
     m = ExportActor(net).eval()
     obs = torch.rand(2, OBS_DIM) * 2 - 1

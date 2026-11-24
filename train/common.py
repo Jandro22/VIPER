@@ -42,9 +42,10 @@ def device():
 
 
 def load_net(path, dev):
-    net = ViperNet().to(dev)
     ck = torch.load(path, map_location=dev)
-    net.load_state_dict(ck["model"] if "model" in ck else ck)
+    sd = ck["model"] if "model" in ck else ck
+    net = ViperNet.from_state_dict(sd).to(dev)
+    net.load_state_dict(sd)
     return net
 
 
