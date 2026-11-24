@@ -12,7 +12,7 @@ static const MslParams MP[6] = {
     /* AMRAAM */ { 8.0f, 2.0f, 95.0f, 55.0f, 35.0f, 4.0f, 0.70f, 15.0f, 0.85f, 70.0f },
     /* AIM-9X */ { 4.0f, 1.0f, 160.0f, 110.0f, 60.0f, 4.0f, 0.90f, 10.0f, 0.80f, 25.0f },
     /* HARM   */ { 20.0f, 2.0f, 60.0f, 32.0f, 20.0f, 4.0f, 0.80f, 40.0f, 0.90f, 120.0f },
-    /* SAM    */ { 12.0f, 3.0f, 90.0f, 60.0f, 35.0f, 4.0f, 0.80f, 18.0f, 0.80f, 45.0f },
+    /* SAM    */ { 12.0f, 3.0f, 90.0f, 60.0f, 35.0f, 4.0f, 0.80f, 45.0f, 0.80f, 45.0f },
     /* bomb   */ { 0 },
 };
 
@@ -34,6 +34,21 @@ void viper_jet_damage(ViperEnv* e, int i, float dmg, int shooter) {
 static MissileState* alloc_missile(ViperEnv* e) {
     for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (!e->missiles[m].active) return &e->missiles[m];
     return 0;
+}
+
+/* Surface-launched SAMs use command guidance from the firing battery until
+   their nose can acquire the target.  Keep that uplink conditional on the
+   battery still holding a terrain-clear track; owner encodes -(SAM index+1). */
+static int sam_command_track(const ViperEnv* e, const MissileState* m, Vec3 target_pos) {
+    if (m->type != MSL_SAM || m->owner >= 0 || m->target < 0) return 0;
+    int s = -(int)m->owner - 1;
+    if (s < 0 || s >= VIPER_MAX_SAMS) return 0;
+    const SamState* sm = &e->sams[s];
+    if (!sm->alive || sm->state < SAM_TRACK || sm->target != m->target) return 0;
+    /* Raise the radar origin above the launcher/base footprint to avoid a
+       ground-plane self-hit while preserving terrain obstruction checks. */
+    Vec3 radar = v3add(sm->pos, v3(0, 0, -12.0f));
+    return viper_los_clear(&e->world, radar, target_pos);
 }
 
 static void spawn_missile(ViperEnv* e, int jet, int type, int target, Vec3 mem) {
@@ -213,8 +228,18 @@ void viper_weapons_step(ViperEnv* e, float dt) {
         if (have && m->age > 0.4f) {
             Vec3 R = v3sub(tp, m->pos); float r = v3len(R);
             Vec3 dir = v3scale(m->vel, 1.0f / (spd + 1e-3f));
-            /* seeker FOV (not enforced during the first 1.2 s off the rail) */
-            if (m->age > 1.2f && r > 1.0f && v3dot(R, dir) / r < cosf(P->fov)) { m->target = ENT_NONE; have = 0; }
+            /* A SAM's ground radar supplies command guidance during pitch-over.
+               Do not mistake the initial vertical-launch off-boresight angle
+               for a lost seeker lock; the launcher LOS/track check above is
+               the authority until the missile's own seeker can see the jet. */
+            int command_track = sam_command_track(e, m, tp);
+            float off_axis = r > 1.0f ? v3dot(R, dir) / r : 1.0f;
+            int seeker_track = m->type == MSL_SAM && m->age > 1.2f && off_axis >= cosf(P->fov) &&
+                               viper_los_clear(&e->world, m->pos, tp);
+            if (m->type == MSL_SAM && !command_track && !seeker_track) { m->target = ENT_NONE; have = 0; }
+            else if (!command_track && m->age > 1.2f && r > 1.0f && v3dot(R, dir) / r < cosf(P->fov)) {
+                m->target = ENT_NONE; have = 0;
+            }
             /* chaff / flare decoys */
             if (have && m->type != MSL_HARM && m->target < ENT_SAM0 && r < 4000.0f && !m->rolled &&
                 e->jets[(int)m->target].cm_timer > 0.0f) {
@@ -224,10 +249,25 @@ void viper_weapons_step(ViperEnv* e, float dt) {
         }
         if (have && m->age > 0.4f) {
             Vec3 R = v3sub(tp, m->pos); float r = v3len(R) + 1e-3f;
+            Vec3 vhat = v3scale(m->vel, 1.0f / (spd + 1e-3f));
             Vec3 l = v3scale(R, 1.0f / r), vr = v3sub(tv, m->vel);
             Vec3 Om = v3scale(v3cross(R, vr), 1.0f / (r * r));
             float Vc = fmaxf(-v3dot(R, vr) / r, 0.0f);
-            acmd = v3scale(v3cross(Om, l), P->N * Vc);
+            /* Vector PN turns the missile velocity about the LOS angular-rate
+               vector.  Crossing with LOS itself leaves a near-vertical launch
+               accelerating mostly vertically, so it never pitches over. */
+            acmd = v3scale(v3cross(Om, vhat), P->N * Vc);
+            if (m->type == MSL_SAM && sam_command_track(e, m, tp) && v3dot(l, vhat) < cosf(0.26f)) {
+                /* Radar command guidance supplies a smooth pitch-over while
+                   the target is outside the missile nose seeker. */
+                float align = vclampf(v3dot(l, vhat), -1.0f, 1.0f);
+                Vec3 pitch = v3sub(l, v3scale(vhat, align));
+                float plen = v3len(pitch);
+                if (plen > 1.0e-4f) {
+                    float turn_g = fminf(P->maxg * 0.85f, acosf(align) * 24.0f);
+                    acmd = v3add(acmd, v3scale(pitch, turn_g * VIPER_G0 / plen));
+                }
+            }
             /* augmented PN: add half the target's acceleration normal to the LOS */
             if (m->type != MSL_HARM && m->age > 0.5f) {
                 Vec3 at = v3scale(v3sub(tv, m->tv_prev), 1.0f / dt);
@@ -309,7 +349,7 @@ void viper_defenses_step(ViperEnv* e, float dt) {
             const JetState* j = &e->jets[k];
             if (!j->alive || j->team == 1 || j->agl < 30.0f) continue;
             float r = v3len(v3sub(j->rb.pos, sm->pos));
-            if (r < br && viper_los_clear(&e->world, v3add(sm->pos, v3(0, 0, -8.0f)), j->rb.pos)) { br = r; tgt = k; }
+            if (r < br && viper_los_clear(&e->world, v3add(sm->pos, v3(0, 0, -12.0f)), j->rb.pos)) { br = r; tgt = k; }
         }
         if (tgt < 0) { sm->state = SAM_SEARCH; sm->dwell = 0; sm->target = -1; continue; }
         sm->target = (int8_t)tgt; sm->dwell += dt;
@@ -320,7 +360,9 @@ void viper_defenses_step(ViperEnv* e, float dt) {
             if (m) {
                 memset(m, 0, sizeof(*m));
                 m->pos = v3add(sm->pos, v3(0, 0, -5.0f)); m->vel = v3(0, 0, -150.0f);
-                m->burn_t = MP[MSL_SAM].burn; m->fov = MP[MSL_SAM].fov; m->owner = -1; m->target = (int8_t)tgt;
+                m->burn_t = MP[MSL_SAM].burn; m->fov = MP[MSL_SAM].fov;
+                m->owner = (int8_t)(-s - 1); /* negative owner identifies the command-guidance battery */
+                m->target = (int8_t)tgt;
                 m->performance_mult = sm->range_mult > 0.0f ? sm->range_mult : 1.0f;
                 m->life_mult = m->performance_mult; m->pk_mult = sm->pk_mult > 0.0f ? sm->pk_mult : 1.0f;
                 m->type = MSL_SAM; m->active = 1; m->team = 1;

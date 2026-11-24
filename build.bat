@@ -9,6 +9,6 @@ if "%1"=="asan" (
   set OUT=build\asan
 )
 if not exist %OUT% mkdir %OUT%
-for %%T in (test_physics_sanity test_sps_benchmark test_scenarios test_live_harness bench_step) do (
+for %%T in (test_physics_sanity test_sps_benchmark test_scenarios test_live_harness bench_step test_weapons) do (
   cl %FLAGS% core\src\*.c tests\%%T.c /Fo:%OUT%\ /Fe:%OUT%\%%T.exe || exit /b 1
 )
