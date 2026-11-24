@@ -21,6 +21,9 @@
 #define K_BETA  1.000f   /* rudder per rad sideslip; lower low-qbar loop gain avoids approach oscillation */
 #define K_R     0.300f   /* yaw damper */
 #define QREF    24500.0f
+#ifndef VIPER_CRUISE_STAB
+#define VIPER_CRUISE_STAB 1
+#endif
 
 static float sched(float qbar) { return vclampf(QREF / (qbar < 1.0f ? 1.0f : qbar), 0.25f, 6.0f); }
 
@@ -113,6 +116,10 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
        returns to wings level and damps residual roll rate. */
     float p_cmd = gear_air ? vclampf(2.0f * (c->roll - j->roll) - 0.7f * p, -0.8f, 0.8f) :
                   (j->wow ? 0.0f : vclampf(c->roll, -3.84f, 3.84f));
+    /* neutral-stick cruise stabiliser (clean airborne only): a centred roll command with a small bank levels the wings,
+       so a one-bin quantisation error in a cruise leg cannot ratchet into a spiral */
+    if (VIPER_CRUISE_STAB && !gear_air && !j->wow && fabsf(c->roll) < 0.05f && fabsf(j->roll) < 15.0f * DEG2RAD)
+        p_cmd = vclampf(-1.2f * j->roll - 0.5f * p, -0.6f, 0.6f);
     float sr = vclampf(QREF / vclampf(j->qbar, 6000.0f, 100000.0f), 0.25f, 2.5f);
     /* NASA table delta-a sign produces negative Cl for positive deflection. */
     j->da_cmd = vclampf(-K_P * sr * (p_cmd - p), -F16_DA_MAX, F16_DA_MAX);

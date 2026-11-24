@@ -14,3 +14,8 @@ train/runs/
 tmp/
 live_harness.acmi
 sanity.acmi
+bindings/cuda/gen/
+bindings/cuda/*.dll
+bindings/cuda/*.lib
+bindings/cuda/*.exp
+bindings/cuda/nvcc.log

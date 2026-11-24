@@ -115,6 +115,8 @@ static void gen_cas(ViperEnv* e) {
     int n = e->n_agents;
     e->n_jets = (uint8_t)n;
     Vec3 c = v3(22000.0f, viper_rndf(e, -3000, 3000), -(e->world.ground_elev));
+    /* curriculum: start close to the target run-in so the first bombs (immediate kill signal) come quickly */
+    float ingress = e->curriculum_level == 0 ? 8500.0f : e->curriculum_level == 1 ? 11000.0f : e->curriculum_level == 2 ? 16000.0f : 25000.0f;
     int g = 0;
     for (int k = 0; k < 4; k++, g++) {
         /* A compact convoy gives the scripted single-pass teacher a tractable
@@ -136,7 +138,7 @@ static void gen_cas(ViperEnv* e) {
         e->ground[g].type = GU_FRIENDLY_TROOPS; e->ground[g].alive = 1;
     }
     for (int i = 0; i < n; i++) {
-        spawn_air(e, i, -3000.0f, c.y + ((float)i - 0.5f * (float)(n - 1)) * 300.0f, 3000.0f, 0.0f, 220.0f, 0, 0, 2, 0, 4);
+        spawn_air(e, i, c.x - ingress - 600.0f * (float)i, c.y + ((float)i - 0.5f * (float)(n - 1)) * 300.0f, 3000.0f, 0.0f, 220.0f, 0, 0, 2, 0, 4);
         agent_intent(e, i, MODE_CAS, v3(c.x, c.y, 0), 3000.0f, 220.0f, 1);
     }
     e->max_ticks = 3000;

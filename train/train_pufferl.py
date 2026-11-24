@@ -63,6 +63,7 @@ def main():
     clip, ent_c, vf_c = float(c.get("clip", 0.2)), float(c.get("ent_coef", 0.002)), float(c.get("vf_coef", 0.5))
     epochs, n_mb = int(c.get("epochs", 3)), int(c.get("minibatches", 4))
     bc_floor = float(c.get("bc_floor", 0.0))
+    target_kl = float(c.get("target_kl", 0.0))
     bc0, bc_iters = float(c.get("bc_coef", 0.3)), int(c.get("bc_decay_iters", 150))
     warm = int(a.critic_warmup_iters if a.critic_warmup_iters is not None else c.get("critic_warmup_iters", 10))
     up_thresh = float(c.get("advance_success", 0.8))
@@ -199,7 +200,10 @@ def main():
         pg_on = it >= warm
         bc_coef = max(bc_floor if bc0 > 0 else 0.0, bc0 * max(0.0, 1.0 - it / max(1, bc_iters)))
         stats = np.zeros(4)
+        stop_ppo = False
         for ep in range(epochs):
+            if stop_ppo:
+                break
             perm = torch.randperm(NA, device=dev)
             for mb in perm.chunk(n_mb):
                 A = adv[:, mb]
@@ -227,6 +231,11 @@ def main():
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
                 opt.step()
                 stats += np.array([pg.item(), vl.item(), ent.mean().item(), ratio.mean().item()])
+                if pg_on and target_kl > 0:
+                    approx_kl = ((ratio - 1.0) - torch.log(ratio)).mean().item()
+                    if approx_kl > 1.5 * target_kl:      # policy moved far enough this iteration
+                        stop_ppo = True
+                        break
         stats /= epochs * n_mb
         ppo_update_s = time.perf_counter() - t_update
 

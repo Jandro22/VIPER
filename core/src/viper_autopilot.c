@@ -190,6 +190,23 @@ static int harm_in_flight(const ViperEnv* e, int jet) {
     return 0;
 }
 
+/* True kinematic CCIP: integrate a released bomb with the weapon model's drag and gravity until ground impact and
+   return the horizontal distance it travels (valid at any speed / altitude / climb angle). */
+static float ccip_range(const ViperEnv* e, const JetState* j) {
+    float x = 0.0f, z = 0.0f;                              /* z: height below release point (down +) */
+    float vx = j->gs, vz = j->rb.vel.z;
+    float drop = fmaxf(j->agl, 1.0f);
+    for (int k = 0; k < 800 && z < drop; k++) {
+        float rho; viper_atmosphere(-j->rb.pos.z + e->world.ground_elev - z, &rho, 0, 0, 0);
+        float sp = sqrtf(vx * vx + vz * vz);
+        float dec = 0.00002f * sp * (rho / 1.225f);
+        vx += (-vx * dec) * 0.05f;
+        vz += (VIPER_G0 - vz * dec) * 0.05f;
+        x += vx * 0.05f; z += vz * 0.05f;
+    }
+    return x;
+}
+
 static int bomb_just_released(const ViperEnv* e, int jet) {
     for (int m = 0; m < VIPER_MAX_MISSILES; m++)
         if (e->missiles[m].active && e->missiles[m].type == MSL_BOMB && e->missiles[m].owner == jet && e->missiles[m].age < 0.25f) return 1;
@@ -282,7 +299,7 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
         float hgt = j->agl;
         /* The bomb model includes quadratic drag; this calibrated coefficient
            tracks its 50 ms ballistic integration over the CAS release envelope. */
-        float range = 0.946f * j->gs * sqrtf(2.0f * hgt / VIPER_G0) + 130.0f;
+        float range = 0.946f * j->gs * sqrtf(2.0f * hgt / VIPER_G0) + 130.0f; (void)ccip_range;
         if (j->n_bomb > 0 && fabsf(d - range) < 220.0f && (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0 && !bomb_just_released(e, i))
             *weapon = WPN_HARM_BOMB;
     } break;

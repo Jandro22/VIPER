@@ -183,10 +183,16 @@ def sample_actions(logits, deterministic=False):
     return a, logp, ent
 
 
+# entropy weight per branch: the near-deterministic discrete triggers (brake/rudder, gear, weapon, CM) must not be
+# paid to randomise; stick/throttle keep full weight
+ENT_W = (1.0, 1.0, 1.0, 0.1, 0.1, 0.25, 0.25)
+
+
 def evaluate_actions(logits, actions):
     lp = padded_logp(logits)
     logp = lp.gather(-1, actions.long().unsqueeze(-1)).squeeze(-1).sum(-1)
-    ent = -(lp.exp() * lp).sum(-1).sum(-1)
+    w = torch.tensor(ENT_W, device=lp.device, dtype=lp.dtype)
+    ent = (-(lp.exp() * lp).sum(-1) * w).sum(-1)
     return logp, ent
 
 
