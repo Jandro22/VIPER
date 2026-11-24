@@ -1,3 +1,6 @@
+# ROUND 5 (negative result, nothing exported): deep-stall protection did not fix BVR/WVR tumbles
+Tried on top of v4: FLCS departure-edge cap (nz<=0.5 when V<120 m/s or alpha>23 deg) + energy-aware scripted defence (unload below 175 m/s). `test_physics_sanity` PASS, but scripted SEAD 189->182/240, scripted BVR 45% / WVR 66% (the scripted A2A teacher is weaker than the PPO student, so BC from it is pointless), and `stage2_a2a_v5` (+4 min PPO from v4) gave BVR 52.5 / WVR 75.0 with terrain deaths still 17%/10%. Traces still show flat falling-leaf tumbles at V~70 m/s, alpha beyond the limiter, i.e. the jet departs during the sustained 6 G break before V<120 is reached. Changes reverted (code = commit 30605b5); `unified_gpu_v4` stays exported. `test_physics_sanity` and `test_scenarios 100 2` also pass on the 30605b5 logic (scenarios: traffic 98, BVR 53, WVR 62, SEAD 73, CAS 99 scripted).
+Next: prevent the departure earlier (energy-based pull limit from ~220 m/s, not 120), or give the PPO student an explicit energy observation/penalty ramp; warm-start distill (`--init`) was not added since no better A2A specialist exists.
 # ROUND 4: CAS solved at L2; `viper_pilot.onnx` = `unified_gpu_v4.pt` (--fast-net 91k). Read this first.
 CPU C99 env, deterministic, 240 eps (v2 = previous export for reference):
 | mode | v4 | v2 | gate |
