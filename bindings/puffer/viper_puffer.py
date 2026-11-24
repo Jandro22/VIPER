@@ -20,7 +20,7 @@ ACT_BINS = list(vb.ACT_BINS)           # [11, 11, 7, 5, 2, 5, 4]
 N_BRANCH = vb.ACT_BRANCHES
 PRIV_DIM = vb.PRIV_DIM
 
-SCENARIOS = {"traffic": 0, "bvr": 1, "wvr": 2, "sead": 3, "cas": 4, "mixed": 5}
+SCENARIOS = {"traffic": 0, "bvr": 1, "wvr": 2, "sead": 3, "cas": 4, "mixed": 5, "a2a": 6, "sead_cas": 7}
 
 # commander-intent mission modes (mirror MODE_* in viper_types.h)
 MODES = ["TAKEOFF_TRANSIT", "LAND", "ESCORT", "ENGAGE_AIR", "SEAD", "CAS", "RTB"]

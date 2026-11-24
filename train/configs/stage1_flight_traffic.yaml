@@ -19,7 +19,8 @@ vf_coef: 0.5
 epochs: 2
 minibatches: 2
 bc_coef: 0.5
-bc_decay_iters: 100000
+bc_decay_iters: 1500
+bc_floor: 0.05
 critic_warmup_iters: 10
 use_privileged: true
 seed: 1

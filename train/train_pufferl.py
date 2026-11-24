@@ -52,6 +52,7 @@ def main():
     gamma, lam = float(c.get("gamma", 0.995)), float(c.get("gae_lambda", 0.95))
     clip, ent_c, vf_c = float(c.get("clip", 0.2)), float(c.get("ent_coef", 0.002)), float(c.get("vf_coef", 0.5))
     epochs, n_mb = int(c.get("epochs", 3)), int(c.get("minibatches", 4))
+    bc_floor = float(c.get("bc_floor", 0.0))
     bc0, bc_iters = float(c.get("bc_coef", 0.3)), int(c.get("bc_decay_iters", 150))
     warm = int(a.critic_warmup_iters if a.critic_warmup_iters is not None else c.get("critic_warmup_iters", 10))
     up_thresh = float(c.get("advance_success", 0.8))
@@ -121,7 +122,7 @@ def main():
                 val_b[t] = net.value(h, pv)
                 acts, logp, _ = sample_actions(logits)
                 act_b[t], logp_b[t] = acts, logp
-                if bc0 > 0 and it < bc_iters:
+                if bc0 > 0 and (it < bc_iters or bc_floor > 0):
                     teach_b[t] = torch.from_numpy(env.teacher_actions()).to(dev).long()
                 act_np = acts.cpu().numpy().astype(np.int32)
                 rollout_infer_s += time.perf_counter() - t_infer
@@ -185,7 +186,7 @@ def main():
         for g in opt.param_groups:
             g["lr"] = lr0 * max(0.1, 1.0 - steps_done / total)
         pg_on = it >= warm
-        bc_coef = bc0 * max(0.0, 1.0 - it / max(1, bc_iters))
+        bc_coef = max(bc_floor if bc0 > 0 else 0.0, bc0 * max(0.0, 1.0 - it / max(1, bc_iters)))
         stats = np.zeros(4)
         for ep in range(epochs):
             perm = torch.randperm(NA, device=dev)

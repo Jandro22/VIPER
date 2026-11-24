@@ -197,7 +197,7 @@ typedef struct {
     float ep_return; uint32_t ep_len; uint32_t n_episodes, n_success, n_crash; uint8_t last_crash, last_mode; float last_x, last_agl;
 } ViperLog;
 
-enum { SCEN_TRAFFIC_OPS = 0, SCEN_BVR, SCEN_WVR, SCEN_SEAD, SCEN_CAS, SCEN_MIXED };
+enum { SCEN_TRAFFIC_OPS = 0, SCEN_BVR, SCEN_WVR, SCEN_SEAD, SCEN_CAS, SCEN_MIXED, SCEN_A2A, SCEN_SEAD_CAS };
 
 /* ---- environment (layout per TDD 5.1; allocated statically by the host) ---- */
 struct ViperEnv;

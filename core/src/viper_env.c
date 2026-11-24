@@ -467,6 +467,10 @@ void viper_env_step(ViperEnv* e) {
                       -0.10f * smooth_abs((vh - sink_ref) / 5.0f);
                 if (j->wow && al > 0.0f && al < 2700.0f && fabsf(cr) < 22.5f && j->gs < 3.0f) success = 1;
                 if (j->wow && (al < -50.0f || al > 2700.0f || fabsf(cr) > 22.5f)) { r -= 0.5f; dead = 1; j->alive = 0; }  /* off-runway */
+                r -= 0.0005f;                                    /* small time penalty: delaying touchdown never pays */
+                if (!j->wow && al > 1500.0f && a->atc != ATC_GO_AROUND) {   /* floated past the touchdown zone: missed approach */
+                    r -= 0.5f; dead = 1; j->alive = 0;
+                }
             }
             if (j->alive && phi != 0.0f) r += 5.0f * (phi - a->phi_prev);
         } break;

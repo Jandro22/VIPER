@@ -155,6 +155,8 @@ void viper_scenario_generate(ViperEnv* e) {
     viper_airfield_init(&e->runway, (int)(viper_rnd(e) & 1));
     int s = e->scenario_mode;
     if (s == SCEN_MIXED) s = (int)(viper_rnd(e) % 5);
+    else if (s == SCEN_A2A) s = SCEN_BVR + (int)(viper_rnd(e) & 1);          /* BVR or WVR */
+    else if (s == SCEN_SEAD_CAS) s = SCEN_SEAD + (int)(viper_rnd(e) & 1);   /* SEAD or CAS */
     e->scenario_cur = (uint8_t)s;
     switch (s) {
     case SCEN_TRAFFIC_OPS: gen_traffic_ops(e); break;
