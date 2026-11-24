@@ -1,3 +1,9 @@
+# ROUND 7: `viper_pilot.onnx` = `unified_gpu_v6.pt` (warm-start distill from v4, new q-bar/AoA FLCS). Read this first.
+CPU C99, deterministic, 240 eps: traffic takeoff/landing 99.4 / **95.2** (gate 95, thin margin), BVR **61.7** (v4 57.5), WVR **74.2** (v4 73.8), SEAD 86.7, CAS 100 (L2), mixed 68.3. BVR >=70 and WVR >=75 still NOT met. ONNX parity PASS.
+What made the distill work: `unified_gpu_v4.pt` itself is the traffic teacher (same feature space), beta forced 0 on traffic envs, 8x critical weight on gear-down <120 m AGL frames, 20-iter LR warmup, lr 5e-5->1e-5, 2.5 min, `--init unified_gpu_v4.pt` (A2A teacher listed twice, specialist = stage2_a2a_v6: BVR 63.7/WVR 72.1).
+stage2_a2a_v7 (+4 min PPO, kl 0.03) got worse on BVR (50.0, shot_down 43%) / WVR 73.8 -> not used; looser KL hurts BVR. Remaining BVR loss is mostly shot-downs (~30%), WVR ground impacts ~9-12%.
+Alternatives noted (user): same-parent weight interpolation (branch A2A PPO from unified_gpu_v4, sweep alpha) and a 4-specialist router (each ~360 KB, 0.1 ms) if distillation keeps bruising landing.
+
 # ROUND 6: q-bar / AoA envelope limiter in FLCS (kept); v4 still exported, v5 distills rejected (landing regression)
 `viper_flcs.c` (gear-up, 100 Hz, no observation change): G ceiling `qbar*S*1.15/W`, AoA taper 15->20 deg to 1 G and 0 G beyond 22 deg, roll washout 100%->20% over 15->22 deg. test_physics_sanity PASS; scripted CAS 254/254, scripted SEAD 173/240 (was 189), v4 student under the new physics: traffic 100/100, BVR 57.5, WVR 73.8, SEAD 82.9 (so v4 is unaffected/slightly better; the exported ONNX is unchanged).
 Effect on A2A: stage2_a2a_v4 BVR 53.3 -> 60.0 and terrain deaths 19% -> 9.6%; `stage2_a2a_v6` (+3.5 min PPO, league, KL refresh) BVR 63.7 (terrain 5.8%), WVR 72.1 (terrain 12.5%; WVR still has ground impacts). Gates (70/75) still not met.

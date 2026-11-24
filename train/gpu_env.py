@@ -36,6 +36,7 @@ class GpuVecEnv:
     def __init__(self, num_envs=4096, scenario="traffic", curriculum=0, seed=1):
         d = _lib()
         self.n, self.num_agents = num_envs, 1
+        self.scenario_name = scenario
         sz = d.viper_cuda_env_sizeof()
         host = np.zeros((num_envs, sz), dtype=np.uint8)
         d.viper_cuda_env_init_host(host.ctypes.data, num_envs, seed, 1, SCENARIOS[scenario], curriculum)

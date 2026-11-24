@@ -68,7 +68,7 @@ def main():
         el = (time.time() - t0) / 60.0
         if el >= a.minutes: break
         frac = el / a.minutes
-        for g in opt.param_groups: g["lr"] = a.lr_lo + 0.5 * (a.lr_hi - a.lr_lo) * (1 + math.cos(math.pi * frac))
+        for g in opt.param_groups: g["lr"] = (a.lr_lo + 0.5 * (a.lr_hi - a.lr_lo) * (1 + math.cos(math.pi * frac))) * min(1.0, (it + 1) / 20.0)   # 20-iter warmup (cold Adam)
         beta = 0.0 if frac < 0.5 else a.beta * min(1.0, (frac - 0.5) / 0.25)
         if it % 15 == 0:
             for t in T_: t["env"].set_curriculum(int(rng.choice(t["levels"])))
@@ -78,7 +78,7 @@ def main():
                 env, net = t["env"], t["net"]
                 obs_b = torch.zeros(H, a.envs, 289, device=dev); dp_b = torch.zeros(H, a.envs, device=dev)
                 tl_b = torch.zeros(H, a.envs, 45, device=dev); h0s = t["hs"].clone()
-                use_s = (torch.rand(a.envs, device=dev) < beta).unsqueeze(-1)
+                use_s = (torch.rand(a.envs, device=dev) < (0.0 if env.scenario_name == "traffic" else beta)).unsqueeze(-1)   # traffic never rolls out the student
                 for k in range(H):
                     obs_b[k] = env.obs; dp_b[k] = t["dp"]
                     t["ht"] = t["ht"] * (1 - t["dp"]).unsqueeze(-1); t["hs"] = t["hs"] * (1 - t["dp"]).unsqueeze(-1)
@@ -99,6 +99,7 @@ def main():
                         tp, sp = padded_logp(tl_b[:, mb]), padded_logp(sl.float())
                         kl = (tp.exp() * (tp - sp)).sum(-1).sum(-1)                  # [T,B]
                         crit = (tp[..., 5, :].argmax(-1) != 0) | (tp[..., 6, :].argmax(-1) != 0) | (tp[..., 0, :].argmax(-1) >= 7)
+                        crit = crit | ((obs_b[:, mb, 17] > 0.0) & (obs_b[:, mb, 1] < 0.024))   # gear-down, <120 m AGL: approach/flare/touchdown
                         w = 1.0 + (a.crit_weight - 1.0) * crit.float()               # rare critical frames (weapon / CM / high-G break)
                         loss = (kl * w).sum() / w.sum()
                     opt.zero_grad(set_to_none=True); loss.backward()
