@@ -77,6 +77,15 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
         float nzmax = fminf(w->preset.max_g, 14.0f);
         float nz_cmd = vclampf(c->pitch, F16_NZ_MIN, nzmax);
         if (gcas) nz_cmd = (cosf(j->roll) > 0.3f) ? fminf(6.0f, nzmax) : 1.0f;     /* Auto-GCAS: pull only once the lift vector is up */
+        /* 100 Hz alpha / q-bar envelope protection (gear-up): lift-limited G ceiling at CL 1.15, and an AoA taper 15 -> 20 deg to 1 G,
+           0 G beyond 22 deg, so the jet cannot be driven into the deep-stall bucket */
+        if (!gcas) {
+            float nz_q = fmaxf(1.0f, j->qbar * F16_S * 1.15f / (j->mass * VIPER_G0));
+            nz_cmd = fminf(nz_cmd, nz_q);
+            float aoa = j->alpha / DEG2RAD;
+            if (aoa > 15.0f) nz_cmd = fminf(nz_cmd, 1.0f + (nz_cmd - 1.0f) * vclampf((20.0f - aoa) / 5.0f, 0.0f, 1.0f));
+            if (aoa > 22.0f) nz_cmd = fminf(nz_cmd, 0.0f);
+        }
         /* AoA limiter: never command more Nz than the limit alpha can generate */
         /* The AoA/Nz envelope and the tabulated trim elevator vary slowly: refresh them at 25 Hz, not 100 Hz
            (each refresh costs ~14 tabulated-aero evaluations). */
@@ -130,6 +139,10 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
     if (VIPER_CRUISE_STAB && !gear_air && !j->wow && fabsf(c->roll) < 0.05f && fabsf(j->roll) < 15.0f * DEG2RAD)
         p_cmd = vclampf(-1.2f * j->roll - 0.5f * p, -0.6f, 0.6f);
     if (gcas) p_cmd = vclampf(-2.5f * j->roll - 0.5f * p, -2.0f, 2.0f);
+    if (!ground && !gcas) {   /* high-AoA roll washout: 100% at 15 deg -> 20% at 22 deg */
+        float aoa = j->alpha / DEG2RAD;
+        p_cmd *= 1.0f - 0.8f * vclampf((aoa - 15.0f) / 7.0f, 0.0f, 1.0f);
+    }
     float sr = vclampf(QREF / vclampf(j->qbar, 6000.0f, 100000.0f), 0.25f, 2.5f);
     /* NASA table delta-a sign produces negative Cl for positive deflection. */
     j->da_cmd = vclampf(-K_P * sr * (p_cmd - p), -F16_DA_MAX, F16_DA_MAX);

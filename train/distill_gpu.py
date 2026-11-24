@@ -40,6 +40,9 @@ def main():
     ap.add_argument("--crit-weight", type=float, default=8.0)
     ap.add_argument("--med-net", action="store_true", help="unified student ~165k params (trunk 192, gru 96)")
     ap.add_argument("--minibatches", type=int, default=2)
+    ap.add_argument("--init", default=None, help="warm-start the student from this checkpoint")
+    ap.add_argument("--lr-hi", type=float, default=3e-4)
+    ap.add_argument("--lr-lo", type=float, default=3e-5)
     a = ap.parse_args()
     dev = device()
     rng = np.random.default_rng(0)
@@ -50,20 +53,22 @@ def main():
         net = load(parts[0], dev)
         env = GpuVecEnv(a.envs, parts[1], lv[0], seed=100 + k)
         T_.append(dict(name=spec, net=net, env=env, levels=lv, ht=net.initial_state(a.envs, dev), dp=torch.zeros(a.envs, device=dev)))
-    if a.med_net:
+    if a.init:
+        student = load(a.init, dev)
+    elif a.med_net:
         student = ViperNet(hidden=96, d=32, ctx=64, trunk=192, priv=64).to(dev).eval()
     else:
         student = load(a.teachers[0].split(":")[0], dev)           # init from the first teacher (same preset)
     for t in T_:
         t["hs"] = student.initial_state(a.envs, dev)
-    opt = torch.optim.Adam(student.parameters(), lr=3e-4, fused=True)
+    opt = torch.optim.Adam(student.parameters(), lr=a.lr_hi, fused=True)
     H = a.horizon
     t0 = time.time(); it = 0; kl_run = 0.0
     while True:
         el = (time.time() - t0) / 60.0
         if el >= a.minutes: break
         frac = el / a.minutes
-        for g in opt.param_groups: g["lr"] = 3e-5 + 0.5 * (3e-4 - 3e-5) * (1 + math.cos(math.pi * frac))
+        for g in opt.param_groups: g["lr"] = a.lr_lo + 0.5 * (a.lr_hi - a.lr_lo) * (1 + math.cos(math.pi * frac))
         beta = 0.0 if frac < 0.5 else a.beta * min(1.0, (frac - 0.5) / 0.25)
         if it % 15 == 0:
             for t in T_: t["env"].set_curriculum(int(rng.choice(t["levels"])))
