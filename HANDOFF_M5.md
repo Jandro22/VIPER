@@ -1,3 +1,18 @@
+# FINAL STATUS (end of session 2) - read this first
+Deterministic per-mode results (200-400 episodes, `train/common.py:evaluate`). **Gates met: M4 (Stage 1), speed, ONNX. Gates NOT met: Stage 2 (except WVR), unified distillation (combat), Stage 3.**
+| Policy | traffic takeoff / land | BVR | WVR | SEAD | CAS |
+|---|---|---|---|---|---|
+| `stage1_final.pt` (levels 2/3/4/5) | 99.5-99.6% / 100% (97.9% takeoff at 4-5) | - | - | - | - |
+| scripted teacher (L1) | 100 / 100 | 52 | 63 | 69 | 99 |
+| `stage2_a2a.pt` | - | 36.7 (L2) | 78.0 (L2) | - | - |
+| `stage2_sead_cas.pt` | - | - | - | 64.2 (L2) | **0.0** |
+| `unified_distill.pt` (7 min on-policy KL, **exported to `viper_pilot.onnx`**) | 98.5 / 100 (L3) | 12 | 54 | 0 (48 inside `mixed`) | 0 |
+| `stage3_unified.pt` (5M steps, league) | 99.2 / **0.0** (landing regressed) | 12.5 | 57.2 | 0 | 0 |
+`viper_pilot.onnx` = `unified_distill.pt`: parity 9e-6, CPU p50 0.107 ms. Do NOT ship stage3_unified (landing 0%).
+What worked: reward-hacking fix (overfly termination + time penalty) took Stage 1 level 3+ from ~26% to 100% landing; persistent BC anchor (`bc_floor`); weapon decisions made state-based; trigger-weighted BC loss; per-teacher level lists in `distill.py`; high-resolution vertical-speed / altitude-error obs for combat modes only (traffic modes' obs unchanged so stage1_final is valid).
+Open problems, in order: (1) **CAS student 0%** though the teacher is 99%: a banked-turn / altitude-hold imitation failure (student's pitch-bin errors during the 60-70 deg turn toward the waypoint, spiral into terrain; see `train/trace_cas.py`, `diag_cas.py`) - needs DAgger on the new obs (`bc_pretrain.py --init bc3_sead_cas.pt --student-prob 0.5`) or a gentler teacher (bank limit 30 deg, wider nz bins); (2) SEAD distilled to 0 although BC/PPO got 64-84%: distillation KL still 0.38 after 7 min - run longer / higher beta; (3) BVR only 37% (teacher 52%): PPO not improving over BC; (4) Stage 3 league run was only 5M steps because env stepping with externally-driven reds was ~100x slower (7.6 s per 64 steps vs 40 ms) - profile `red_external` path (suspect per-step Python red_obs/set_red_actions + `env.ticks()` list, not the C core) before any long league run; the league mixed training also destroyed landing (needs the stage-1 traffic replay actually mixed in: `scenario: mixed` has only 20% traffic and bc anchor targets are scripted teachers); (5) `kl_coef` anchor to unified_distill from the plan was NOT implemented (only the scripted-teacher BC anchor exists).
+Replays: `train/acmi/final_<scenario>/*.acmi` (stage3 policy; mostly failures) - `tools/acmi_to_html.py` renders any of them.
+
 # UPDATE 3 (end of session 2): Stage 1 retrained on the new net - level 2 PASS, level 3+ NOT yet
 - Level-3 "1 km short" diagnosis (`train/diag_land.py`): terminal (NOT max_ticks timeout), crash reason 2 (hard sink) / hull at x ~ -500..-900 m, V ~ 65-70 m/s (9-13 m/s slow), 0.5 below glideslope. Cause = compounding speed/pitch error of the BC student over the 60-90 s final, not an obs clamp or timeout. The teacher's speed hold used a hidden integrator (`ap_i`); it is now memoryless (`throttle = 0.35 + 0.06*speed_err`) so BC labels are a function of the observation. Teacher landing still 100% at levels 0/3/6.
 - BC alone (`bc_v2.pt`, levels 0-3 mixed, DeepSets net): landing 100% at levels 0-1, 0% at levels 2-3 (rolls off the runway end at level 2, sinks short at level 3). BC takes ~8 min.

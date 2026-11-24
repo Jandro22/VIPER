@@ -174,6 +174,25 @@ static int nearest_tracked_enemy(const ViperEnv* e, int i, float* range) {
     return best;
 }
 
+/* Weapon decisions are pure functions of state (never of the tick counter) so a BC student can learn them:
+   fire whenever the envelope is satisfied and no own round is already in flight. */
+static int amraam_in_flight(const ViperEnv* e, int jet) {
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++)
+        if (e->missiles[m].active && e->missiles[m].type == MSL_AMRAAM && e->missiles[m].owner == jet && e->missiles[m].age < 12.0f) return 1;
+    return 0;
+}
+static int harm_in_flight(const ViperEnv* e, int jet) {
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++)
+        if (e->missiles[m].active && e->missiles[m].type == MSL_HARM && e->missiles[m].owner == jet && e->missiles[m].age < 4.0f) return 1;
+    return 0;
+}
+
+static int bomb_just_released(const ViperEnv* e, int jet) {
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++)
+        if (e->missiles[m].active && e->missiles[m].type == MSL_BOMB && e->missiles[m].owner == jet && e->missiles[m].age < 0.25f) return 1;
+    return 0;
+}
+
 static void pursue(ViperEnv* e, int i, const JetState* t, ViperCmd* c, int* weapon) {
     JetState* j = &e->jets[i];
     AgentState* a = &e->agent[i];
@@ -200,7 +219,7 @@ static void pursue(ViperEnv* e, int i, const JetState* t, ViperCmd* c, int* weap
     int fire = WPN_NONE;
     if (r < 900.0f && ang < 0.04f && j->gun_rounds >= 10) fire = WPN_GUN;
     else if (r < 8000.0f && ang < 0.8f && j->n_aim9 > 0) fire = WPN_AIM9X;
-    else if (r > 12000.0f && r < 40000.0f && ang < 0.5f && j->n_amraam > 0 && (e->tick % 40) == (unsigned)i) fire = WPN_AMRAAM;
+    else if (r > 12000.0f && r < 40000.0f && ang < 0.5f && j->n_amraam > 0 && !amraam_in_flight(e, i)) fire = WPN_AMRAAM;
     if (a->intent.roe == 0 && !(e->trk_team[j->team & 1] >> (int)(t - e->jets) & 1)) fire = WPN_NONE;
     *weapon = fire;
 }
@@ -248,7 +267,7 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
     case MODE_SEAD: {
         cruise(a, j, in->wp, in->des_alt, in->des_speed, c);
         float d = sqrtf((in->wp.x - j->rb.pos.x) * (in->wp.x - j->rb.pos.x) + (in->wp.y - j->rb.pos.y) * (in->wp.y - j->rb.pos.y));
-        if (d < 50000.0f && j->n_harm > 0 && (e->tick % 30) == (unsigned)i) *weapon = WPN_HARM_BOMB;
+        if (d < 50000.0f && j->n_harm > 0 && !harm_in_flight(e, i)) *weapon = WPN_HARM_BOMB;
         if (j->n_harm == 0) { float s = (in->wp.x > j->rb.pos.x) ? -1.0f : 1.0f; (void)s; }
     } break;
     case MODE_CAS: {
@@ -261,7 +280,7 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
         /* The bomb model includes quadratic drag; this calibrated coefficient
            tracks its 50 ms ballistic integration over the CAS release envelope. */
         float range = 0.946f * j->gs * sqrtf(2.0f * hgt / VIPER_G0) + 130.0f;
-        if (j->n_bomb > 0 && fabsf(d - range) < 220.0f && (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0 && (e->tick % 2) == 0)
+        if (j->n_bomb > 0 && fabsf(d - range) < 220.0f && (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0 && !bomb_just_released(e, i))
             *weapon = WPN_HARM_BOMB;
     } break;
     default:

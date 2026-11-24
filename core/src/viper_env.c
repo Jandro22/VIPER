@@ -100,7 +100,8 @@ static void write_obs(ViperEnv* e, int i, float* o) {
     p[20] = j->power * 2.0f - 1.0f;
     p[21] = j->ab * 2.0f - 1.0f;
     p[22] = vclampf(vh / 150.0f, -1, 1);
-    p[23] = vclampf(j->gs / 600.0f, -1, 1);
+    /* combat missions: high-resolution vertical speed (1 m/s = 0.1) instead of groundspeed; traffic modes unchanged */
+    p[23] = (a->intent.mode == MODE_TAKEOFF_TRANSIT || a->intent.mode == MODE_LAND) ? vclampf(j->gs / 600.0f, -1, 1) : vclampf(vh / 10.0f, -1, 1);
     p[24] = sinf(j->yaw); p[25] = cosf(j->yaw);
     p[26] = vclampf(j->n_amraam / 4.0f, 0, 1);
     p[27] = vclampf(j->n_aim9 / 2.0f, 0, 1);
@@ -146,7 +147,9 @@ static void write_obs(ViperEnv* e, int i, float* o) {
     q[7] = lg_range(wr);
     q[8] = atan2f(wb.y, wb.x) / PI_F;
     q[9] = atan2f(-wb.z, sqrtf(wb.x * wb.x + wb.y * wb.y)) / (0.5f * PI_F);
-    q[10] = vclampf(in->des_alt / 10000.0f, -1, 1);
+    /* combat missions: altitude error vs commanded altitude (high resolution, 100 m = 0.2) */
+    q[10] = (in->mode == MODE_TAKEOFF_TRANSIT || in->mode == MODE_LAND) ? vclampf(in->des_alt / 10000.0f, -1, 1)
+                                                                         : vclampf((in->des_alt - h) / 500.0f, -1, 1);
     q[11] = vclampf((in->des_speed - j->V) / 60.0f, -1.0f, 1.0f);   /* airspeed error vs commanded speed (high resolution: 10 m/s = 0.17) */
     q[12] = in->roe ? 1.0f : -1.0f;
     q[13] = in->aggr * 2.0f - 1.0f;
@@ -491,6 +494,7 @@ void viper_env_step(ViperEnv* e) {
             break;
         }
         a->phi_prev = phi;
+        if (e->scenario_cur != SCEN_TRAFFIC_OPS && j->alive) r -= 0.0003f;   /* small time penalty: loitering never pays */
         if (e->intent_shifts && e->scenario_cur != SCEN_TRAFFIC_OPS && j->alive) {
             /* intent compliance: dense progress toward the commander's current tasking (bounded autonomy:
                no penalty while a missile warning is active - the pilot may break off and resume) */

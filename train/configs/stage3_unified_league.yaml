@@ -5,7 +5,7 @@ num_envs: 512
 num_agents: 1
 horizon: 64
 total_steps: 150000000
-curriculum_start: 3
+curriculum_start: 2
 curriculum_max: 10
 advance_success: 0.7
 curriculum_min_episodes: 400
@@ -17,8 +17,9 @@ ent_coef: 0.003
 vf_coef: 0.5
 epochs: 2
 minibatches: 2
-bc_coef: 0.1
-bc_decay_iters: 100
+bc_coef: 0.3
+bc_decay_iters: 1500
+bc_floor: 0.05
 critic_warmup_iters: 10
 use_privileged: true
 league: true

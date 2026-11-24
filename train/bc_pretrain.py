@@ -74,6 +74,7 @@ def main():
                     help="BC loss multiplier for landing states below 150 m AGL")
     ap.add_argument("--out", default=os.path.join(ROOT, "train", "checkpoints", "bc.pt"))
     ap.add_argument("--levels", default="", help="comma list of curriculum levels to mix during collection, e.g. 0,1,2,3")
+    ap.add_argument("--trigger-weight", type=float, default=2.0, help="extra CE weight on non-zero weapon/CM labels")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
 
@@ -133,6 +134,12 @@ def main():
         critical_land = (o[..., OWN_DIM + 1] > 0.5) & (o[..., 1] < 0.03)
         weights = torch.where(critical_land, a.low_alt_weight, 1.0)
         loss = bc_loss(logits, y, weights)
+        # rare discrete triggers (weapon release, chaff/radar/cycle) are drowned out by unweighted CE: add focused terms
+        for br in (5, 6):
+            mk = y[..., br] != 0
+            if mk.any():
+                lg_b = split_logits(logits)[br][mk]
+                loss = loss + a.trigger_weight * torch.nn.functional.cross_entropy(lg_b.float(), y[..., br][mk])
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
