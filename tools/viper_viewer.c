@@ -56,6 +56,8 @@ static void sim_reset(void) {
     env.observations = obs_buf; env.final_observations = fobs_buf; env.final_privileged = fpriv_buf; env.actions = act_buf;
     env.rewards = rew_buf; env.terminals = term_buf; env.truncations = trunc_buf; env.heightmap = NULL;
     viper_env_init(&env, seed * 2654435761u + 7u, 1, scen_idx, level);
+    viper_env_reset(&env);                     /* clean episode start (init staggers the tick for vectorised training) */
+    env.tick = 0;
     viper_env_write_obs(&env);
     memset(hstate, 0, sizeof(hstate));
     clear_trails();
@@ -128,7 +130,7 @@ static void draw_trail(const Trail* t, Color c) {
 }
 
 static void draw_terrain(Vec3 focus) {
-    const int N = 128; const float cell = 400.0f; float gx = floorf(focus.x / cell) * cell - (N / 2) * cell, gy = floorf(focus.y / cell) * cell - (N / 2) * cell;
+    const int N = 128; const float cell = 900.0f; float gx = floorf(focus.x / cell) * cell - (N / 2) * cell, gy = floorf(focus.y / cell) * cell - (N / 2) * cell;
     static float hgt[129][129];
     for (int i = 0; i <= N; i++) for (int j = 0; j <= N; j++) hgt[i][j] = viper_ground_height(&env.world, gx + i * cell, gy + j * cell);
     for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) {
@@ -224,6 +226,57 @@ static void draw_hud(int paused, int speed_i, int cam_mode, int overlay) {
     #undef LINE
 }
 
+
+/* ------------------------------------------------------------------ record mode (fixed-timestep capture piped to ffmpeg) */
+static const char* SCEN_DESC[6] = {
+    "TRAFFIC OPS: take off or land on the 2700 m runway among civil traffic (ATC pattern). Win = clean takeoff / touchdown.",
+    "BVR: 1v1 beyond-visual-range air combat vs a scripted red F-16. Win = shoot the red jet down with AMRAAM and survive.",
+    "WVR: 1v1 within-visual-range dogfight (gun / AIM-9X) vs scripted red. Win = kill red and survive.",
+    "SEAD: suppress the SAM batteries (red rings) with HARM missiles while evading their radar-guided missiles.",
+    "CAS: run in low and drop 4 unguided bombs on the armour/AAA convoy (CCIP-style release), then egress.",
+    "MIXED: random mission mix (takeoff, landing, air combat, SEAD, CAS) with mid-mission commander-intent changes." };
+static FILE* ffpipe;
+static const char* result_text; static int result_frames;
+static Vector3 auto_pos, auto_tgt; static int auto_init;
+
+static void auto_camera(Camera3D* cam, Pose bp, float dt, float* vis_scale) {
+    Vec3 F = bp.pos, S = F; float best = 1e30f;
+    for (int i = 1; i < env.n_jets; i++) if (env.jets[i].alive && env.jets[i].team != 0) { float d = v3len(v3sub(env.jets[i].rb.pos, F)); if (d < best) { best = d; S = env.jets[i].rb.pos; } }
+    if (best > 1e29f) for (int i = 0; i < VIPER_MAX_SAMS; i++) if (env.sams[i].alive) { float d = v3len(v3sub(env.sams[i].pos, F)); if (d < best) { best = d; S = env.sams[i].pos; } }
+    if (best > 1e29f) for (int i = 0; i < VIPER_MAX_GROUND; i++) if (env.ground[i].alive && env.ground[i].type != GU_FRIENDLY_TROOPS) { float d = v3len(v3sub(env.ground[i].pos, F)); if (d < best) { best = d; S = env.ground[i].pos; } }
+    Vector3 f = ned2r(F), sp = ned2r(S), m = { (f.x + sp.x) * 0.5f, (f.y + sp.y) * 0.5f, (f.z + sp.z) * 0.5f };
+    float sep = sqrtf((sp.x - f.x) * (sp.x - f.x) + (sp.y - f.y) * (sp.y - f.y) + (sp.z - f.z) * (sp.z - f.z));
+    float D = fmaxf(160.0f, 0.85f * sep + 140.0f);
+    Vector3 ax = { sp.x - f.x, 0, sp.z - f.z }; float L = sqrtf(ax.x * ax.x + ax.z * ax.z);
+    if (L < 20.0f) { Vec3 rt = qrot(bp.q, v3(0, 1, 0)); Vector3 r = ned2r(rt); ax = (Vector3){ -r.z, 0, r.x }; L = sqrtf(ax.x * ax.x + ax.z * ax.z) + 1e-6f; }
+    Vector3 perp = { -ax.z / L, 0, ax.x / L };
+    Vector3 want = { m.x + perp.x * D * 0.9f - ax.x / L * D * 0.25f, m.y + D * 0.35f + 15.0f, m.z + perp.z * D * 0.9f - ax.z / L * D * 0.25f };
+    if (!auto_init) { auto_pos = want; auto_tgt = m; auto_init = 1; }
+    float k = fminf(1.0f, dt * 2.5f);
+    auto_pos.x += (want.x - auto_pos.x) * k; auto_pos.y += (want.y - auto_pos.y) * k; auto_pos.z += (want.z - auto_pos.z) * k;
+    auto_tgt.x += (m.x - auto_tgt.x) * k; auto_tgt.y += (m.y - auto_tgt.y) * k; auto_tgt.z += (m.z - auto_tgt.z) * k;
+    cam->position = auto_pos; cam->target = auto_tgt; cam->up = (Vector3){ 0, 1, 0 };
+    float dd = sqrtf((auto_pos.x - f.x) * (auto_pos.x - f.x) + (auto_pos.y - f.y) * (auto_pos.y - f.y) + (auto_pos.z - f.z) * (auto_pos.z - f.z));
+    *vis_scale = fmaxf(1.0f, dd / 75.0f);
+}
+
+static void draw_record_overlay(void) {
+    const JetState* j = &env.jets[0]; int W = GetScreenWidth(), H = GetScreenHeight(); char b[240];
+    DrawRectangle(0, 0, W, 62, (Color){ 0, 0, 0, 150 });
+    DrawText(TextFormat("VIPER - %s  (level %d)   pilot: %s   t=%.0fs", SCEN_NAMES[scen_idx], level, use_nn ? "C99 neural net (91k params, 10 Hz)" : "scripted teacher", env.time_s), 10, 6, 20, RAYWHITE);
+    DrawText(SCEN_DESC[scen_idx], 10, 34, 15, (Color){ 220, 230, 255, 255 });
+    int r = rwr_max();
+    snprintf(b, sizeof b, "V %.0f m/s  M%.2f  AGL %.0f m  AoA %.1f  Nz %.1f G  fuel %.0f  AMRAAM %d AIM9 %d HARM %d BOMB %d", j->V, j->mach, j->agl, j->alpha / DEG2RAD, j->nz, j->fuel_kg, j->n_amraam, j->n_aim9, j->n_harm, j->n_bomb);
+    DrawRectangle(0, H - 80, W, 80, (Color){ 0, 0, 0, 150 });
+    DrawText(b, 10, H - 76, 15, RAYWHITE);
+    snprintf(b, sizeof b, "cmd: pitch %+.1fG roll %+.0f dps  thr %s  gear %s  wpn %s  cm %s   RWR %s%s", NZ_BINS[last_act[0] < 11 ? last_act[0] : 4], ROLL_BINS[last_act[1] < 11 ? last_act[1] : 5],
+             last_act[2] < 5 ? TextFormat("%.0f%%", THR_BINS[last_act[2]] * 100) : (last_act[2] == 5 ? "AB50" : "AB100"), last_act[4] ? "DN" : "UP", WPN_NAMES[last_act[5] % 5], CM_NAMES[last_act[6] & 3],
+             r >= 3 ? "LAUNCH" : r == 2 ? "LOCK" : r == 1 ? "search" : "clear", gcas_active(j) ? "  AUTO-GCAS" : "");
+    DrawText(b, 10, H - 54, 15, r >= 3 ? (Color){ 255, 120, 120, 255 } : (Color){ 190, 255, 190, 255 });
+    DrawText(TextFormat("BLUE = C99 NN pilot   RED = scripted opponent   grey = traffic   red rings = SAM threat   |   episodes %d  wins %d", episodes, successes), 10, H - 30, 14, LIGHTGRAY);
+    if (result_frames > 0) DrawText(result_text, W / 2 - MeasureText(result_text, 36) / 2, H / 2 - 20, 36, result_text[9] == 'S' ? GREEN : ORANGE);
+}
+
 /* ------------------------------------------------------------------ main */
 static int arg_scen(const char* s) { for (int i = 0; i < 6; i++) if (!strcmp(s, SCEN_NAMES[i])) return i; return 1; }
 
@@ -249,7 +302,7 @@ static int smoke_test(int ticks) {
 }
 
 int main(int argc, char** argv) {
-    const char* weights = "train/checkpoints/c99/unified_gpu_v6.bin"; int smoke = 0;
+    const char* weights = "train/checkpoints/c99/unified_gpu_v6.bin"; int smoke = 0, record = 0, rfps = 20, rw = 960, rh = 540, rframes = 400; float rspeed = 3.0f; const char* rout = "clip.mp4";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
         else if (!strcmp(argv[i], "--scenario") && i + 1 < argc) scen_idx = arg_scen(argv[++i]);
@@ -257,6 +310,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--teacher")) use_nn = 0;
+        else if (!strcmp(argv[i], "--record") && i + 1 < argc) { record = 1; rout = argv[++i]; }
+        else if (!strcmp(argv[i], "--frames") && i + 1 < argc) rframes = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) rfps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--speed") && i + 1 < argc) rspeed = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--size") && i + 2 < argc) { rw = atoi(argv[++i]); rh = atoi(argv[++i]); }
     }
     nn = viper_nn_load(weights);
     if (!nn) { fprintf(stderr, "could not load weights '%s' (export with train/export_c99.py)\n", weights); if (smoke) return 2; use_nn = 0; }
@@ -265,14 +323,20 @@ int main(int argc, char** argv) {
     if (smoke) { int bad = smoke_test(smoke); viper_nn_free(nn); return bad ? 1 : 0; }
 
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
-    InitWindow(1440, 810, "VIPER viewer - libviper live");
-    SetTargetFPS(120);
+    InitWindow(record ? rw : 1440, record ? rh : 810, "VIPER viewer - libviper live");
+    SetTargetFPS(record ? 0 : 120);
+    if (record) {
+        char cmd[600];
+        snprintf(cmd, sizeof cmd, "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -c:v libx264 -crf 29 -preset veryfast -pix_fmt yuv420p \"%s\"", rw, rh, rfps, rout);
+        ffpipe = _popen(cmd, "wb");
+        if (!ffpipe) { fprintf(stderr, "cannot start ffmpeg\n"); return 3; }
+    }
     Camera3D cam = { 0 }; cam.up = (Vector3){ 0, 1, 0 }; cam.fovy = 60; cam.projection = CAMERA_PERSPECTIVE;
-    int paused = 0, speed_i = 2, cam_mode = 0, overlay = 1; float acc = 0.0f;
+    int paused = 0, speed_i = 2, cam_mode = record ? 4 : 0, overlay = 1; float acc = 0.0f; int frame = 0;
     float orbit_yaw = 0.6f, orbit_pit = 0.35f, orbit_dist = 80.0f, top_h = 6000.0f; Vector3 free_pos = { 0, 500, 1000 }; float free_yaw = 0, free_pit = 0;
     Vector3 chase_dir = { 0, 0, -1 };
-    while (!WindowShouldClose()) {
-        float dt = GetFrameTime(); if (dt > 0.1f) dt = 0.1f;
+    while (!WindowShouldClose() && !(record && frame >= rframes)) {
+        float dt = record ? rspeed / (float)rfps : GetFrameTime(); if (dt > 0.1f && !record) dt = 0.1f;
         if (IsKeyPressed(KEY_SPACE)) paused = !paused;
         if (IsKeyPressed(KEY_PERIOD)) { paused = 1; sim_tick(); acc = 0; }
         if (IsKeyPressed(KEY_LEFT_BRACKET) && speed_i > 0) speed_i--;
@@ -282,7 +346,14 @@ int main(int argc, char** argv) {
         if (IsKeyPressed(KEY_T) && nn) use_nn = !use_nn;
         if (IsKeyPressed(KEY_R)) { seed++; episodes = 0; successes = 0; sim_reset(); }
         for (int k = 0; k < 6; k++) if (IsKeyPressed(KEY_ONE + k)) { scen_idx = k; seed++; episodes = 0; successes = 0; sim_reset(); }
-        if (!paused) { acc += dt * SPEEDS[speed_i]; int n = 0; while (acc >= VIPER_AI_DT && n < 40) { sim_tick(); acc -= VIPER_AI_DT; n++; } if (acc > VIPER_AI_DT) acc = 0; }
+        if (!paused) {
+            acc += dt * (record ? 1.0f : SPEEDS[speed_i]); int n = 0, e0 = episodes;
+            while (acc >= VIPER_AI_DT && n < 80) {
+                sim_tick(); acc -= VIPER_AI_DT; n++;
+                if (episodes != e0) { result_text = (term_buf[0] && rew_buf[0] > 0.5f) ? "EPISODE: SUCCESS" : (term_buf[0] ? "EPISODE: FAILED (crash / killed)" : "EPISODE: TIMEOUT"); result_frames = 2 * rfps; e0 = episodes; auto_init = 0; if (record) printf("  episode end: %s at t=%.0fs\n", result_text, env.time_s); }
+            }
+            if (acc > VIPER_AI_DT) acc = 0;
+        }
         float f = paused ? 1.0f : acc / VIPER_AI_DT;
 
         const JetState* j = &env.jets[0]; Pose bp = lerp_pose(prev_j[0], (Pose){ j->rb.pos, j->rb.q }, f); Vector3 bpos = ned2r(bp.pos);
@@ -309,6 +380,8 @@ int main(int argc, char** argv) {
             if (IsKeyDown(KEY_E)) free_pos.y += sp; if (IsKeyDown(KEY_Q)) free_pos.y -= sp;
             cam.position = free_pos; cam.target = (Vector3){ free_pos.x + d.x, free_pos.y + d.y, free_pos.z + d.z }; cam.up = (Vector3){ 0, 1, 0 };
             float dd = sqrtf((bpos.x - free_pos.x) * (bpos.x - free_pos.x) + (bpos.y - free_pos.y) * (bpos.y - free_pos.y) + (bpos.z - free_pos.z) * (bpos.z - free_pos.z)); vis_scale = fmaxf(1.0f, dd / 150.0f);
+        } else if (cam_mode == 4) {
+            auto_camera(&cam, bp, record ? 1.0f / (float)rfps : dt, &vis_scale);
         } else {
             top_h *= (1.0f - GetMouseWheelMove() * 0.1f); top_h = fmaxf(500.0f, fminf(90000.0f, top_h));
             cam.position = (Vector3){ bpos.x, bpos.y + top_h, bpos.z + 0.01f }; cam.target = bpos; cam.up = (Vector3){ 0, 0, -1 }; vis_scale = fmaxf(2.0f, top_h / 120.0f);
@@ -324,10 +397,14 @@ int main(int argc, char** argv) {
         draw_world(f, overlay, vis_scale);
         rlEnableBackfaceCulling();
         EndMode3D();
-        draw_hud(paused, speed_i, cam_mode, overlay);
+        if (record) {
+            draw_record_overlay(); if (result_frames > 0) result_frames--;
+            rlDrawRenderBatchActive(); Image im = LoadImageFromScreen(); ImageFormat(&im, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8); fwrite(im.data, 4, (size_t)im.width * im.height, ffpipe); UnloadImage(im); frame++;
+        } else draw_hud(paused, speed_i, cam_mode, overlay);
         EndDrawing();
     }
     CloseWindow();
+    if (ffpipe) { _pclose(ffpipe); printf("wrote %s (%d frames, %d episodes, %d wins)\n", rout, frame, episodes, successes); }
     viper_nn_free(nn);
     return 0;
 }
