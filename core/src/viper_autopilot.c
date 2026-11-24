@@ -97,7 +97,8 @@ static void cruise(AgentState* a, const JetState* j, Vec3 wp, float alt, float s
     float h = -j->rb.pos.z, vh = -j->rb.vel.z;
     float want = atan2f(wp.y - j->rb.pos.y, wp.x - j->rb.pos.x);
     float he = wrap_pi(want - j->yaw);
-    float bank = vclampf(0.9f * he, -30.0f * DEG2RAD, 30.0f * DEG2RAD);
+    float bmax = (a->intent.mode == MODE_CAS || a->intent.mode == MODE_SEAD) ? 20.0f : 30.0f;   /* shallow turns: a 1-bin roll/G error cannot spiral */
+    float bank = vclampf(0.9f * he, -bmax * DEG2RAD, bmax * DEG2RAD);
     c->roll = vclampf(2.0f * (bank - j->roll) - 0.7f * j->rb.omega.x, -1.0f, 1.0f);
     float base = 1.0f + 0.003f * (alt - h) - 0.15f * vh;
     /* Keep at least near-1G support while changing altitude. A 0.3G command
