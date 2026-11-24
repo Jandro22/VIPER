@@ -20,3 +20,4 @@ bindings/cuda/*.lib
 bindings/cuda/*.exp
 bindings/cuda/nvcc.log
 bindings/cuda/nvcc_env.log
+third_party/raylib/
