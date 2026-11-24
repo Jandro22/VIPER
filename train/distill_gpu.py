@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--levels", default="1,2,3")
     ap.add_argument("--beta", type=float, default=0.4)
     ap.add_argument("--epochs", type=int, default=4)
+    ap.add_argument("--crit-weight", type=float, default=8.0)
+    ap.add_argument("--med-net", action="store_true", help="unified student ~165k params (trunk 192, gru 96)")
     ap.add_argument("--minibatches", type=int, default=2)
     a = ap.parse_args()
     dev = device()
@@ -48,8 +50,10 @@ def main():
         net = load(parts[0], dev)
         env = GpuVecEnv(a.envs, parts[1], lv[0], seed=100 + k)
         T_.append(dict(name=spec, net=net, env=env, levels=lv, ht=net.initial_state(a.envs, dev), dp=torch.zeros(a.envs, device=dev)))
-    student = load(a.teachers[0].split(":")[0], dev)           # init from the first teacher (same preset)
-    student.hs = None
+    if a.med_net:
+        student = ViperNet(hidden=96, d=32, ctx=64, trunk=192, priv=64).to(dev).eval()
+    else:
+        student = load(a.teachers[0].split(":")[0], dev)           # init from the first teacher (same preset)
     for t in T_:
         t["hs"] = student.initial_state(a.envs, dev)
     opt = torch.optim.Adam(student.parameters(), lr=3e-4, fused=True)
@@ -88,7 +92,10 @@ def main():
                     with torch.autocast("cuda", dtype=torch.bfloat16):
                         sl, _, _ = student.unroll(obs_b[:, mb], h0s[mb], dp_b[:, mb], None, detach_value=True)
                         tp, sp = padded_logp(tl_b[:, mb]), padded_logp(sl.float())
-                        loss = (tp.exp() * (tp - sp)).sum(-1).sum(-1).mean()
+                        kl = (tp.exp() * (tp - sp)).sum(-1).sum(-1)                  # [T,B]
+                        crit = (tp[..., 5, :].argmax(-1) != 0) | (tp[..., 6, :].argmax(-1) != 0) | (tp[..., 0, :].argmax(-1) >= 7)
+                        w = 1.0 + (a.crit_weight - 1.0) * crit.float()               # rare critical frames (weapon / CM / high-G break)
+                        loss = (kl * w).sum() / w.sum()
                     opt.zero_grad(set_to_none=True); loss.backward()
                     torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0); opt.step()
                     tot += loss.item(); n_up += 1

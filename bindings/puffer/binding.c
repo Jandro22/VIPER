@@ -416,6 +416,16 @@ static PyObject* py_last_crash(PyObject* self, PyObject* args) {
 
 static PyObject* py_build_id(PyObject* self, PyObject* args) { return PyUnicode_FromString(__DATE__ " " __TIME__); }
 
+static PyObject* py_agent_debug(PyObject* self, PyObject* args) {
+    PyObject* cap; int idx; if (!PyArg_ParseTuple(args, "Oi", &cap, &idx)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    ViperEnv* e = &v->envs[idx];
+    int rmax = 0, nm = 0;
+    for (int c = 0; c < 64; c++) if (e->rwr[0][c] > rmax) rmax = e->rwr[0][c];
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (e->missiles[m].active) nm++;
+    return Py_BuildValue("(iiiiiif)", e->agent[0].intent.mode, e->agent[0].evade_dir, rmax, nm, e->n_jets, e->jets[0].target, e->jets[0].health);
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -442,6 +452,7 @@ static PyMethodDef methods[] = {
     { "set_red_actions", py_set_red_actions, METH_VARARGS, "set_red_actions(handle,act)" },
     { "last_crash", py_last_crash, METH_VARARGS, "last_crash(handle)" },
     { "build_id", py_build_id, METH_NOARGS, "compile timestamp of this binary" },
+    { "agent_debug", py_agent_debug, METH_VARARGS, "agent_debug(handle, env)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }

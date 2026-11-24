@@ -144,6 +144,17 @@ void viper_weapon_fire(ViperEnv* e, int jet, int weapon) {
 }
 
 static void detonate_bomb(ViperEnv* e, const MissileState* m) {
+    {   /* smooth impact-proximity bonus: near misses give a learning signal, direct hits the most */
+        float miss = 1e9f;
+        for (int g = 0; g < VIPER_MAX_GROUND; g++) {
+            const GroundUnit* u = &e->ground[g];
+            if (!u->alive || u->type == GU_FRIENDLY_TROOPS) continue;
+            float dx = u->pos.x - m->pos.x, dy = u->pos.y - m->pos.y;
+            float dd = sqrtf(dx * dx + dy * dy);
+            if (dd < miss) miss = dd;
+        }
+        if (miss < 1e8f) e->ev[m->owner] += 0.15f * expf(-miss / 60.0f);
+    }
     for (int g = 0; g < VIPER_MAX_GROUND; g++) {
         GroundUnit* u = &e->ground[g];
         if (!u->alive) continue;

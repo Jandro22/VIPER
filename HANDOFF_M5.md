@@ -1,3 +1,19 @@
+# LATEST RESULT: `viper_pilot.onnx` = `unified_gpu_v2.pt` (--fast-net 91k params). Read this first.
+Original CPU C99 env, deterministic, 240 episodes (cross-backend transfer from the GPU-trained policy):
+| mode | result | gate |
+|---|---|---|
+| traffic takeoff / landing (L3) | **100 / 100** | >= 95 MET |
+| BVR (L2) | 57.1 | >= 70 not met (teacher 52) |
+| WVR (L2) | 73.8 | >= 75 not met (just short) |
+| SEAD (L2) | **85.8** (93 inside `mixed`) | >= 80 MET |
+| CAS | **0** | >= 70 NOT met |
+| mixed (L3) | 64.6 | |
+ONNX parity ok (<1e-4), CPU latency ~0.09-0.12 ms. Stage 3 league polish (6 min, 76M steps, kl 0.1) did NOT improve it (landing 88%, BVR 49.6) so it is not exported. Pipeline wall-clock: BC ~1-3 min, each GPU PPO stage 3-7 min, distill 7 min.
+What fixed SEAD retention: importance-weighted distillation KL (`--crit-weight 8` on teacher weapon / CM / >=4G frames) + 7 min: SEAD 19.6 -> 85.8, KL 0.046 -> 0.0155.
+BVR breakdown for stage2_a2a_gpu (CPU env): 55% win, 28% shot down, 18% crash/collision; WVR 67/19/14. Added shaping (viper_env.c): beaming reward while a missile is inbound, -0.03/step with an enemy inside 400 m. Un-chaining A2A (kl 0, bc 0) made it WORSE (BVR 33.8, entropy 2.6): keep the KL anchor on A2A.
+CAS - diagnosis (no change in outcome yet): the post-release upset is NOT evasion, RWR, azimuth wrap or health: `vb.agent_debug` shows mode=CAS, evade_dir 0, rwr 0, health 1.0 while the student's roll bins oscillate 7/2/8 (+-1.5 rad/s) in straight flight and the jet departs (AoA +-34, V 240->60) ~10 s after release. It is a student-roll-channel limit cycle caused by the coarse roll-RATE bins (one bin = 44 deg/s). Dense shaping added (CCIP-window potential, exp(-miss/60) impact bonus) and verified (scripted CAS 97% @L3) but GPU PPO from BC still gets 0.0% in 93M steps. Recommended fix: finer roll resolution near zero (e.g. nonuniform roll bins [0, +-8, +-25, +-60, +-120, +-220] deg/s) or a FLCS bank-hold mode for small commands, then retrain everything (stages now take minutes). That changes the action mapping/ONNX contract, so decide before doing it.
+Tools added this round: `train/distill_gpu.py --crit-weight --med-net`, `agent_debug` + `last_crash` in the CPU binding, `bindings/cuda` league hooks.
+
 # GPU PIPELINE RESULT (supersedes older tables): `viper_pilot.onnx` = `unified_gpu.pt` (--fast-net, 91k params)
 Speed (RTX 5060): GPU-resident PPO with a CUDA-graph-captured rollout step, cached KL reference, fast-net, 4096 envs x 32 steps: **410-500k end-to-end SPS** (rollout ~100-130 ms + update ~165-190 ms per 131k steps; was 21k originally, 145k before this pass). With the GPU league (3 slices, 2 resident nets): ~300k SPS. Every stage below took 2-5 minutes of wall clock.
 Evaluation is always in the ORIGINAL CPU C99 env (`common.evaluate`, deterministic, 240 eps) = cross-backend transfer check:

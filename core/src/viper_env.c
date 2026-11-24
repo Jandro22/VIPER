@@ -288,7 +288,22 @@ static float combat_potential(const ViperEnv* e, int i) {
         if (sc == SCEN_SEAD) { for (int s = 0; s < VIPER_MAX_SAMS; s++) if (e->sams[s].alive) d = fminf(d, v3len(v3sub(e->sams[s].pos, j->rb.pos))); }
         else { for (int g = 0; g < VIPER_MAX_GROUND; g++) if (e->ground[g].alive && e->ground[g].type != GU_FRIENDLY_TROOPS) d = fminf(d, v3len(v3sub(e->ground[g].pos, j->rb.pos))); }
         if (d > 1e8f) return 1.0f;
-        return 1.0f - fminf(d / 60000.0f, 1.0f);
+        float phi = 1.0f - fminf(d / 60000.0f, 1.0f);
+        if (sc == SCEN_CAS && j->n_bomb > 0) {
+            /* dense CCIP-window shaping: be at the ballistic release distance from the nearest hostile, heading at it */
+            float hd = 1e9f, dx = 0, dy = 0;
+            for (int g = 0; g < VIPER_MAX_GROUND; g++) {
+                if (!e->ground[g].alive || e->ground[g].type == GU_FRIENDLY_TROOPS) continue;
+                float ax = e->ground[g].pos.x - j->rb.pos.x, ay = e->ground[g].pos.y - j->rb.pos.y;
+                float dd = sqrtf(ax * ax + ay * ay);
+                if (dd < hd) { hd = dd; dx = ax; dy = ay; }
+            }
+            float ccip = 0.946f * j->gs * sqrtf(2.0f * fmaxf(j->agl, 1.0f) / VIPER_G0) + 130.0f;
+            float ahead = (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0.0f ? 1.0f : 0.0f;
+            float lat = fabsf(-dx * sinf(j->yaw) + dy * cosf(j->yaw));
+            phi += 0.5f * ahead * expf(-fabsf(hd - ccip) / 1500.0f) * expf(-lat / 400.0f);
+        }
+        return phi;
     }
     return 0.0f;
 }
@@ -477,11 +492,26 @@ void viper_env_step(ViperEnv* e) {
             }
             if (j->alive && phi != 0.0f) r += 5.0f * (phi - a->phi_prev);
         } break;
-        case SCEN_BVR: case SCEN_WVR:
+        case SCEN_BVR: case SCEN_WVR: {
+            /* missile defence: while a launch warning is up reward beaming (aspect ~90 deg) so the jet notches instead of
+               flying straight; discourage mid-air collisions (every enemy inside 400 m) */
+            for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+                const MissileState* ms = &e->missiles[m];
+                if (!ms->active || ms->team == j->team || ms->target != i) continue;
+                Vec3 los = v3sub(ms->pos, j->rb.pos); float rl = v3len(los) + 1.0f;
+                Vec3 vd = v3scale(j->rb.vel, 1.0f / (j->V + 1.0f));
+                float ca = v3dot(v3scale(los, 1.0f / rl), vd);
+                r += 0.01f * sqrtf(fmaxf(0.0f, 1.0f - ca * ca)) * (rl < 20000.0f ? 1.0f : 0.0f);
+                break;
+            }
+            for (int k = 0; k < e->n_jets; k++) {
+                if (k == i || !e->jets[k].alive || e->jets[k].team == j->team) continue;
+                if (v3len(v3sub(e->jets[k].rb.pos, j->rb.pos)) < 400.0f) { r -= 0.03f; break; }
+            }
             phi = combat_potential(e, i);
             r += 0.4f * (phi - a->phi_prev);
             if (enemies_alive == 0) success = 1;
-            break;
+            break; }
         case SCEN_SEAD:
             phi = combat_potential(e, i);
             r += 0.2f * (phi - a->phi_prev);
