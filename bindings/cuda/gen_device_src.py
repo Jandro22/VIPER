@@ -14,13 +14,14 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 OUT = os.path.join(HERE, "gen")
 os.makedirs(OUT, exist_ok=True)
 
-SRC = ["viper_aero.c", "viper_gear.c", "viper_flcs.c", "viper_physics.c", "viper_terrain.c"]
-HDR = ["viper_math.h", "viper_f16_tables.h", "viper_dynamics.h"]
+SRC = ["viper_aero.c", "viper_gear.c", "viper_flcs.c", "viper_physics.c", "viper_terrain.c",
+       "viper_traffic.c", "viper_sensors.c", "viper_weapons.c", "viper_scenarios.c", "viper_autopilot.c", "viper_env.c"]
+HDR = ["viper_math.h", "viper_f16_tables.h", "viper_dynamics.h", "viper_env.h", "viper_sim.h"]
 DECL = re.compile(r"^((?:float|void|int)\s+viper_\w+\s*\()", re.M)
 
 # function definition at column 0:  [static] [inline] <type tokens> name( ... ) {
 FUNC = re.compile(r"^((?:static\s+)?(?:inline\s+)?(?:const\s+)?(?:unsigned\s+)?[A-Za-z_]\w*(?:\s*\*)?\s+\**[A-Za-z_]\w*\s*\((?:[^;{}]*?)\)\s*\{)", re.M)
-TABLE = re.compile(r"^static const (float|int|uint8_t|double|Vec3)\b", re.M)
+TABLE = re.compile(r"^static const (\w+)(?=\s+\w+\s*\[)", re.M)
 KEYWORDS = ("if", "for", "while", "switch", "return", "else")
 
 
