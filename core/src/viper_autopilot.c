@@ -192,6 +192,10 @@ static int harm_in_flight(const ViperEnv* e, int jet) {
 
 /* True kinematic CCIP: integrate a released bomb with the weapon model's drag and gravity until ground impact and
    return the horizontal distance it travels (valid at any speed / altitude / climb angle). */
+#ifndef CAS_REL_SP
+#define CAS_REL_SP 72.0f
+#define CAS_REL_OFF 50.0f
+#endif
 static float ccip_range(const ViperEnv* e, const JetState* j) {
     float x = 0.0f, z = 0.0f;                              /* z: height below release point (down +) */
     float vx = j->gs, vz = j->rb.vel.z;
@@ -300,7 +304,11 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
         /* The bomb model includes quadratic drag; this calibrated coefficient
            tracks its 50 ms ballistic integration over the CAS release envelope. */
         float range = 0.946f * j->gs * sqrtf(2.0f * hgt / VIPER_G0) + 130.0f; (void)ccip_range;
-        if (j->n_bomb > 0 && fabsf(d - range) < 220.0f && (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0 && !bomb_just_released(e, i))
+        (void)0;
+        /* stateless ripple: bomb k of 4 is released once the ballistic miss distance falls below its own offset, so the decision
+           is a pure function of (miss distance, bombs left) and the 4 bombs straddle the target with ~REL_SP m spacing */
+        float off = ((float)j->n_bomb - 1.0f) * CAS_REL_SP + CAS_REL_OFF;   /* n=4:+216 3:+144 2:+72 1:0 (matches the tuned ripple) */
+        if (j->n_bomb > 0 && (d - range) < off && (d - range) > off - 40.0f && (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0)
             *weapon = WPN_HARM_BOMB;
     } break;
     default:

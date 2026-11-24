@@ -1,0 +1,27 @@
+# Stage 2 specialist: sead_cas  (persistent BC anchor floor, critic warm-up, time-penalised env)
+name: stage2_cas_v4
+scenario: cas
+num_envs: 512
+num_agents: 1
+horizon: 64
+total_steps: 150000000
+curriculum_start: 1
+curriculum_max: 2
+advance_success: 0.75
+curriculum_min_episodes: 300
+lr: 0.00002
+gamma: 0.995
+gae_lambda: 0.95
+clip: 0.2
+ent_coef: 0.0001
+vf_coef: 0.5
+epochs: 2
+minibatches: 2
+bc_coef: 0.0
+bc_decay_iters: 600
+bc_floor: 0.0
+critic_warmup_iters: 10
+use_privileged: true
+seed: 4
+kl_coef: 0.3
+target_kl: 0.02

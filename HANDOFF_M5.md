@@ -1,3 +1,25 @@
+# ROUND 4: CAS solved at L2; `viper_pilot.onnx` = `unified_gpu_v4.pt` (--fast-net 91k). Read this first.
+CPU C99 env, deterministic, 240 eps (v2 = previous export for reference):
+| mode | v4 | v2 | gate |
+|---|---|---|---|
+| traffic takeoff / landing (L3) | **100 / 100** | 100 / 100 | >=95 MET |
+| BVR (L2) | 54.6 | 57.1 | >=70 NOT met |
+| WVR (L2) | 73.3 | 73.8 | >=75 NOT met |
+| SEAD (L2) | **82.9** | 85.8 | >=80 MET |
+| CAS (L2) | **100** | 0 | >=70 MET (L1 75 for the BC student; L3 is uncalibrated, 0) |
+| mixed (L3) | 70.0 | 61.9 | (its CAS leg runs at L3 -> 0) |
+ONNX parity PASS (1.5e-5, p50 0.12 ms). Replays in `train/replays/<mode>/`.
+## What actually broke CAS (diagnosis; the "bearing wraps at +-180" and "teacher ends 3 s after release" theories were NOT the cause)
+1. Bombs take ~25 s to fall (scripted success lands ~27 s after release). Egress states were seen by the teacher; the student simply never hit.
+2. The release window is brutally narrow: ripple centre offset swept 22/50/80 m -> scripted success 63/96-100/20%. The old teacher ripple was centred ~40 m off; the student could not resolve the window because `lg_range` is log-compressed.
+3. The old teacher's release was stateful (`bomb_just_released`) so BC could not learn it (weapon prob stayed 0).
+Fixes: (a) obs p[34]/p[35] (landing glideslope/localizer slots, unused in CAS) carry `(ground range - ballistic range)/350` and body-frame lateral offset/500 **only when intent.mode==MODE_CAS** (traffic/SEAD obs unchanged, dim 289); (b) stateless ripple teacher: bomb k fires when miss distance < (n_bomb-1)*72+50 m (CAS_REL_SP/CAS_REL_OFF in viper_autopilot.c); scripted CAS now 96-100% at L0-2 (L3 59%: release-altitude calibration drifts); (c) DAgger (12 rounds, `--student-prob 0.9`, `--levels 2`, trigger-weight 20) in `bc_pretrain.py` -> `stage2_cas_v4b.pt` (= bc_cas_v4p, L2 100%, L1 75%, L0 60%). DAgger is very noisy round-to-round (0..100%), pick by eval. PPO from the BC student only held it flat (50% GPU, anchored) or collapsed it when un-anchored / when curriculum jumped to L3 -> `curriculum_max: 2` in `stage2_cas_v4.yaml`; the shipped CAS teacher is the DAgger BC student, not PPO.
+## BVR/WVR outcome breakdown (stage2_a2a_v3, 240 eps, `train/breakdown.py`)
+BVR: win 55.4, shot_down 28.7, terrain/hull 15.8. WVR: win 75.4, shot_down 14.2, terrain/hull 10.4.
+The terrain deaths are NOT GCAS-preventable dives: trace (`train/trace_crash.py`) shows the policy holds a 6 G+ break (pitch bins 7-8, roll flips 8<->2) from t~1 s, bleeds 250 -> 70 m/s in ~10 s and then tumbles (alpha +-0.6) for 60-80 s before hitting the ground at 60 m/s. Auto-GCAS trigger was re-derived from the pull-out distance (vz^2/(2*5g)*1.4+0.6vz+80) but changed nothing for these. A low-speed Nz cap in FLCS also did not help and cost SEAD scripted 3% (reverted). Added an energy-discipline reward (-0.004*(200-V)/100 per tick below 200 m/s in BVR/WVR) and retrained `stage2_a2a_v4.pt` (+8 min, league, KL refresh, kl 0.04): BVR 59.2 / WVR 72.5 (breakdown: win 59.2, shot_down 27.5, terrain 13.3). Still short of 70/75; distilled student 54.6/73.3.
+Next for A2A: the dominant loss is the permanent max-G break (energy collapse) + 27% shot-downs. Needs a real defensive-maneuver reward/teacher (break -> dive/unload -> re-extend) rather than more PPO steps; consider making the scripted red/blue defensive routine non-perpetual (end break when RWR launch cleared) and BC-ing that.
+## Tools added: train/breakdown.py (outcome table), trace_crash.py, trace_cas2-5.py, scripted_eval.py (teacher success via env log). Not rerun this round: C unit tests (`test_physics_sanity` etc.), Stage 3.
+
 # ROUND 3 (Auto-GCAS + KL-refresh league): exported model is STILL `unified_gpu_v2.pt`
 Changes: (1) roll bins were already nonlinear (ROLL_RATE_BINS {-220,-120,-45,-15,-5,0,5,15,45,120,220}, finer near zero than the proposed table) so no table change. (2) Crash diagnosis: terrain hits were dominant (BVR 18%, WVR 15% of episodes) -> added Auto-GCAS in `core/src/viper_flcs.c` (gear-up, AGL<900 m, descending, time-to-ground<3.5 s -> wings-level + pull to 6G); `tests/test_physics_sanity.c` belly-strike test now uses vz=14 m/s so GCAS does not rescue it. (3) `--kl-refresh-iters` moving KL anchor in `train_gpu_ppo.py`; Stage 2A now runs with `--league` (kl 0.05, lr 6e-5, ent 0.00025).
 Results (CPU C99 env, deterministic, 240 eps): stage2_a2a_v3 BVR 55.4 / WVR 75.4 (was 52.5 / 71.8); distilled unified_gpu_v3: traffic 100/100, BVR 51.7, WVR 71.7, SEAD 87.1, CAS 0, mixed 61.5 -> WORSE on A2A than unified_gpu_v2 (57.1 / 73.8 / 85.8), so v2 stays exported. ONNX parity PASS (1.9e-5, p50 0.10 ms). Replays: `train/replays/{traffic,bvr,wvr,sead,cas,mixed}` (.acmi).

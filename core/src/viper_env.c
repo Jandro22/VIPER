@@ -123,6 +123,17 @@ static void write_obs(ViperEnv* e, int i, float* o) {
     p[35] = vclampf(cr / 200.0f, -1, 1);
     p[36] = sinf(j->yaw - e->runway.heading);
     if (a->atc < 7) p[37 + a->atc] = 1.0f;
+    /* CAS only: the landing glideslope/localizer slots are unused, so carry high-resolution bomb-release cues instead
+       (log-compressed range cannot resolve the ~200 m release window): p[34] = (ground range - ballistic range)/350,
+       p[35] = lateral offset of the target in body frame /500 m. Other modes are unchanged. */
+    if (a->intent.mode == MODE_CAS) {
+        float dx = a->intent.wp.x - j->rb.pos.x, dy = a->intent.wp.y - j->rb.pos.y;
+        float dg = sqrtf(dx * dx + dy * dy);
+        float rb = 0.946f * j->gs * sqrtf(2.0f * fmaxf(j->agl, 0.0f) / VIPER_G0) + 130.0f;
+        p[34] = vclampf((dg - rb) / 350.0f, -1.0f, 1.0f);
+        Vec3 wbody = qrot_inv(j->rb.q, v3sub(a->intent.wp, j->rb.pos));
+        p[35] = vclampf(wbody.y / 500.0f, -1.0f, 1.0f);
+    }
 
     /* High-resolution ILS cues preserve the broad global features above while
        giving the actor meter/degree-scale feedback in the flare window. */
@@ -508,6 +519,8 @@ void viper_env_step(ViperEnv* e) {
                 if (k == i || !e->jets[k].alive || e->jets[k].team == j->team) continue;
                 if (v3len(v3sub(e->jets[k].rb.pos, j->rb.pos)) < 400.0f) { r -= 0.03f; break; }
             }
+            /* energy discipline: a sustained max-G break bleeds the jet to a tumbling stall, so low airspeed costs reward */
+            if (j->alive && !j->wow && j->V < 200.0f) r -= 0.004f * (200.0f - j->V) / 100.0f;
             phi = combat_potential(e, i);
             r += 0.4f * (phi - a->phi_prev);
             if (enemies_alive == 0) success = 1;

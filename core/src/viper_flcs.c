@@ -58,7 +58,12 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
     int gear_air = !j->wow && j->gear_pos > 0.5f;
     /* Auto-GCAS (clean airborne only): predicted ground impact within 3.5 s below 900 m AGL -> level the wings and pull */
     int gcas = 0;
-    if (!j->wow && j->gear_pos < 0.5f && j->agl < 900.0f && j->rb.vel.z > 1.0f && j->agl / j->rb.vel.z < 3.5f) gcas = 1;
+    if (!j->wow && j->gear_pos < 0.5f && j->rb.vel.z > 1.0f) {
+        /* trigger on the predicted pull-out: altitude lost in a 6 G recovery from sink rate vz is vz^2 / (2*5*g); add margin + roll/latency */
+        float vz = j->rb.vel.z;
+        float need = 1.4f * vz * vz / (2.0f * 5.0f * VIPER_G0) + 0.6f * vz + 80.0f;
+        if (j->agl < need) gcas = 1;
+    }
     if (ground != j->flcs_ground_mode) {            /* bumpless transfer */
         j->flcs_integ = -j->de_cmd;
         j->flcs_ground_mode = (uint8_t)ground;
