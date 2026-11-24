@@ -13,11 +13,11 @@ lr: 0.00005
 gamma: 0.995
 gae_lambda: 0.95
 clip: 0.2
-ent_coef: 0.003
+ent_coef: 0.0003
 vf_coef: 0.5
 epochs: 2
 minibatches: 2
-bc_coef: 0.3
+bc_coef: 0.1
 bc_decay_iters: 1500
 bc_floor: 0.05
 critic_warmup_iters: 10
@@ -28,3 +28,5 @@ league_every: 10
 p_current: 0.5
 p_hist: 0.3
 seed: 3
+kl_coef: 0.2
+league_rotate: 8

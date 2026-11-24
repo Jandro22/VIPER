@@ -62,23 +62,26 @@ class LeagueDriver:
         self.max_resident = max_resident
         self.counts = np.zeros(3, np.int64)
 
-    def assign(self, which=None):
+    def rotate(self):
+        """Contiguous env slices: p_current -> current policy, p_hist -> ONE sampled historical checkpoint,
+        rest -> scripted exploiter profiles (1 sniper, 2 evader, 3 aggressive; one sub-slice each).
+        Called every few iterations, so each step needs at most 2 batched GPU forwards."""
         E = self.env.num_envs
-        which = np.arange(E) if which is None else which
-        for i in which:
-            u = self.rng.random()
-            if u < self.p_current or len(self.league) == 0 and u < self.p_current + self.p_hist:
-                self.kind[i] = 0
-            elif u < self.p_current + self.p_hist:
-                self.kind[i] = 1
-                self.ref[i] = self.rng.choice(len(self.league), p=self.league.weights())
-            else:
-                self.kind[i] = 2
-                self.ref[i] = self.rng.integers(1, 4)
+        n_cur = int(self.p_current * E)
+        n_hist = int(self.p_hist * E) if len(self.league) else 0
+        self.kind[:] = 2
+        self.kind[:n_cur] = 0
+        self.kind[n_cur:n_cur + n_hist] = 1
+        if n_hist:
+            self.ref[n_cur:n_cur + n_hist] = self.rng.choice(len(self.league), p=self.league.weights())
+        rest = np.arange(n_cur + n_hist, E)
+        self.ref[rest] = 1 + (np.arange(len(rest)) * 3) // max(1, len(rest))
         self.counts = np.bincount(self.kind, minlength=3)
         mask = (self.kind < 2).astype(np.uint8)
         prof = np.where(self.kind == 2, self.ref, 0).astype(np.uint8)
         self.env.set_red_envs(mask, prof)
+
+    assign = rotate
 
     def _opp_net(self, idx):
         if idx in self.resident:
@@ -120,4 +123,3 @@ class LeagueDriver:
         for i in idx:
             if self.kind[i] == 1:
                 self.league.record(int(self.ref[i]), learner_won[i])
-        self.assign(idx)

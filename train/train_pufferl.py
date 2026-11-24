@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from common import (ViperVecEnv, ViperNet, device, evaluate, print_eval, load_config, ROOT)
-from models.entity_attention import sample_actions, evaluate_actions, bc_loss, OWN_DIM
+from models.entity_attention import sample_actions, evaluate_actions, bc_loss, OWN_DIM, padded_logp
 from league import League, LeagueDriver
 
 
@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--init", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--total-steps", type=float, default=None)
+    ap.add_argument("--anchor", default=None, help="frozen policy for the KL anchor (default: --init)")
     ap.add_argument("--critic-warmup-iters", type=int, default=None)
     ap.add_argument("--minutes", type=float, default=None, help="stop after this wall-clock budget")
     a = ap.parse_args()
@@ -48,6 +49,15 @@ def main():
         ck = torch.load(a.init, map_location=dev)
         net.load_state_dict(ck["model"] if "model" in ck else ck)
         print("initialised from", a.init)
+    kl_coef = float(c.get("kl_coef", 0.0))
+    anchor = None
+    if kl_coef > 0:
+        anchor = ViperNet().to(dev)
+        ack = torch.load(a.anchor or a.init, map_location=dev)
+        anchor.load_state_dict(ack["model"] if "model" in ack else ack)
+        anchor.eval()
+        for q_ in anchor.parameters():
+            q_.requires_grad_(False)
     opt = torch.optim.Adam(net.parameters(), lr=float(c.get("lr", 1e-4)), eps=1e-5, fused=(dev.type == "cuda"))
     gamma, lam = float(c.get("gamma", 0.995)), float(c.get("gae_lambda", 0.95))
     clip, ent_c, vf_c = float(c.get("clip", 0.2)), float(c.get("ent_coef", 0.002)), float(c.get("vf_coef", 0.5))
@@ -71,6 +81,7 @@ def main():
         for ex in c.get("exploiter_profiles", []) if isinstance(c.get("exploiter_profiles"), list) else []:
             pass
     league_every = int(c.get("league_every", 10))
+    league_rotate = int(c.get("league_rotate", 8))
     prev_ticks = np.array(env.ticks())
 
     obs_b = torch.zeros(T, NA, env.observations.shape[1], device=dev)
@@ -204,6 +215,11 @@ def main():
                         loss = vf_c * vl - ent_c * ent.mean() + pg
                         if bc_coef > 0:
                             loss = loss + bc_coef * bc_loss(logits, teach_b[:, mb])
+                        if anchor is not None:      # KL(anchor || current): keeps traffic/landing skills while league play reshapes combat
+                            with torch.no_grad():
+                                al, _, _ = anchor.unroll(obs_b[:, mb], h0[mb], dprev_b[:, mb], None)
+                            ap_, cp_ = padded_logp(al), padded_logp(logits)
+                            loss = loss + kl_coef * (ap_.exp() * (ap_ - cp_)).sum(-1).sum(-1).mean()
                     else:           # critic warm-up: value head only, trunk/actor untouched (value reads detached features)
                         loss = vf_c * vl
                 opt.zero_grad(set_to_none=True)
@@ -242,6 +258,8 @@ def main():
             for hist in mode_hist.values():
                 hist.clear()
             print(f"  >>> curriculum -> level {level}")
+        if driver and it % league_rotate == 0:
+            driver.rotate()
         if driver and it % league_every == 0:
             league.add(net, f"it{it}")
         if driver and it % 10 == 0:

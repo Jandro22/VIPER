@@ -15,6 +15,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import viper_binding as vb  # noqa: E402
 
+BUILD_ID = vb.build_id()
 OBS_DIM = vb.OBS_DIM
 ACT_BINS = list(vb.ACT_BINS)           # [11, 11, 7, 5, 2, 5, 4]
 N_BRANCH = vb.ACT_BRANCHES

@@ -414,6 +414,8 @@ static PyObject* py_last_crash(PyObject* self, PyObject* args) {
     return l;
 }
 
+static PyObject* py_build_id(PyObject* self, PyObject* args) { return PyUnicode_FromString(__DATE__ " " __TIME__); }
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -439,6 +441,7 @@ static PyMethodDef methods[] = {
     { "red_obs", py_red_obs, METH_VARARGS, "red_obs(handle,out,valid)" },
     { "set_red_actions", py_set_red_actions, METH_VARARGS, "set_red_actions(handle,act)" },
     { "last_crash", py_last_crash, METH_VARARGS, "last_crash(handle)" },
+    { "build_id", py_build_id, METH_NOARGS, "compile timestamp of this binary" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }

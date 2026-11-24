@@ -87,7 +87,9 @@ static void speed_throttle(AgentState* a, const JetState* j, float vcmd, ViperCm
     /* Memoryless (feed-forward + proportional) so the teacher is a pure function of what the student observes:
        a hidden integrator makes BC labels ambiguous on long approaches. */
     (void)a;
-    c->throttle = vclampf(0.35f + 0.06f * ev, 0.0f, 1.0f);
+    /* combat cruise sits at 240 m/s where trim thrust lies inside the 0.40/0.65 bins (no idle/0.4 dead zone) */
+    float ff = (a->intent.mode == MODE_TAKEOFF_TRANSIT || a->intent.mode == MODE_LAND) ? 0.35f : 0.45f;
+    c->throttle = vclampf(ff + 0.06f * ev, 0.0f, 1.0f);
     c->ab = (ev > 40.0f) ? 1.0f : 0.0f;
     if (c->ab > 0.0f) c->throttle = 1.0f;
 }

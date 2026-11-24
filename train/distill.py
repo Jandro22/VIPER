@@ -35,8 +35,10 @@ def main():
     ap.add_argument("--envs", type=int, default=192, help="envs per teacher")
     ap.add_argument("--horizon", type=int, default=64)
     ap.add_argument("--levels", default="1,2,3,4")
-    ap.add_argument("--beta", type=float, default=0.5, help="prob. the student's own action is executed")
+    ap.add_argument("--beta", type=float, default=0.4, help="(2nd half of the budget) prob. the student's own action is executed")
     ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--epochs", type=int, default=4)
+    ap.add_argument("--minibatches", type=int, default=4)
     ap.add_argument("--eval-episodes", type=int, default=200)
     a = ap.parse_args()
     dev = device()
@@ -69,6 +71,8 @@ def main():
         if it % 20 == 0:
             for t in T_:
                 t["env"].set_curriculum(int(rng.choice(t["levels"])))
+        elapsed = (time.time() - t0) / 60.0
+        beta_now = 0.0 if elapsed < 0.5 * a.minutes else a.beta     # pure teacher rollouts first, DAgger mixing in the second half
         loss_acc = 0.0
         batches = []
         with torch.inference_mode(), torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp):
@@ -78,7 +82,7 @@ def main():
                 tl_b = torch.zeros(H, a.envs, 45, device=dev)
                 dp_b = torch.zeros(H, a.envs, device=dev)
                 h0s = t["hs"].clone()
-                use_student = torch.from_numpy(rng.random(a.envs) < a.beta).to(dev)
+                use_student = torch.from_numpy(rng.random(a.envs) < beta_now).to(dev)
                 for k in range(H):
                     obs = torch.from_numpy(env.observations).to(dev)
                     obs_b[k] = obs; dp_b[k] = t["done_prev"]
@@ -96,15 +100,20 @@ def main():
                 batches.append((obs_b, tl_b, dp_b, h0s))
         student.train()
         loss_tot = 0.0
-        opt.zero_grad(set_to_none=True)
-        for obs_b, tl_b, dp_b, h0s in batches:
-            with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp):
-                sl, _, _ = student.unroll(obs_b, h0s, dp_b, None, detach_value=True)
-                loss = kl_branches(tl_b, sl.float()) / len(batches)
-            loss.backward()
-            loss_tot += loss.item()
-        torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
-        opt.step()
+        n_up = 0
+        for ep in range(a.epochs):                          # several optimizer steps per collected rollout
+            for obs_b, tl_b, dp_b, h0s in batches:
+                perm = torch.randperm(a.envs, device=dev)
+                for mb in perm.chunk(a.minibatches):
+                    with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp):
+                        sl, _, _ = student.unroll(obs_b[:, mb], h0s[mb], dp_b[:, mb], None, detach_value=True)
+                        loss = kl_branches(tl_b[:, mb], sl.float())
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+                    opt.step()
+                    loss_tot += loss.item(); n_up += 1
+        loss_tot /= max(1, n_up)
         student.eval()
         it += 1
         if it % 20 == 0:
