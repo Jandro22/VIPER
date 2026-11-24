@@ -119,6 +119,10 @@ __global__ void k_curr(ViperEnv* envs, int n, int level) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) envs[i].curriculum_level = (uint8_t)level;
 }
+__global__ void k_sub(ViperEnv* envs, int n, int sub) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) envs[i].substeps = (uint8_t)sub;
+}
 __global__ void k_log(ViperEnv* envs, int n, int32_t* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -133,6 +137,9 @@ VEXPORT int viper_cuda_env_teacher(void* envs, int n, int na, void* out, void* s
 }
 VEXPORT int viper_cuda_env_set_curriculum(void* envs, int n, int level, void* stream) {
     k_curr<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, level); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_set_substeps(void* envs, int n, int sub, void* stream) {
+    k_sub<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, sub); return (int)cudaGetLastError();
 }
 VEXPORT int viper_cuda_env_log(void* envs, int n, void* out, void* stream) {
     k_log<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (int32_t*)out); return (int)cudaGetLastError();

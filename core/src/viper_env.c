@@ -165,7 +165,7 @@ static void write_obs(ViperEnv* e, int i, float* o) {
     q[12] = in->roe ? 1.0f : -1.0f;
     q[13] = in->aggr * 2.0f - 1.0f;
     q[14] = in->override_ok ? 1.0f : -1.0f;
-    q[15] = (float)e->tick / (float)e->max_ticks * 2.0f - 1.0f;
+    q[15] = (float)(e->tick * (e->substeps ? e->substeps : 10)) / (float)(e->max_ticks * 10) * 2.0f - 1.0f;
 
     /* entity slots: K nearest / highest priority */
     Cand best[VIPER_SLOTS]; int nb = 0;
@@ -268,6 +268,25 @@ void viper_env_privileged(const ViperEnv* e, int agent, float* out) {
         if (ms->target == agent && r / 50000.0f < inb) { inb = r / 50000.0f; burn = fmaxf(0.0f, 8.0f - ms->age) / 8.0f; }
     }
     out[8] = burn; out[9] = inb * 2.0f - 1.0f;
+    /* air-combat critic: replace the (rarely useful) 2nd-enemy block with ground-truth threat-missile kinematics -
+       time-to-impact, closing speed, missile speed (energy), and whether a hostile radar holds a lock on us */
+    if (e->scenario_cur == SCEN_BVR || e->scenario_cur == SCEN_WVR) {
+        float tti = 1.0f, clos = 0.0f, mv = 0.0f, lock = -1.0f, bestr = 1e30f;
+        for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+            const MissileState* ms = &e->missiles[m];
+            if (!ms->active || ms->team == j->team || ms->target != agent) continue;
+            Vec3 rel = v3sub(ms->pos, j->rb.pos); float r = v3len(rel) + 1.0f;
+            if (r >= bestr) continue;
+            bestr = r;
+            Vec3 vr = v3sub(ms->vel, j->rb.vel);
+            float cl = -v3dot(rel, vr) / r;
+            clos = cl; mv = v3len(ms->vel);
+            tti = (cl > 20.0f) ? r / cl : 60.0f;
+        }
+        for (int k = 0; k < e->n_jets; k++) if (e->jets[k].team != j->team && e->jets[k].alive && e->rwr[agent][k] == 2) lock = 1.0f;
+        out[4] = vclampf(tti / 60.0f, 0.0f, 1.0f); out[5] = vclampf(clos / 1500.0f, -1.0f, 1.0f);
+        out[6] = vclampf(mv / 1500.0f, 0.0f, 1.0f); out[7] = lock;
+    }
     for (int s = 0; s < VIPER_MAX_SAMS && 10 + s < VIPER_PRIV_DIM; s++)
         out[10 + s] = e->sams[s].alive ? e->sams[s].state / 3.0f : -1.0f;
 }
@@ -401,14 +420,16 @@ void viper_env_step(ViperEnv* e) {
     }
 
     /* physics: 10 sub-steps of 100 Hz; missiles at 50 ms */
-    for (int k = 0; k < VIPER_SUBSTEPS; k++) {
+    const int sub = e->substeps ? e->substeps : VIPER_SUBSTEPS;
+    const float dtd = VIPER_PHYS_DT * (float)sub;                    /* seconds per decision (0.1 s at 10 Hz, 0.2 s at 5 Hz) */
+    for (int k = 0; k < sub; k++) {
         for (int i = 0; i < e->n_jets; i++)
             if (e->jets[i].alive) viper_jet_step(&e->jets[i], &cmd[i], &e->world, VIPER_PHYS_DT);
-        if (k == 4 || k == 9) viper_weapons_step(e, 0.05f);
+        if ((k % 5) == 4) viper_weapons_step(e, 0.05f);
     }
-    viper_traffic_step(e, VIPER_AI_DT);
-    viper_defenses_step(e, VIPER_AI_DT);
-    for (int i = 0; i < e->n_jets; i++) if (e->jets[i].cm_timer > 0.0f) e->jets[i].cm_timer -= VIPER_AI_DT;
+    viper_traffic_step(e, dtd);
+    viper_defenses_step(e, dtd);
+    for (int i = 0; i < e->n_jets; i++) if (e->jets[i].cm_timer > 0.0f) e->jets[i].cm_timer -= dtd;
 
     /* jet-jet collisions */
     for (int a = 0; a < e->n_jets; a++)
@@ -420,10 +441,10 @@ void viper_env_step(ViperEnv* e) {
         }
 
     viper_sensors_update(e);
-    e->tick++; e->time_s += VIPER_AI_DT;
+    e->tick++; e->time_s += dtd;
 
     /* auto-lock default target + ATC + rewards */
-    int all_done = 1, truncate = (e->tick >= e->max_ticks);
+    int all_done = 1, truncate = (e->tick * (uint32_t)sub >= e->max_ticks * 10u);
     int enemies_alive = 0;
     for (int i = 0; i < n; i++) {
         JetState* j = &e->jets[i];

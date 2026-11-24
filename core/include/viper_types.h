@@ -247,6 +247,7 @@ typedef struct ViperEnv {
     uint8_t  red_external;                         /* 1: red jets read red_actions instead of the scripted pilot */
     int32_t  red_actions[VIPER_MAX_JETS * 7];      /* indexed by jet*7 */
     uint8_t  red_profile;                          /* 0 default, 1 BVR sniper, 2 defensive evader, 3 aggressive WVR */
+    uint8_t  substeps;                             /* physics ticks per decision: 0/10 = 10 Hz AI, 20 = 5 Hz AI (episode length in seconds is preserved) */
 } ViperEnv;
 
 #endif /* VIPER_TYPES_H */

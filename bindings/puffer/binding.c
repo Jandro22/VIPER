@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "viper_env.h"
+#include "viper_lookahead.h"
+#include "viper_nn.h"
 #include "viper_acmi.h"
 #include "viper_sim.h"
 
@@ -426,6 +428,40 @@ static PyObject* py_agent_debug(PyObject* self, PyObject* args) {
     return Py_BuildValue("(iiiiiif)", e->agent[0].intent.mode, e->agent[0].evade_dir, rmax, nm, e->n_jets, e->jets[0].target, e->jets[0].health);
 }
 
+
+static PyObject* py_lookahead(PyObject* self, PyObject* args) {
+    PyObject* cap; int idx, agent, horizon, hold; PyObject* nncap = Py_None; Py_buffer hb; hb.buf = 0;
+    if (!PyArg_ParseTuple(args, "Oiiii|Oy*", &cap, &idx, &agent, &horizon, &hold, &nncap, &hb)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    float sc[VIPER_LA_N]; int32_t a[VIPER_ACT_BRANCHES];
+    const ViperNN* nn = (nncap && nncap != Py_None) ? (const ViperNN*)PyCapsule_GetPointer(nncap, "viper.nn") : 0;
+    int best = viper_lookahead_nn(&v->envs[idx], agent, horizon, hold, nn, hb.buf ? (const float*)hb.buf : 0, sc, a);
+    if (hb.buf) PyBuffer_Release(&hb);
+    PyObject* l = PyList_New(VIPER_LA_N);
+    for (int k = 0; k < VIPER_LA_N; k++) PyList_SET_ITEM(l, k, PyFloat_FromDouble(sc[k]));
+    return Py_BuildValue("(iN)", best, l);
+}
+static PyObject* py_nn_load(PyObject* self, PyObject* args) {
+    const char* path; if (!PyArg_ParseTuple(args, "s", &path)) return 0;
+    ViperNN* nn = viper_nn_load(path); if (!nn) { PyErr_SetString(PyExc_IOError, "viper_nn_load failed"); return 0; }
+    return PyCapsule_New(nn, "viper.nn", 0);
+}
+static PyObject* py_la_action(PyObject* self, PyObject* args) {
+    int k, s, hold; if (!PyArg_ParseTuple(args, "iii", &k, &s, &hold)) return 0;
+    int32_t a[VIPER_ACT_BRANCHES]; int r = viper_lookahead_cand_action(k, s, hold, a);
+    if (r < 0) Py_RETURN_NONE;
+    PyObject* l = PyList_New(VIPER_ACT_BRANCHES);
+    for (int i = 0; i < VIPER_ACT_BRANCHES; i++) PyList_SET_ITEM(l, i, PyLong_FromLong(a[i]));
+    return l;
+}
+
+static PyObject* py_set_substeps(PyObject* self, PyObject* args) {
+    PyObject* cap; int n; if (!PyArg_ParseTuple(args, "Oi", &cap, &n)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) v->envs[i].substeps = (uint8_t)n;
+    Py_RETURN_NONE;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -453,6 +489,10 @@ static PyMethodDef methods[] = {
     { "last_crash", py_last_crash, METH_VARARGS, "last_crash(handle)" },
     { "build_id", py_build_id, METH_NOARGS, "compile timestamp of this binary" },
     { "agent_debug", py_agent_debug, METH_VARARGS, "agent_debug(handle, env)" },
+    { "lookahead", py_lookahead, METH_VARARGS, "lookahead(handle, env, agent, horizon, hold) -> (best, scores)" },
+    { "nn_load", py_nn_load, METH_VARARGS, "nn_load(path) -> capsule" },
+    { "la_action", py_la_action, METH_VARARGS, "la_action(k, step, hold) -> action list or None" },
+    { "set_substeps", py_set_substeps, METH_VARARGS, "set_substeps(handle, n): 10 = 10 Hz decisions, 20 = 5 Hz" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }

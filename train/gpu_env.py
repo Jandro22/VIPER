@@ -23,6 +23,7 @@ def _lib():
         d.viper_cuda_env_privileged.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_teacher.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_set_curriculum.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        d.viper_cuda_env_set_substeps.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         d.viper_cuda_env_log.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_red_obs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_red_act.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
@@ -95,6 +96,10 @@ class GpuVecEnv:
 
     def set_curriculum(self, level):
         self._chk(_lib().viper_cuda_env_set_curriculum(self.envs.data_ptr(), self.n, int(level), ctypes.c_void_p(self.stream)))
+
+    def set_substeps(self, sub):
+        """physics ticks per decision: 10 = 10 Hz AI (default), 20 = 5 Hz AI."""
+        self._chk(_lib().viper_cuda_env_set_substeps(self.envs.data_ptr(), self.n, int(sub), ctypes.c_void_p(self.stream)))
 
     def log(self):
         """(episodes, successes, crashes) summed over envs."""

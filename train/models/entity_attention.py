@@ -46,21 +46,26 @@ class EntityEncoder(nn.Module):
 
 
 class ViperNet(nn.Module):
-    def __init__(self, hidden=128, d=64, ctx=128, trunk=256, priv=128):
+    def __init__(self, hidden=128, d=64, ctx=128, trunk=256, priv=128, use_gru=True):
         super().__init__()
         self.hidden = hidden
+        self.use_gru = use_gru
         self.enc = EntityEncoder(d=d, ctx=ctx)
         self.fuse = nn.Sequential(nn.Linear(HEAD_DIM + ctx, trunk), nn.LayerNorm(trunk), nn.SiLU(),
                                   nn.Linear(trunk, trunk), nn.LayerNorm(trunk), nn.SiLU())
-        self.gru = nn.GRUCell(trunk, hidden)
-        # PPO/BC updates use cuDNN's fused sequence kernel. Share the exact
-        # GRUCell parameters so one-step inference/export remains unchanged.
-        self.gru_seq = nn.GRU(trunk, hidden)
-        self.gru_seq.weight_ih_l0 = self.gru.weight_ih
-        self.gru_seq.weight_hh_l0 = self.gru.weight_hh
-        self.gru_seq.bias_ih_l0 = self.gru.bias_ih
-        self.gru_seq.bias_hh_l0 = self.gru.bias_hh
-        self.gru_seq._init_flat_weights()
+        if use_gru:
+            self.gru = nn.GRUCell(trunk, hidden)
+            # PPO/BC updates use cuDNN's fused sequence kernel. Share the exact
+            # GRUCell parameters so one-step inference/export remains unchanged.
+            self.gru_seq = nn.GRU(trunk, hidden)
+            self.gru_seq.weight_ih_l0 = self.gru.weight_ih
+            self.gru_seq.weight_hh_l0 = self.gru.weight_hh
+            self.gru_seq.bias_ih_l0 = self.gru.bias_ih
+            self.gru_seq.bias_hh_l0 = self.gru.bias_hh
+            self.gru_seq._init_flat_weights()
+        else:
+            # reactive (Markovian) variant: no recurrence, so a whole [T,B] rollout is one flat matmul (no segment/unroll machinery)
+            self.head_proj = nn.Sequential(nn.Linear(trunk, hidden), nn.SiLU())
         self.actor = nn.Linear(hidden, N_LOGITS)
         self.priv = nn.Sequential(nn.Linear(PRIV_DIM, priv), nn.SiLU())
         self.critic = nn.Sequential(nn.Linear(hidden + priv, priv), nn.SiLU(), nn.Linear(priv, 1))
@@ -73,8 +78,16 @@ class ViperNet(nn.Module):
         return cls(hidden=64, d=32, ctx=64, trunk=128, priv=64)
 
     @classmethod
+    def mlp(cls):
+        """Reactive 91k-class preset without the GRU (Traffic / WVR / CAS are Markovian once rates are observed)."""
+        return cls(hidden=64, d=32, ctx=64, trunk=128, priv=64, use_gru=False)
+
+    @classmethod
     def from_state_dict(cls, sd):
         """Rebuild whichever preset a checkpoint was trained with from its tensor shapes."""
+        if "gru.weight_hh" not in sd:
+            return cls(hidden=sd["head_proj.0.weight"].shape[0], d=sd["enc.mlp.0.weight"].shape[0], ctx=sd["enc.out.0.weight"].shape[0],
+                       trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0], use_gru=False)
         return cls(hidden=sd["gru.weight_hh"].shape[1], d=sd["enc.mlp.0.weight"].shape[0], ctx=sd["enc.out.0.weight"].shape[0],
                    trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0])
 
@@ -92,7 +105,7 @@ class ViperNet(nn.Module):
     def step(self, obs, h):
         """One decision step. obs [B,289], h [B,128] -> logits [B,45], h'."""
         z = self.features(obs)
-        h2 = self.gru(z, h)
+        h2 = self.gru(z, h) if self.use_gru else self.head_proj(z)
         return self.actor(h2), h2
 
     def value(self, h, priv=None):
@@ -107,6 +120,12 @@ class ViperNet(nn.Module):
         vectorised numpy - no per-segment Python loop)."""
         T, B = obs.shape[:2]
         z = self.features(obs)                                       # [T,B,256]
+        if not self.use_gru:
+            H = self.head_proj(z)
+            logits = self.actor(H)
+            Hc = H.detach() if detach_value else H
+            pv = self.priv(priv if priv is not None else H.new_zeros(*H.shape[:2], PRIV_DIM))
+            return logits, self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1), H[-1]
         reset = done_prev.detach().bool().cpu().numpy()              # [T,B]
         starts = reset.copy(); starts[0, :] = True
         cnt = np.cumsum(starts, axis=0) - 1
@@ -197,13 +216,17 @@ def sample_actions(logits, deterministic=False):
 
 # entropy weight per branch: the near-deterministic discrete triggers (brake/rudder, gear, weapon, CM) must not be
 # paid to randomise; stick/throttle keep full weight
+_ENTW = {}
 ENT_W = (1.0, 1.0, 1.0, 0.1, 0.1, 0.25, 0.25)
 
 
 def evaluate_actions(logits, actions):
     lp = padded_logp(logits)
     logp = lp.gather(-1, actions.long().unsqueeze(-1)).squeeze(-1).sum(-1)
-    w = torch.tensor(ENT_W, device=lp.device, dtype=lp.dtype)
+    key = (lp.device, lp.dtype)
+    if key not in _ENTW:
+        _ENTW[key] = torch.tensor(ENT_W, device=lp.device, dtype=lp.dtype)      # cached so CUDA-graph capture never copies host data
+    w = _ENTW[key]
     ent = (-(lp.exp() * lp).sum(-1) * w).sum(-1)
     return logp, ent
 

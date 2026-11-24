@@ -18,14 +18,14 @@ from gpu_env import GpuVecEnv
 from models.entity_attention import sample_actions, evaluate_actions, bc_loss, padded_logp
 
 
-def build_net(init, fast, dev):
+def build_net(init, fast, dev, mlp=False):
     if init:
         ck = torch.load(init, map_location=dev)
         sd = ck["model"] if "model" in ck else ck
         net = ViperNet.from_state_dict(sd).to(dev)
         net.load_state_dict(sd)
         return net
-    return (ViperNet.fast() if fast else ViperNet()).to(dev)
+    return (ViperNet.mlp() if mlp else ViperNet.fast() if fast else ViperNet()).to(dev)
 
 
 def main():
@@ -38,26 +38,38 @@ def main():
     ap.add_argument("--minutes", type=float, default=2.0)
     ap.add_argument("--total-steps", type=float, default=None)
     ap.add_argument("--fast-net", action="store_true")
+    ap.add_argument("--mlp-net", action="store_true", help="reactive net without the GRU (flat [T,B] updates)")
     ap.add_argument("--no-graph", action="store_true")
+    ap.add_argument("--ai-hz", type=int, default=10, choices=[5, 10], help="decision rate (5 = 20 physics ticks per decision)")
+    ap.add_argument("--update-graph", action="store_true", help="capture the minibatch update + Adam step in a 2nd CUDA graph (reactive --mlp-net only; no target_kl / lr decay)")
     ap.add_argument("--kl-refresh-iters", type=int, default=0, help="move the KL anchor to the current policy every N iterations when the rolling win rate improved")
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
     ap.add_argument("--critic-warmup-iters", type=int, default=None)
     a = ap.parse_args()
     c = load_config(a.config)
     dev = device()
+    if a.update_graph:
+        main_stream = torch.cuda.Stream(); torch.cuda.set_stream(main_stream)     # autograd + both graphs on one non-default stream
     torch.manual_seed(int(c.get("seed", 0)))
     N, T = a.envs, a.horizon
     level = int(c.get("curriculum_start", 0)); max_level = int(c.get("curriculum_max", 6))
     env = GpuVecEnv(N, c.get("scenario", "traffic"), level, seed=int(c.get("seed", 0)) + 3)
-    net = build_net(a.init, a.fast_net, dev)
+    if a.ai_hz == 5: env.set_substeps(20)
+    net = build_net(a.init, a.fast_net, dev, a.mlp_net)
     H = net.hidden
     kl_coef = float(c.get("kl_coef", 0.0))
     anchor = None
     if kl_coef > 0:
         anchor = ViperNet.from_state_dict(net.state_dict()).to(dev); anchor.load_state_dict(net.state_dict()); anchor.eval()
         for p_ in anchor.parameters(): p_.requires_grad_(False)
-    opt = torch.optim.Adam(net.parameters(), lr=float(c.get("lr", 1e-4)), eps=1e-5, fused=True)
+    opt = torch.optim.Adam(net.parameters(), lr=float(c.get("lr", 1e-4)), eps=1e-5, fused=True, capturable=bool(a.update_graph))
+    ug = {"graph": None}
     gamma, lam = float(c.get("gamma", 0.995)), float(c.get("gae_lambda", 0.95))
+    # value normalisation: the critic head predicts symlog(return); GAE runs on the decoded (real-unit) values, so a larger gamma
+    # (0.997+) with long, sparse-reward episodes does not blow up the value gradients
+    vsym = bool(c.get("value_symlog", False))
+    sl = (lambda x: torch.sign(x) * torch.log1p(x.abs())) if vsym else (lambda x: x)
+    se = (lambda x: torch.sign(x) * torch.expm1(x.abs())) if vsym else (lambda x: x)
     clip, ent_c, vf_c = float(c.get("clip", 0.2)), float(c.get("ent_coef", 0.0005)), float(c.get("vf_coef", 0.5))
     epochs, n_mb = int(c.get("epochs", 2)), int(c.get("minibatches", 2))
     bc0, bc_iters, bc_floor = float(c.get("bc_coef", 0.0)), int(c.get("bc_decay_iters", 1000)), float(c.get("bc_floor", 0.0))
@@ -100,7 +112,7 @@ def main():
             logits, hn = net.step(obs, hS)
             hS.copy_(hn.float())
             pv = env.privileged(); put(priv_b, pv)
-            put(val_b, net.value(hS, pv).float())
+            put(val_b, se(net.value(hS, pv).float()))
             acts, logp, _ = sample_actions(logits)
             put(act_b, acts); put(logp_b, logp)
             env.act.copy_(acts.int())
@@ -150,11 +162,11 @@ def main():
                 if use_teacher and (it < bc_iters or bc_floor > 0): teach_b[t] = env.teacher_actions().long()
                 rollout_step()
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            nv = net.value(net.step(env.obs, hS * (1 - dpS).unsqueeze(-1))[1], env.privileged()).float()
+            nv = se(net.value(net.step(env.obs, hS * (1 - dpS).unsqueeze(-1))[1], env.privileged()).float())
             tmask = trunc_b > 0
             trunc_val = torch.zeros(T, N, device=dev)
             fh = net.step(fobs_b.view(-1, 289), hpost_b.view(-1, H))[1]          # all rows (fixed shape, no host sync)
-            tv = net.value(fh, fpriv_b.view(-1, 16)).float().view(T, N)
+            tv = se(net.value(fh, fpriv_b.view(-1, 16)).float()).view(T, N)
             trunc_val = torch.where(tmask, tv, trunc_val)
             ref_lp = None
             if anchor is not None and warm <= it + 1:
@@ -177,6 +189,48 @@ def main():
         pg_on = it >= warm
         bc_coef = max(bc_floor if bc0 > 0 else 0.0, bc0 * max(0.0, 1 - it / max(1, bc_iters)))
         stop = False
+        if a.update_graph and not net.use_gru and pg_on and bc_coef == 0:
+            if ug["graph"] is None:                    # build static buffers + capture once (first policy-gradient iteration)
+                ug["mb"] = torch.zeros(N // n_mb, dtype=torch.long, device=dev)
+                ug["adv"] = torch.zeros_like(adv); ug["ret"] = torch.zeros_like(ret)
+                ug["h0"] = torch.zeros(N, H, device=dev)
+                ug["ref"] = ref_lp.clone() if ref_lp is not None else None
+                ug["adv"].copy_(adv); ug["ret"].copy_(ret)
+
+                def upd():
+                    mbx = ug["mb"]
+                    A = ug["adv"][:, mbx]; A = (A - A.mean()) / (A.std() + 1e-8)
+                    with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+                        logits, v, _ = net.unroll(obs_b[:, mbx], ug["h0"][mbx], dprev_b[:, mbx], priv_b[:, mbx], detach_value=False)
+                        nlp, ent_ = evaluate_actions(logits, act_b[:, mbx])
+                        ratio = (nlp - logp_b[:, mbx]).exp()
+                        pg = -torch.min(ratio * A, ratio.clamp(1 - clip, 1 + clip) * A).mean()
+                        vl = 0.5 * (v.float() - sl(ug["ret"][:, mbx])).pow(2).mean()
+                        loss = vf_c * vl - ent_c * ent_.mean() + pg
+                        if ug["ref"] is not None:
+                            cp_ = padded_logp(logits.float()); rp = ug["ref"][:, mbx]
+                            loss = loss + kl_coef * (rp.exp() * (rp - cp_)).sum(-1).sum(-1).mean()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                    opt.step()
+                    return ent_
+                ug["fn"] = upd
+                ug["mb"].copy_(torch.arange(N // n_mb, device=dev))
+                for _ in range(3):
+                    opt.zero_grad(set_to_none=True); upd()
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph(); opt.zero_grad(set_to_none=True)
+                with torch.cuda.graph(g, stream=main_stream):
+                    ug["ent"] = upd()
+                ug["graph"] = g
+                print("  >>> update CUDA graph captured", flush=True)
+            ug["adv"].copy_(adv); ug["ret"].copy_(ret)
+            if ug["ref"] is not None and ref_lp is not None: ug["ref"].copy_(ref_lp)
+            for ep in range(epochs):
+                for mb in torch.randperm(N, device=dev).chunk(n_mb):
+                    ug["mb"].copy_(mb); ug["graph"].replay()
+            ent = ug["ent"]
+            stop = True
         for ep in range(epochs):
             if stop: break
             perm = torch.randperm(N, device=dev)
@@ -187,7 +241,7 @@ def main():
                     nlp, ent = evaluate_actions(logits, act_b[:, mb])
                     ratio = (nlp - logp_b[:, mb]).exp()
                     pg = -torch.min(ratio * A, ratio.clamp(1 - clip, 1 + clip) * A).mean()
-                    vl = 0.5 * (v - ret[:, mb]).pow(2).mean()
+                    vl = 0.5 * (v.float() - sl(ret[:, mb])).pow(2).mean()
                     if pg_on:
                         loss = vf_c * vl - ent_c * ent.mean() + pg
                         if bc_coef > 0: loss = loss + bc_coef * bc_loss(logits, teach_b[:, mb])
