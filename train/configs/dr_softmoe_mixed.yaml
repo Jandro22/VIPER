@@ -1,0 +1,44 @@
+# Research run: Soft-MoE (token + task experts) + PLR + auxiliary belief head on `mixed`, 8192 envs x 16, progressive dr_scale 0.0 -> 1.0.
+#   python train/bc_gpu.py --scenario mixed --level 2 --fast-net --moe --minutes 1 --out train/checkpoints/bc_mixed.pt     (optional warm start)
+#   python train/train_gpu_ppo.py --config train/configs/dr_softmoe_mixed.yaml --init train/checkpoints/bc_mixed.pt --minutes 30 \
+#          --log-jsonl train/_runs/dr_softmoe_mixed.jsonl
+# Conservative stability: low LR, 2 epochs x 2 minibatches with a target_kl early stop, full-batch KL anchor (--kl-frac 1.0), critic warm-up,
+# shrink-and-perturb against plasticity loss, dr_scale advances only above 65% rolling success.
+name: dr_softmoe_mixed
+scenario: mixed
+seed: 21
+curriculum_start: 2
+curriculum_max: 8
+advance_success: 0.75
+curriculum_min_episodes: 800
+lr: 0.00004
+gamma: 0.995
+gae_lambda: 0.95
+clip: 0.15
+ent_coef: 0.0003
+vf_coef: 0.5
+bc_coef: 0.0
+kl_coef: 0.05
+target_kl: 0.02
+critic_warmup_iters: 30
+value_symlog: true
+plr: true
+plr_capacity: 8192
+plr_new_fraction: 0.4
+plr_solved_retest: 0.1
+aux_coef: 0.03
+moe_balance_coef: 0.02
+shrink_perturb_every: 250
+shrink_perturb: 0.001
+perturb_std: 0.0001
+cli_envs: 8192
+cli_horizon: 16
+cli_epochs: 2
+cli_minibatches: 2
+cli_kl_frac: 1.0
+cli_dr_start: 0.0
+cli_dr_end: 1.0
+cli_dr_step: 0.1
+cli_dr_thresh: 0.65
+cli_dr_window: 3000
+cli_dr_cooldown: 20

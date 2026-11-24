@@ -12,6 +12,9 @@ class PrioritizedLevelReplay:
         self.levels = np.zeros(self.capacity, dtype=np.uint8)
         self.success = np.zeros(self.capacity, dtype=np.float32)
         self.visits = np.zeros(self.capacity, dtype=np.uint32)
+        self.epoch = np.zeros(self.capacity, dtype=np.uint16)     # dr epoch in which a slot was last (re)scored
+        self.dr_epoch = 0
+        self.stale_weight = 0.15
         self.size = 0
         self.cursor = 0
         self.lookup = {}
@@ -34,8 +37,11 @@ class PrioritizedLevelReplay:
             self.levels[slot] = level
             self.success[slot] = 0.0
             self.visits[slot] = 0
+            self.epoch[slot] = self.dr_epoch
             self.lookup[key] = slot
             self.cursor = (self.cursor + 1) % self.capacity
+        if self.epoch[slot] != self.dr_epoch:          # scored under an older dr_scale: restart its statistics at the new frontier
+            self.success[slot] = 0.0; self.visits[slot] = 0; self.epoch[slot] = self.dr_epoch
         n = int(self.visits[slot])
         self.success[slot] = (self.success[slot] * n + float(bool(succeeded))) / (n + 1)
         self.visits[slot] = n + 1
@@ -54,7 +60,9 @@ class PrioritizedLevelReplay:
         frontier = np.exp(-0.5 * ((rate - 0.5) / 0.22) ** 2)
         novelty = 1.0 / np.sqrt(visits + 1.0)
         weights = 0.1 + frontier + 0.25 * novelty
-        solved = rate > 0.85
+        age = (self.dr_epoch - self.epoch[slots].astype(np.int64)).clip(0, 20)
+        weights = weights * np.power(self.stale_weight, age)                  # seeds scored at an older (easier) dr_scale fade out
+        solved = (rate > 0.85) & (age == 0)
         pick_n = int(round(replay_n * (1.0 - self.solved_retest_fraction)))
         if pick_n:
             chosen = self.rng.choice(slots, size=pick_n, replace=True, p=weights / weights.sum())
@@ -69,6 +77,12 @@ class PrioritizedLevelReplay:
             self._write(seeds, levels, chosen, pick_n)
         return seeds, levels
 
+    def decay_for_new_dr(self, stale_weight=None):
+        """call when dr_scale advances: everything recorded so far becomes 'stale' (weight x stale_weight per dr epoch, never retested as solved)
+        so replay concentrates on the new frontier instead of re-serving easy flat seeds forever"""
+        if stale_weight is not None: self.stale_weight = float(stale_weight)
+        self.dr_epoch += 1
+
     def _write(self, seeds, levels, chosen, start):
         end = start + len(chosen)
         seeds[start:end] = self.seeds[chosen]
@@ -78,7 +92,7 @@ class PrioritizedLevelReplay:
         return {"capacity": self.capacity, "fresh_fraction": self.fresh_fraction,
                 "solved_retest_fraction": self.solved_retest_fraction, "seeds": self.seeds.copy(),
                 "levels": self.levels.copy(), "success": self.success.copy(), "visits": self.visits.copy(),
-                "size": self.size, "cursor": self.cursor}
+                "size": self.size, "cursor": self.cursor, "epoch": self.epoch.copy(), "dr_epoch": self.dr_epoch, "stale_weight": self.stale_weight}
 
     def load_state_dict(self, state):
         if int(state.get("capacity", self.capacity)) != self.capacity:
@@ -89,6 +103,8 @@ class PrioritizedLevelReplay:
             if value.shape != (self.capacity,):
                 raise ValueError(f"invalid PLR {name} shape")
             getattr(self, name)[:] = value
+        if "epoch" in state:
+            self.epoch[:] = np.asarray(state["epoch"], dtype=np.uint16); self.dr_epoch = int(state.get("dr_epoch", 0)); self.stale_weight = float(state.get("stale_weight", 0.15))
         self.size = int(np.clip(state["size"], 0, self.capacity))
         self.cursor = int(state["cursor"]) % self.capacity
         self.lookup.clear()

@@ -1,0 +1,38 @@
+# Research run: Learned Gate over the 5 frozen specialists on `mixed`, progressive domain randomisation 0.0 -> 1.0.
+#   python train/train_gate.py --config train/configs/dr_gate_mixed.yaml --minutes 20 --log-jsonl train/_runs/dr_gate_mixed.jsonl
+#   python train/analyze_run.py train/_runs/dr_gate_mixed.jsonl train/checkpoints/dr_gate_mixed.pt
+# `cli_*` keys are defaults for the matching command-line flag (explicit flags win); specialist_* are the frozen expert checkpoints
+# (override with --traffic/--bvr/--wvr/--sead/--cas). Conservative: small gate LR, 2 minibatches/epoch x 3 epochs, advance only at 65% success.
+name: dr_gate_mixed
+scenario: mixed
+seed: 11
+curriculum_start: 2
+curriculum_max: 6
+advance_success: 0.75
+curriculum_min_episodes: 600
+gamma: 0.995
+gae_lambda: 0.95
+clip: 0.15
+vf_coef: 0.5
+gate_entropy_coef: 0.004
+plr: true
+plr_capacity: 8192
+plr_new_fraction: 0.4
+plr_solved_retest: 0.1
+specialist_traffic: train/checkpoints/stage1_gpu.pt
+specialist_bvr: train/checkpoints/stage2_bvr_clean.pt
+specialist_wvr: train/checkpoints/stage2_a2a_gpu_v2.pt
+specialist_sead: train/checkpoints/stage2_sead_gpu.pt
+specialist_cas: train/checkpoints/stage2_cas_v4.pt
+cli_envs: 2048
+cli_horizon: 32
+cli_epochs: 3
+cli_minibatches: 4
+cli_lr: 0.00005
+cli_dr_start: 0.0
+cli_dr_end: 1.0
+cli_dr_step: 0.1
+cli_dr_thresh: 0.65
+cli_dr_window: 2000
+cli_dr_cooldown: 20
+cli_log_every: 10

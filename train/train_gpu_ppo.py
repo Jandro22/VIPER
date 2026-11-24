@@ -12,12 +12,14 @@ import os
 import time
 
 import numpy as np
+from dr_curriculum import DrCurriculum, add_args as add_dr_args
 import torch
 
 from common import ViperNet, load_config, device, ROOT
 from gpu_env import GpuVecEnv
 from models.entity_attention import sample_actions, evaluate_actions, bc_loss, padded_logp
 from plr import PrioritizedLevelReplay
+from telemetry import JsonlLogger, probe_routing, inject_config_defaults
 
 
 def build_net(init, fast, dev, mlp=False, legacy=False):
@@ -45,6 +47,7 @@ def main():
     ap.add_argument("--ai-hz", type=int, default=10, choices=[5, 10], help="decision rate (5 = 20 physics ticks per decision)")
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--minibatches", type=int, default=None)
+    add_dr_args(ap)
     ap.add_argument("--kl-frac", type=float, default=0.25, help="fraction of envs per iteration on which the KL anchor is evaluated (1 = all)")
     ap.add_argument("--legacy-net", action="store_true", help="keep a legacy DeepSets checkpoint as legacy instead of upgrading it to the Soft-MoE architecture")
     ap.add_argument("--no-compact", action="store_true", help="disable the compact entity path in updates")
@@ -53,6 +56,8 @@ def main():
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
     ap.add_argument("--critic-warmup-iters", type=int, default=None)
     ap.add_argument("--no-plr", action="store_true", help="disable prioritized randomized episode replay")
+    ap.add_argument("--log-jsonl", default=None, help="append one JSON line per log interval (routing/expert diagnostics included; see telemetry.py)")
+    inject_config_defaults(ap)
     a = ap.parse_args()
     c = load_config(a.config)
     dev = device()
@@ -62,6 +67,9 @@ def main():
     N, T = a.envs, a.horizon
     level = int(c.get("curriculum_start", 0)); max_level = int(c.get("curriculum_max", 6))
     env = GpuVecEnv(N, c.get("scenario", "traffic"), level, seed=int(c.get("seed", 0)) + 3)
+    drc = DrCurriculum.from_args(a)
+    if drc is not None:
+        env.set_dr_scale(drc.scale); print(f"dr_scale curriculum: {drc.scale:.2f} -> {drc.end:.2f} step {drc.step} (advance at >{drc.thresh:.0%} over {drc.window} episodes)", flush=True)
     if a.ai_hz == 5: env.set_substeps(20)
     use_plr = bool(c.get("plr", True)) and not a.no_plr
     plr = PrioritizedLevelReplay(int(c.get("plr_capacity", 8192)), float(c.get("plr_new_fraction", 0.4)),
@@ -100,6 +108,8 @@ def main():
     plasticity_shrink = float(c.get("shrink_perturb", 0.001))
     plasticity_noise = float(c.get("perturb_std", 0.0001))
     lr0 = opt.param_groups[0]["lr"]
+    tel = JsonlLogger(a.log_jsonl, meta={"tool": "train_gpu_ppo", "config": a.config, "args": vars(a), "net": net.architecture})
+    aux_last = kl_last = None
     use_teacher = bc0 > 0
     league = a.league or bool(c.get("league", False))
     nc, nh = int(0.5 * N), int(0.3 * N)
@@ -335,7 +345,9 @@ def main():
                     else:
                         loss = vf_c * vl
                     if net.last_aux_prediction is not None:
-                        loss = loss + aux_coef * (net.last_aux_prediction.float() - aux_b[:, mb]).square().mean()
+                        aux_l_ = (net.last_aux_prediction.float() - aux_b[:, mb]).square().mean(); aux_last = aux_l_.detach()
+                        loss = loss + aux_coef * aux_l_
+                    kl_last = ((ratio - 1) - torch.log(ratio)).mean().detach()
                     if pg_on and net.last_balance_loss is not None:
                         loss = loss + moe_balance_coef * net.last_balance_loss
                 opt.zero_grad(set_to_none=True); loss.backward()
@@ -365,18 +377,34 @@ def main():
             cur = env.log(); dE, dS = cur[0] - last[0], cur[1] - last[1]; last = cur
             hist.append((dE, dS)); hist = hist[-6:]
             te, ts = sum(x[0] for x in hist), sum(x[1] for x in hist); rate = ts / max(1, te); cur_rate = rate
+            if drc is not None:
+                drc.observe(dE, dS)
+                pre_rate = drc.rate; nd = drc.maybe_advance(it)
+                if nd is not None:
+                    env.set_dr_scale(nd)
+                    if plr is not None: plr.decay_for_new_dr()
+                    print(f"  >>> dr_scale -> {nd:.2f} (rolling success {pre_rate:.1%}); PLR priorities of older seeds decayed", flush=True)
             torch.cuda.synchronize(); _t = time.time()
             for _ in range(T): env.step()          # profile only: env cost under the current (maneuvering) states
             torch.cuda.synchronize(); prof['env'] = (time.time() - _t) * 1000.0
             tot = t_roll + t_post + t_gae + t_upd
             plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
-            print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ent {ent.mean().item():.2f}{plr_txt} "
+            print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ent {ent.mean().item():.2f}{plr_txt}{f' dr {drc.scale:.2f}' if drc is not None else ''} "
                   f"env_ms {prof.get('env', 0):.0f} rollout_infer_ms {max(0.0, t_roll*1000 - prof.get('env', 0)):.0f} (rollout total {t_roll*1000:.0f}) post_ms {t_post*1000:.0f} gae_ms {t_gae*1000:.0f} "
                   f"update_ms {t_upd*1000:.0f} total_ms {tot*1000:.0f} sps {N*T/tot/1000:.0f}k [{(time.time()-t_start)/60:.1f} min]", flush=True)
+            if tel.f is not None:
+                tel.log(it=it, steps=steps, elapsed_s=time.time() - t_start, sps=N * T / max(tot, 1e-9), level=level, dr_scale=drc.scale if drc is not None else None,
+                        succ_rate=rate, ent=ent.mean().item(), kl=None if kl_last is None else kl_last.item(),
+                        aux_loss=None if aux_last is None else aux_last.item(),
+                        moe_bal_loss=None if net.last_balance_loss is None or net.architecture != "token_moe" else float(net.last_balance_loss.detach()),
+                        lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te,
+                        **probe_routing(net, obs_b[0]))
             if te >= min_eps and rate >= up and level < max_level:
                 level += 1; env.set_curriculum(level); hist = []; print(f"  >>> curriculum -> level {level}", flush=True)
     torch.save({"model": net.state_dict(), "steps": steps, "level": level,
-                "plr": plr.state_dict() if plr is not None else None}, out)
+                "plr": plr.state_dict() if plr is not None else None,
+                "dr_curriculum": drc.state_dict() if drc is not None else None}, out)
+    tel.close()
     print("saved", out, f"{steps:,} steps in {(time.time()-t_start)/60:.1f} min", flush=True)
 
 

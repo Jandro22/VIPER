@@ -13,6 +13,7 @@ from torch.nn.utils.rnn import pack_sequence, pad_packed_sequence
 
 OBS_DIM = 289
 UNROLL_LOOP = True          # short horizons: plain GRUCell loop instead of the segment/cuDNN path (exact, no host sync)
+UNROLL_LOOP_MAX_T = 8       # at T=16 x 4096-env minibatches the fused cuDNN segment path is ~3% faster; the loop wins for T <= 8
 OWN_DIM = 49
 INTENT_DIM = 16
 HEAD_DIM = OWN_DIM + INTENT_DIM          # 65
@@ -73,6 +74,8 @@ class TokenMoEEntityEncoder(nn.Module):
         self.d, self.ctx, self.n_experts = d, ctx, experts
         self.kcap = None       # optional exact prefix cap; observation slots are sorted valid-first
         self.compact = False   # training updates: exact count-bucketed path (see forward)
+        self.track_stats = False   # telemetry: keep detached routing stats in `last_route_stats` (off = zero overhead)
+        self.last_route_stats = None
         self.token_embed = nn.Linear(SLOT_DIM, d)
         self.token_router = nn.Linear(d, experts)
         self.token_experts = nn.ModuleList(nn.Linear(d, d) for _ in range(experts))
@@ -89,32 +92,45 @@ class TokenMoEEntityEncoder(nn.Module):
     def _core(self, head, slots):
         valid = slots[..., 0] > 0.5
         mask = valid.unsqueeze(-1)
+        K = slots.shape[1]
         tokens = F.silu(self.token_embed(slots))
         tw = torch.softmax(self.token_router(tokens).float(), dim=-1).to(tokens.dtype)
+        if self.track_stats:
+            with torch.no_grad():
+                twf = tw.float(); self._ent_acc = self._ent_acc + (-(twf * torch.log(twf.clamp_min(1e-9))).sum(-1) * valid.float()).sum()
         # all token experts in ONE batched matmul (no Python loop over experts): [B,K,d] x [E,d,d] -> [B,K,E,d]
-        Wx = torch.stack([ex.weight for ex in self.token_experts]).to(tokens.dtype)
-        Bx = torch.stack([ex.bias for ex in self.token_experts]).to(tokens.dtype)
-        te = F.silu(torch.einsum("bkd,efd->bkef", tokens, Wx) + Bx)
+        E = self.n_experts
+        Wx = torch.cat([ex.weight for ex in self.token_experts]).to(tokens.dtype)            # [E*d, d]
+        Bx = torch.cat([ex.bias for ex in self.token_experts]).to(tokens.dtype)              # [E*d]
+        te = F.silu(F.linear(tokens, Wx, Bx)).unflatten(-1, (E, self.d))                      # one GEMM -> [B,K,E,d]
         tokens = (te * tw.unsqueeze(-1)).sum(-2)
         tokens = tokens * torch.sigmoid(self.gate(head)).unsqueeze(1)
 
-        q, k, v = self.self_q(tokens), self.self_k(tokens), self.self_v(tokens)
-        score = torch.matmul(q, k.transpose(-1, -2)) / (self.d ** 0.5)
+        # q, k, v from ONE matmul (concatenated weights; parameter names/shapes are unchanged)
+        qkv = F.linear(tokens, torch.cat([self.self_q.weight, self.self_k.weight, self.self_v.weight]).to(tokens.dtype))
+        q, k, v = qkv.chunk(3, dim=-1)
+        scale = self.d ** -0.5
+        if K <= 4:   # tiny token counts: broadcast-multiply-reduce beats a batched matmul over tens of thousands of 3x3 problems
+            score = (q.unsqueeze(2) * k.unsqueeze(1)).sum(-1) * scale
+        else:
+            score = torch.matmul(q, k.transpose(-1, -2)) * scale
         score = score.masked_fill(~valid.unsqueeze(1), -1e4)
         attn = torch.softmax(score.float(), dim=-1).to(tokens.dtype)
-        tokens = (tokens + self.self_out(torch.matmul(attn, v))) * mask.to(tokens.dtype)
+        ctx_tok = (attn.unsqueeze(-1) * v.unsqueeze(1)).sum(2) if K <= 4 else torch.matmul(attn, v)
+        tokens = (tokens + self.self_out(ctx_tok)) * mask.to(tokens.dtype)
 
-        cq = self.query(head).unsqueeze(1)
-        ck, cv = self.cross_key(tokens), self.cross_value(tokens)
-        cs = torch.matmul(cq, ck.transpose(-1, -2)) / (self.d ** 0.5)
-        cs = cs.masked_fill(~valid.unsqueeze(1), -1e4)
+        cq = self.query(head)                                                   # [B,d]
+        ck = F.linear(tokens, self.cross_key.weight.to(tokens.dtype)); cv = F.linear(tokens, self.cross_value.weight.to(tokens.dtype))
+        cs = (cq.unsqueeze(1) * ck).sum(-1) * scale                             # [B,K]
+        cs = cs.masked_fill(~valid, -1e4)
         cw = torch.softmax(cs.float(), dim=-1).to(tokens.dtype)
-        pooled = torch.matmul(cw, cv).squeeze(1)
+        pooled = (cw.unsqueeze(-1) * cv).sum(1)
         pooled = pooled * valid.any(-1, keepdim=True).to(pooled.dtype)
         return self.out(pooled), (tw * mask.to(tw.dtype)).sum((0, 1)), valid.sum()
 
     def forward(self, head, slots):
         if self.kcap is not None: slots = slots[:, :self.kcap]
+        if self.track_stats: self._ent_acc = head.new_zeros((), dtype=torch.float32)
         if self.compact and head.shape[0] >= 2048:
             # exact count-bucketed path for training updates: slots are sorted valid-first, so a sample with n valid entities only needs its
             # first n slots. Most samples hold <= 3 entities; the few crowded ones get their own (wider) pass. One host sync per call.
@@ -122,8 +138,8 @@ class TokenMoEEntityEncoder(nn.Module):
             small = cnt <= 3
             idx_s = small.nonzero().squeeze(-1); idx_b = (~small).nonzero().squeeze(-1)
             parts = []
-            if idx_s.numel(): parts.append((idx_s, self._core(head[idx_s], slots[idx_s][:, :3])))
-            if idx_b.numel(): parts.append((idx_b, self._core(head[idx_b], slots[idx_b][:, :int(cnt[idx_b].max())])))
+            if idx_s.numel(): parts.append((idx_s, self._core(head[idx_s], slots[:, :3][idx_s])))
+            if idx_b.numel(): parts.append((idx_b, self._core(head[idx_b], slots[:, :int(cnt[idx_b].max())][idx_b])))
             ctx = head.new_zeros(head.shape[0], parts[0][1][0].shape[-1], dtype=parts[0][1][0].dtype)
             rs, nv = 0.0, 0
             for idx, (c_, r_, n_) in parts:
@@ -133,6 +149,8 @@ class TokenMoEEntityEncoder(nn.Module):
         denom = nv.clamp_min(1).to(rs.dtype) if torch.is_tensor(nv) else rs.new_tensor(max(nv, 1))
         mean_route = rs / denom
         balance = self.n_experts * mean_route.square().sum() - 1.0
+        if self.track_stats:
+            self.last_route_stats = {"mean": mean_route.detach().float(), "sample_entropy": (self._ent_acc / denom.float()).detach()}
         return ctx, balance.clamp_min(0.0)
 
 
@@ -141,17 +159,32 @@ class SoftMoE(nn.Module):
     def __init__(self, dim, experts=4):
         super().__init__()
         self.dim, self.n_experts = dim, experts
+        self.track_stats = False
+        self.last_route_stats = None
         self.router = nn.Linear(dim, experts)
         self.experts = nn.ModuleList(nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim), nn.SiLU(),
                                                    nn.Linear(dim, dim)) for _ in range(experts))
 
     def forward(self, x):
         w = torch.softmax(self.router(x).float(), dim=-1).to(x.dtype)
-        y = torch.stack([expert(x) for expert in self.experts], dim=-2)
-        mixed = (y * w.unsqueeze(-1)).sum(-2)
+        # every expert in two batched contractions (stacked weights, per-expert LayerNorm done by hand): no Python loop, no [..,E,d] stack
+        E, D = self.n_experts, self.dim
+        W1 = torch.cat([ex[0].weight for ex in self.experts]).to(x.dtype)                     # [E*D, D]
+        b1 = torch.cat([ex[0].bias for ex in self.experts]).to(x.dtype)
+        g = torch.stack([ex[1].weight for ex in self.experts]); be = torch.stack([ex[1].bias for ex in self.experts])        # [E,D]
+        W2 = torch.cat([ex[3].weight for ex in self.experts], dim=1).to(x.dtype)               # [D, E*D]  (experts concatenated along the input dim)
+        b2 = torch.stack([ex[3].bias for ex in self.experts]).to(x.dtype)                      # [E,D]
+        h = F.linear(x, W1, b1).unflatten(-1, (E, D))                                          # GEMM 1 -> [...,E,D]
+        with torch.autocast("cuda", enabled=False):                                             # fused LayerNorm kernel in the activation dtype (fp32 statistics inside)
+            h = F.silu(torch.addcmul(be.to(h.dtype), F.layer_norm(h, (D,)), g.to(h.dtype)))     # per-expert affine in one pass
+        mixed = F.linear((h * w.unsqueeze(-1)).flatten(-2), W2) + torch.matmul(w, b2)           # GEMM 2 contracts experts and features together
         mean_w = w.float().mean(tuple(range(w.ndim - 1)))
         balance = self.n_experts * mean_w.square().sum() - 1.0
+        if self.track_stats:
+            with torch.no_grad():
+                wf = w.float(); self.last_route_stats = {"mean": mean_w.detach(), "sample_entropy": (-(wf * torch.log(wf.clamp_min(1e-9))).sum(-1)).mean()}
         return x + mixed, balance.clamp_min(0.0)
+
 
 class ViperNet(nn.Module):
     def __init__(self, hidden=128, d=64, ctx=128, trunk=256, priv=128, use_gru=True,
@@ -310,7 +343,7 @@ class ViperNet(nn.Module):
             Hc = H.detach() if detach_value else H
             pv = self.priv(priv if priv is not None else H.new_zeros(*H.shape[:2], PRIV_DIM))
             return logits, self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1), H[-1]
-        if T <= 16 and UNROLL_LOOP:                                  # re-merged from b0df5b5: no host sync, no segment indexing
+        if T <= UNROLL_LOOP_MAX_T and UNROLL_LOOP:                                  # re-merged from b0df5b5: no host sync, no segment indexing
             h = h0; outs = []
             for t in range(T):
                 h = self.gru(z[t], h * (1.0 - done_prev[t]).unsqueeze(-1).to(z.dtype))

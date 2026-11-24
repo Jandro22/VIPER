@@ -1,0 +1,43 @@
+# Research run: BVR specialist, Soft-MoE + PLR + auxiliary belief head, long-horizon credit (gamma 0.997 + symlog critic), progressive dr_scale.
+# The GPU trainer always feeds the critic the privileged vector, which in BVR/WVR carries ground-truth threat-missile kinematics:
+# time-to-impact, closing speed, missile speed (kinetic energy) and radar-lock state (core/src/viper_env.c: viper_env_privileged).
+#   python train/train_gpu_ppo.py --config train/configs/dr_bvr_softmoe.yaml --init train/checkpoints/stage2_bvr_clean.pt --minutes 30 \
+#          --log-jsonl train/_runs/dr_bvr_softmoe.jsonl
+name: dr_bvr_softmoe
+scenario: bvr
+seed: 31
+curriculum_start: 1
+curriculum_max: 5
+advance_success: 0.75
+curriculum_min_episodes: 300
+lr: 0.00003
+gamma: 0.997
+gae_lambda: 0.95
+clip: 0.15
+ent_coef: 0.00025
+vf_coef: 0.5
+bc_coef: 0.0
+kl_coef: 0.05
+target_kl: 0.015
+critic_warmup_iters: 40
+value_symlog: true
+plr: true
+plr_capacity: 8192
+plr_new_fraction: 0.4
+plr_solved_retest: 0.1
+aux_coef: 0.03
+moe_balance_coef: 0.02
+shrink_perturb_every: 300
+shrink_perturb: 0.001
+perturb_std: 0.0001
+cli_envs: 4096
+cli_horizon: 32
+cli_epochs: 2
+cli_minibatches: 2
+cli_kl_frac: 1.0
+cli_dr_start: 0.0
+cli_dr_end: 1.0
+cli_dr_step: 0.1
+cli_dr_thresh: 0.65
+cli_dr_window: 1500
+cli_dr_cooldown: 30
