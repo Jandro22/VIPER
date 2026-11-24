@@ -167,7 +167,7 @@ static void draw_terrain(Vec3 focus) {
         Color base = mix_color(valley, pine, (h - 250.0f) / 1100.0f);
         if (n.y < 0.85f) base = slate;
         if (h > snowline) base = mix_color(base, snow, (h - snowline) / 160.0f);
-        float diffuse = fmaxf(0.25f, fminf(1.0f, n.x * sun.x + n.y * sun.y + n.z * sun.z));
+        float diffuse = fmaxf(0.25f, fminf(1.0f, normal[i][j].x * sun.x + normal[i][j].y * sun.y + normal[i][j].z * sun.z));
         base = shade(base, diffuse);
         float dx = (float)j * cell + gy - focus.y, dz = (float)i * cell + gx - focus.x;
         float dist = sqrtf(dx * dx + dz * dz);
@@ -326,8 +326,13 @@ static int arg_scen(const char* s) { for (int i = 0; i < 6; i++) if (!strcmp(s, 
 static int smoke_test(int ticks) {
     int bad = 0;
     float amax = 0, bmax = 0; int tumble = 0, n = 0; static float ring[40][16]; int rcnt = 0, reported = 0;
+    int masked_sam_ticks = 0, sam_los_ticks = 0;
     for (int t = 0; t < ticks; t++) {
         sim_tick(); const JetState* jj = &env.jets[0];
+        if (jj->alive && env.world.terrain_id > 0) for (int s = 0; s < VIPER_MAX_SAMS; s++) if (env.sams[s].alive) {
+            Vec3 sp = env.sams[s].pos; sp.z -= 6.0f; sam_los_ticks++;
+            if (!viper_los_clear(&env.world, sp, jj->rb.pos)) masked_sam_ticks++;
+        }
         float* r = ring[rcnt % 40]; rcnt++;
         r[0] = (float)t; r[1] = jj->V; r[2] = jj->alpha / DEG2RAD; r[3] = jj->beta / DEG2RAD; r[4] = jj->rb.omega.x / DEG2RAD; r[5] = jj->rb.omega.y / DEG2RAD; r[6] = jj->rb.omega.z / DEG2RAD;
         r[7] = jj->nz; for (int k = 0; k < 7; k++) r[8 + k] = (float)last_act[k]; r[15] = jj->roll / DEG2RAD;
@@ -340,10 +345,18 @@ static int smoke_test(int ticks) {
     {   /* procedural terrain probe: elevation spread under/around the blue jet + terrain-masked LOS to each live SAM */
         Vec3 bp = env.jets[0].rb.pos; float hmin = 1e9f, hmax = -1e9f;
         for (int a = -20; a <= 20; a++) for (int b = -20; b <= 20; b++) { float h = viper_ground_height(&env.world, bp.x + a * 1500.0f, bp.y + b * 1500.0f); if (h < hmin) hmin = h; if (h > hmax) hmax = h; }
+        float tile_min = 1.0e30f, tile_max = -1.0e30f;
+        if (env.world.terrain_id > 0) for (int a = 0; a < env.world.hm_n; a++) for (int b = 0; b < env.world.hm_n; b++) {
+            float h = viper_ground_height(&env.world, env.world.hm_x0 + a * env.world.hm_cell, env.world.hm_y0 + b * env.world.hm_cell);
+            if (h < tile_min) tile_min = h; if (h > tile_max) tile_max = h;
+        }
         int clear = 0, blocked = 0;
         for (int k = 0; k < VIPER_MAX_SAMS; k++) if (env.sams[k].alive) { Vec3 sp = env.sams[k].pos; sp.z -= 6.0f; if (viper_los_clear(&env.world, sp, bp)) clear++; else blocked++; }
-        printf("terrain: %s, elevation in 60x60 km around blue [%.0f .. %.0f] m (spread %.0f m); SAM line-of-sight to blue: %d clear, %d terrain-masked\n", (env.world.terrain_id > 0 || env.world.heightmap) ? "procedural heightmap" : "flat", hmin, hmax, hmax - hmin, clear, blocked);
+        printf("terrain: %s, selected tile [%.0f .. %.0f] m (relief %.0f m), local 60x60 km [%.0f .. %.0f] m (spread %.0f m); SAM line-of-sight to blue: %d clear, %d terrain-masked\n", (env.world.terrain_id > 0 || env.world.heightmap) ? "procedural heightmap" : "flat", tile_min, tile_max, tile_max - tile_min, hmin, hmax, hmax - hmin, clear, blocked);
+        if (env.world.terrain_id > 0 && (tile_max - tile_min < 1800.0f || tile_max - tile_min > 2800.0f)) { printf("FAIL: selected terrain relief is outside 1,800-2,800 m\n"); bad++; }
     }
+    printf("live SAM masking: %d masked SAM/ticks of %d live SAM/tick checks\n", masked_sam_ticks, sam_los_ticks);
+    if (scen_idx == 3 && env.world.terrain_id > 0 && masked_sam_ticks == 0) { printf("FAIL: no live SAM ticks were terrain-masked\n"); bad++; }
     printf("tumble check: max|alpha| %.1f deg, max|beta| %.1f deg, ticks with |alpha|>35: %d of %d\n", amax, bmax, tumble, n);
     /* orientation checks through the same transform the renderer uses: nose-up pitch -> nose higher; right roll -> right wing lower */
     Pose p = { v3(0, 0, -3000), qmake(1, 0, 0, 0) };
@@ -380,8 +393,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--size") && i + 2 < argc) { rw = atoi(argv[++i]); rh = atoi(argv[++i]); }
     }
     nn = viper_nn_load(weights);
-    if (!nn && !router_dir) { fprintf(stderr, "could not load weights '%s' (export with train/export_c99.py)\n", weights); if (smoke) return 2; use_nn = 0; }
-    else printf("loaded %s (hidden %d)\n", weights, viper_nn_hidden(nn));
+    if (!nn && !router_dir && use_nn) { fprintf(stderr, "could not load weights '%s' (export with train/export_c99.py)\n", weights); if (smoke) return 2; use_nn = 0; }
+    else if (nn) printf("loaded %s (hidden %d)\n", weights, viper_nn_hidden(nn));
     if (router_dir) { router = viper_router_load(router_dir, 1); if (!router) { fprintf(stderr, "could not load router from %s\n", router_dir); return 2; } printf("loaded 5-specialist router from %s\n", router_dir); }
     sim_reset();
     if (smoke) { int bad = smoke_test(smoke); viper_nn_free(nn); return bad ? 1 : 0; }
