@@ -21,6 +21,7 @@
 #define VIPER_MAX_GROUND   16
 #define VIPER_MAX_TRAFFIC  8
 #define VIPER_TERRAIN_N    65
+#define VIPER_TERRAIN_POOL 64      /* shared read-only terrain pool: slot 0 flat, 1..63 mountain/valley maps */
 #define VIPER_AUX_DIM      6
 
 /* ---- timing ---- */
@@ -89,6 +90,8 @@ typedef struct {
     const float* heightmap; /* optional hm_n x hm_n grid, row = x (north), col = y (east) */
     int   hm_n;
     float hm_cell, hm_x0, hm_y0;
+    float hm_scale;         /* elevation scale applied to the heightmap (0 = treated as 1) */
+    int   terrain_id;       /* >0: shared pool slot (viper_terrain_slot), 0: use `heightmap` / flat */
     Vec3  wind_ned;         /* m/s */
     Vec3  wind_shear_ned;   /* additional wind at 3 km AGL */
     ViperPhysicsPreset preset;
@@ -201,6 +204,7 @@ typedef struct {
     int8_t  cycle;
     int8_t  evade_dir;         /* stable bank direction while responding to a radar/missile threat */
     uint8_t radar_toggle_prev;
+    uint8_t dr_steer;          /* scripted pilot: randomised episode -> faster heading capture and aligned weapon release */
 } AgentState;
 
 typedef struct {
@@ -234,9 +238,8 @@ typedef struct ViperEnv {
     ViperWorld   world;
     const float* heightmap;
     const float* external_heightmap;
-    float procedural_heightmap[VIPER_TERRAIN_N * VIPER_TERRAIN_N];
-    uint8_t terrain_internal;
-    uint8_t legacy_world;      /* 1: flat ground, no weather / airframe / loadout / SAM randomisation (pre-domain-randomisation baseline, deterministic tests) */
+    float dr_scale;            /* 0 = exact flat legacy world, 1 = full terrain/weather/airframe/loadout/spawn randomisation (continuous) */
+    float dr_eff;              /* effective scale of the CURRENT episode (dr_scale or 0 when the episode drew the legacy geometry) */
 
     /* sensor products (refreshed every env step) */
     uint64_t trk_own[VIPER_MAX_JETS];   /* bit per entity code 0..63 */

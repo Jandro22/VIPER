@@ -67,6 +67,7 @@ void viper_world_default(ViperWorld* w) {
     memset(w, 0, sizeof(*w));
     w->preset.max_g = 9.0f; w->preset.thrust_mult = 1.0f; w->preset.drag_mult = 1.0f; w->preset.ammo_mult = 1.0f;
     w->preset.density_mult = 1.0f;
+    w->hm_scale = 1.0f;
 }
 
 Vec3 viper_wind_at(const ViperWorld* w, Vec3 pos) {

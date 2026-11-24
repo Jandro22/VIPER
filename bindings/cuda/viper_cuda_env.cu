@@ -10,6 +10,7 @@
 #include "viper_env.h"
 #include "viper_sim.h"
 
+__device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * VIPER_TERRAIN_N];   // device mirror of the shared terrain pool
 #include "gen/viper_aero.c"
 #include "gen/viper_gear.c"
 #include "gen/viper_flcs.c"
@@ -34,10 +35,6 @@ __global__ void k_bind(ViperEnv* envs, int n, int na, float* obs, int32_t* act, 
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     ViperEnv* e = &envs[i];
-    if (e->terrain_internal) {
-        e->heightmap = e->procedural_heightmap;
-        e->world.heightmap = e->procedural_heightmap;
-    }
     e->observations = obs + (size_t)i * na * VIPER_OBS_DIM;
     e->actions = act + (size_t)i * na * VIPER_ACT_BRANCHES;
     e->rewards = rew + (size_t)i * na;
@@ -60,6 +57,8 @@ __global__ void k_write_obs(ViperEnv* envs, int n) {
 VEXPORT int viper_cuda_env_sizeof(void) { return (int)sizeof(ViperEnv); }
 
 VEXPORT int viper_cuda_env_setup(void) {
+    viper_terrain_pool_init();                                                        // host pool (identical to the CPU build's)
+    if (cudaMemcpyToSymbol(viper_terrain_pool_dev, viper_terrain_pool_data, sizeof(viper_terrain_pool_data)) != cudaSuccess) return -1;
     return (int)cudaDeviceSetLimit(cudaLimitStackSize, 32768);   // default per-thread stack is far too small for env_step
 }
 
@@ -150,6 +149,10 @@ __global__ void k_sub(ViperEnv* envs, int n, int sub) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) envs[i].substeps = (uint8_t)sub;
 }
+__global__ void k_dr(ViperEnv* envs, int n, float dr) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) envs[i].dr_scale = dr;
+}
 __global__ void k_log(ViperEnv* envs, int n, int32_t* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -176,6 +179,21 @@ VEXPORT int viper_cuda_env_set_curriculum(void* envs, int n, int level, void* st
 }
 VEXPORT int viper_cuda_env_set_substeps(void* envs, int n, int sub, void* stream) {
     k_sub<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, sub); return (int)cudaGetLastError();
+}
+__global__ void k_terrain_query(int slot, float x0, float y0, float sc, int n, const float* q, float* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    ViperWorld w; viper_world_default(&w);
+    w.terrain_id = slot; w.hm_n = VIPER_TERRAIN_N; w.hm_cell = 2000.0f; w.hm_x0 = x0; w.hm_y0 = y0; w.hm_scale = sc;
+    const float* r = q + (size_t)i * 8;
+    out[i * 2] = viper_ground_height(&w, r[6], r[7]);
+    out[i * 2 + 1] = (float)viper_los_clear(&w, v3(r[0], r[1], r[2]), v3(r[3], r[4], r[5]));
+}
+VEXPORT int viper_cuda_terrain_query(int slot, float x0, float y0, float sc, int n, const void* q, void* out, void* stream) {
+    k_terrain_query<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>(slot, x0, y0, sc, n, (const float*)q, (float*)out); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_set_dr_scale(void* envs, int n, float dr, void* stream) {
+    k_dr<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, dr); return (int)cudaGetLastError();
 }
 VEXPORT int viper_cuda_env_log(void* envs, int n, void* out, void* stream) {
     k_log<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (int32_t*)out); return (int)cudaGetLastError();

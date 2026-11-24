@@ -20,7 +20,7 @@ for sc, lv in (("traffic", 3), ("bvr", 2), ("wvr", 2), ("sead", 2), ("cas", 2), 
     N = 96
     env = ViperVecEnv(N, 1, sc, lv, seed=int(os.environ.get("SEED", 123)))
     env.reset()
-    if LEGACY: vb.set_legacy_world(env._h, 1)
+    vb.set_dr_scale(env._h, float(os.environ.get('DR', 0.0 if LEGACY else 1.0)), 1)
     vb.router_load  # (router state resets itself when the env tick goes backwards)
     router = vb.router_load(d, N)
     act = np.zeros((N, 7), np.int32); used = np.zeros(N, np.uint8)

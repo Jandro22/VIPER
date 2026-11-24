@@ -26,6 +26,12 @@
 #ifndef K_R_AIR
 #define K_R_AIR -0.80f
 #endif
+#ifndef GD_KB
+#define GD_KB -0.25f
+#endif
+#ifndef GD_KR
+#define GD_KR -0.3f
+#endif
 #define QREF    24500.0f
 #define AOA_SOFT (23.0f * DEG2RAD)   /* lift ceiling is computed at this alpha */
 #define AOA_HARD (25.0f * DEG2RAD)   /* hard nose-down backstop */
@@ -190,7 +196,10 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
            beta at zero; the yaw damper works on the DEVIATION from that, plus sideslip feedback (inertial-coupling / dutch-roll damping) */
         float r_stab = vclampf(p * tanf(vclampf(j->alpha, -0.45f, 0.45f)), -1.0f, 1.0f);
         dr = K_BETA_AIR * j->beta * sy - K_R_AIR * sy * (r - r_stab - j->r_wash);
-    } else if (j->V > 20.0f) dr = K_BETA * j->beta * 0.5f * (j->wow ? 0.0f : 1.0f) * sy - K_R * sy * (r - j->r_wash);
+    } else if (j->V > 20.0f) {
+        if (j->wow) dr = -K_R * sy * (r - j->r_wash);                                   /* ground roll: legacy yaw damper (nose-wheel steering dominates) */
+        else dr = GD_KB * j->beta * sy - GD_KR * sy * (r - j->r_wash);                  /* gear-down flight: same NASA-table rudder sign as the clean air-mode loop */
+    }
     dr += vsatf(rud_pedal) * F16_DR_MAX;
     j->dr_cmd = vclampf(dr, -F16_DR_MAX, F16_DR_MAX);
 

@@ -98,9 +98,12 @@ static void speed_throttle(AgentState* a, const JetState* j, float vcmd, ViperCm
 static void cruise(AgentState* a, const JetState* j, Vec3 wp, float alt, float spd, ViperCmd* c) {
     float h = -j->rb.pos.z, vh = -j->rb.vel.z;
     float want = atan2f(wp.y - j->rb.pos.y, wp.x - j->rb.pos.x);
-    float he = wrap_pi(want - j->yaw);
+    float ref_hdg = (a->dr_steer && a->intent.mode == MODE_CAS) ? atan2f(j->rb.vel.y, j->rb.vel.x) : j->yaw;   /* randomised world: steer the GROUND TRACK (wind makes heading != track) */
+    float he = wrap_pi(want - ref_hdg);
     float bmax = (a->intent.mode == MODE_CAS || a->intent.mode == MODE_SEAD) ? 20.0f : 30.0f;   /* shallow turns: a 1-bin roll/G error cannot spiral */
-    float bank = vclampf(0.9f * he, -bmax * DEG2RAD, bmax * DEG2RAD);
+    float kh = 0.9f;
+    if (a->dr_steer && a->intent.mode == MODE_CAS) { bmax = 32.0f; kh = fmaxf(0.9f, 6.0f * j->V / 240.0f); }   /* randomised spawns: capture the run-in heading before the release point at any speed */
+    float bank = vclampf(kh * he, -bmax * DEG2RAD, bmax * DEG2RAD);
     c->roll = vclampf(2.0f * (bank - j->roll) - 0.7f * j->rb.omega.x, -1.0f, 1.0f);
     float base = 1.0f + 0.003f * (alt - h) - 0.15f * vh;
     /* Keep at least near-1G support while changing altitude. A 0.3G command
@@ -122,6 +125,9 @@ static void takeoff_roll(ViperEnv* e, AgentState* a, const JetState* j, ViperCmd
     if (!j->wow && j->agl > 15.0f) { c->gear = 0; a->takeoff_done = 1; }
 }
 
+#ifndef DECRAB_K
+#define DECRAB_K 0.0f
+#endif
 static void land_ctrl(ViperEnv* e, AgentState* a, const JetState* j, ViperCmd* c) {
     float al, cr, h; viper_runway_frame(&e->runway, j->rb.pos, &al, &cr, &h);
     float psi = wrap_pi(j->yaw - e->runway.heading);
@@ -130,13 +136,21 @@ static void land_ctrl(ViperEnv* e, AgentState* a, const JetState* j, ViperCmd* c
     if (!j->wow) {
         int gear_down = j->gear_pos > 0.5f;
         c->gear = (al > -9000.0f && h < 1500.0f && j->V < 150.0f) ? 1 : 0;
-        float vref = gear_down ? 78.0f : 110.0f;
+        float mfac = 1.0f;
+        if (e->dr_eff > 0.0f)       /* heavier / thinner-air arrivals fly a proportionally faster approach (Vref ~ sqrt(W / (rho S CLref))) */
+            mfac = sqrtf(j->mass / 8500.0f / fmaxf(e->world.preset.density_mult, 0.5f));
+        float vref = (gear_down ? 78.0f : 110.0f) * mfac;
         speed_throttle(a, j, vref, c);
         if (j->V > vref + 15.0f) { c->speedbrake = 1.0f; c->throttle = 0.0f; }
         if (h < 6.0f) c->throttle = 0.0f;
         float h_ref = (x_aim - al) * gs_tan;
         float vh_cmd = -gs_tan * j->gs + 0.08f * (h_ref - h);
-        if (h < 18.0f) vh_cmd = fmaxf(vh_cmd, -fmaxf(0.35f, 0.17f * h));
+        if (h < 18.0f) {
+            float sink_min = 0.35f;
+            if (e->dr_eff > 0.0f) sink_min += 0.005f * fmaxf(al - 350.0f, 0.0f);   /* floating down the runway (light / fast arrival): allow a firmer touchdown */
+            vh_cmd = fmaxf(vh_cmd, -fmaxf(sink_min, 0.17f * h));
+        }
+        if (e->dr_eff > 0.0f && h < 45.0f && j->V > vref + 3.0f) c->speedbrake = 1.0f;   /* bleed the excess energy of a light arrival (idle thrust alone cannot) */
         vh_cmd = vclampf(vh_cmd, -8.0f, 6.0f);
         float vlat = -sinf(e->runway.heading) * j->rb.vel.x + cosf(e->runway.heading) * j->rb.vel.y;
         float drift = atan2f(vlat, fmaxf(j->gs, 1.0f));
@@ -145,10 +159,12 @@ static void land_ctrl(ViperEnv* e, AgentState* a, const JetState* j, ViperCmd* c
         float bank = vclampf(2.5f * hdg_err, -0.30f, 0.30f);
         float roll_rate_cmd = vclampf(2.0f * (bank - j->roll) - 0.7f * j->rb.omega.x, -0.8f, 0.8f);
         c->roll = gear_down ? bank : roll_rate_cmd;
+        if (e->dr_eff > 0.0f && gear_down && h < 9.0f)       /* de-crab in the flare: kick the nose onto the runway heading (+pedal = nose left) */
+            c->rudder = vsatf(DECRAB_K * psi);
         if (gear_down) {
             float gamma_cmd = atan2f(vh_cmd, fmaxf(j->gs, 1.0f));
-            float alpha_ref = vclampf(11.5f * DEG2RAD * (78.0f / fmaxf(j->V, 1.0f)) *
-                                      (78.0f / fmaxf(j->V, 1.0f)), 4.0f * DEG2RAD, 13.0f * DEG2RAD);
+            float alpha_ref = vclampf(11.5f * DEG2RAD * (vref / fmaxf(j->V, 1.0f)) *
+                                      (vref / fmaxf(j->V, 1.0f)), 4.0f * DEG2RAD, 13.0f * DEG2RAD);
             c->pitch = vclampf(gamma_cmd + alpha_ref, -2.0f * DEG2RAD, 14.0f * DEG2RAD);
         }
         else c->pitch = vclampf(1.0f + 0.15f * (vh_cmd - vh), 0.3f, 2.0f);
@@ -196,10 +212,10 @@ static int harm_in_flight(const ViperEnv* e, int jet) {
 #define CAS_REL_SP 72.0f
 #define CAS_REL_OFF 50.0f
 #endif
-static float ccip_range(const ViperEnv* e, const JetState* j) {
+static float ccip_range(const ViperEnv* e, const JetState* j, float drop_m) {
     float x = 0.0f, z = 0.0f;                              /* z: height below release point (down +) */
     float vx = j->gs, vz = j->rb.vel.z;
-    float drop = fmaxf(j->agl, 1.0f);
+    float drop = fmaxf(drop_m, 1.0f);                      /* height of the release point above the TARGET's ground, not above the terrain under the jet */
     for (int k = 0; k < 800 && z < drop; k++) {
         float rho; viper_atmosphere(-j->rb.pos.z + e->world.ground_elev - z, &rho, 0, 0, 0);
         float sp = sqrtf(vx * vx + vz * vz);
@@ -249,6 +265,7 @@ static void pursue(ViperEnv* e, int i, const JetState* t, ViperCmd* c, int* weap
 }
 
 void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) {
+    e->agent[i].dr_steer = (uint8_t)(e->dr_eff > 0.0f);
     JetState* j = &e->jets[i];
     AgentState* a = &e->agent[i];
     viper_cmd_neutral(c);
@@ -301,14 +318,20 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
         float dx = in->wp.x - j->rb.pos.x, dy = in->wp.y - j->rb.pos.y;
         float d = sqrtf(dx * dx + dy * dy);
         float hgt = j->agl;
+        float tgt_ground = viper_ground_height(&e->world, in->wp.x, in->wp.y);
+        float drop_h = (-j->rb.pos.z) - tgt_ground;            /* release height above the target (equals AGL over flat ground) */
         /* The bomb model includes quadratic drag; this calibrated coefficient
            tracks its 50 ms ballistic integration over the CAS release envelope. */
-        float range = 0.946f * j->gs * sqrtf(2.0f * hgt / VIPER_G0) + 130.0f; (void)ccip_range;
+        float range = 0.946f * j->gs * sqrtf(2.0f * hgt / VIPER_G0) + 130.0f;
+        if (e->dr_eff > 0.0f) range = ccip_range(e, j, drop_h) + 6.0f;   /* randomised world: true kinematic CCIP against the target elevation (+6 m = legacy calibration) */
         (void)0;
         /* stateless ripple: bomb k of 4 is released once the ballistic miss distance falls below its own offset, so the decision
            is a pure function of (miss distance, bombs left) and the 4 bombs straddle the target with ~REL_SP m spacing */
         float off = ((float)j->n_bomb - 1.0f) * CAS_REL_SP + CAS_REL_OFF;   /* n=4:+216 3:+144 2:+72 1:0 (matches the tuned ripple) */
-        if (j->n_bomb > 0 && (d - range) < off && (d - range) > off - 40.0f && (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0)
+        float trk = (e->dr_eff > 0.0f) ? atan2f(j->rb.vel.y, j->rb.vel.x) : j->yaw;                 /* bombs fly the ground track */
+        float lat = -dx * sinf(trk) + dy * cosf(trk);
+        if (j->n_bomb > 0 && (d - range) < off && (d - range) > off - 40.0f && (dx * cosf(j->yaw) + dy * sinf(j->yaw)) > 0 &&
+            (e->dr_eff <= 0.0f || fabsf(lat) < 70.0f))     /* randomised world: only release on the run-in line (legacy spawns are aligned by construction) */
             *weapon = WPN_HARM_BOMB;
     } break;
     default:

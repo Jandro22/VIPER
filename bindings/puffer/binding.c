@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "viper_env.h"
+#include "viper_math.h"
 #include "viper_lookahead.h"
 #include "viper_nn.h"
 #include "viper_router.h"
@@ -483,11 +484,34 @@ static PyObject* py_router_step(PyObject* self, PyObject* args) {
 }
 
 
-/* set_legacy_world(handle, flag): flat ground + no domain randomisation (pre-DR baseline); resets every env so the flag takes effect */
-static PyObject* py_set_legacy_world(PyObject* self, PyObject* args) {
-    PyObject* cap; int f; if (!PyArg_ParseTuple(args, "Oi", &cap, &f)) return 0;
+/* set_dr_scale(handle, x, reset=0): continuous domain-randomisation scale (0 = exact flat legacy world, 1 = full DR); applies from the next episode,
+   or immediately when reset=1 */
+static PyObject* py_set_dr_scale(PyObject* self, PyObject* args) {
+    PyObject* cap; double x; int rst = 0; if (!PyArg_ParseTuple(args, "Od|i", &cap, &x, &rst)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
-    for (int i = 0; i < v->n_envs; i++) { v->envs[i].legacy_world = (uint8_t)f; viper_env_reset(&v->envs[i]); viper_env_write_obs(&v->envs[i]); v->envs[i].tick = 0; }
+    for (int i = 0; i < v->n_envs; i++) {
+        v->envs[i].dr_scale = (float)x;
+        if (rst) { viper_env_reset(&v->envs[i]); viper_env_write_obs(&v->envs[i]); v->envs[i].tick = 0; }
+    }
+    Py_RETURN_NONE;
+}
+
+
+/* terrain_query(slot, x0, y0, scale, q[n,8] float32, out[n,2] float32): per row height at (hx,hy) and terrain line-of-sight a->b (1 = clear).
+   Row layout q = (ax,ay,az, bx,by,bz, hx,hy) in NED metres. Used by the CPU-vs-GPU terrain/LOS equivalence test. */
+static PyObject* py_terrain_query(PyObject* self, PyObject* args) {
+    int slot; double x0, y0, sc; Py_buffer qb, ob;
+    if (!PyArg_ParseTuple(args, "idddw*w*", &slot, &x0, &y0, &sc, &qb, &ob)) return 0;
+    { static int ready = 0; if (!ready) { viper_terrain_pool_init(); ready = 1; } }
+    ViperWorld w; viper_world_default(&w);
+    w.terrain_id = slot; w.hm_n = VIPER_TERRAIN_N; w.hm_cell = 2000.0f; w.hm_x0 = (float)x0; w.hm_y0 = (float)y0; w.hm_scale = (float)sc;
+    int n = (int)(qb.len / (8 * sizeof(float)));
+    const float* q = (const float*)qb.buf; float* o = (float*)ob.buf;
+    for (int i = 0; i < n; i++, q += 8, o += 2) {
+        o[0] = viper_ground_height(&w, q[6], q[7]);
+        o[1] = (float)viper_los_clear(&w, v3(q[0], q[1], q[2]), v3(q[3], q[4], q[5]));
+    }
+    PyBuffer_Release(&qb); PyBuffer_Release(&ob);
     Py_RETURN_NONE;
 }
 
@@ -524,7 +548,8 @@ static PyMethodDef methods[] = {
     { "set_substeps", py_set_substeps, METH_VARARGS, "set_substeps(handle, n): 10 = 10 Hz decisions, 20 = 5 Hz" },
     { "router_load", py_router_load, METH_VARARGS, "router_load(dir, n_slots) -> capsule" },
     { "router_step", py_router_step, METH_VARARGS, "router_step(handle, router, act_out, used_out)" },
-    { "set_legacy_world", py_set_legacy_world, METH_VARARGS, "set_legacy_world(handle, flag)" },
+    { "set_dr_scale", py_set_dr_scale, METH_VARARGS, "set_dr_scale(handle, x, reset=0)" },
+    { "terrain_query", py_terrain_query, METH_VARARGS, "terrain_query(slot, x0, y0, scale, q, out)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }

@@ -72,7 +72,7 @@ class TokenMoEEntityEncoder(nn.Module):
         super().__init__()
         self.d, self.ctx, self.n_experts = d, ctx, experts
         self.kcap = None       # optional exact prefix cap; observation slots are sorted valid-first
-        self.compact = False   # ragged compaction is not used because entity attention needs token positions
+        self.compact = False   # training updates: exact count-bucketed path (see forward)
         self.token_embed = nn.Linear(SLOT_DIM, d)
         self.token_router = nn.Linear(d, experts)
         self.token_experts = nn.ModuleList(nn.Linear(d, d) for _ in range(experts))
@@ -86,13 +86,15 @@ class TokenMoEEntityEncoder(nn.Module):
         self.cross_value = nn.Linear(d, d, bias=False)
         self.out = nn.Sequential(nn.Linear(d, ctx), nn.SiLU())
 
-    def forward(self, head, slots):
-        if self.kcap is not None: slots = slots[:, :self.kcap]
+    def _core(self, head, slots):
         valid = slots[..., 0] > 0.5
         mask = valid.unsqueeze(-1)
         tokens = F.silu(self.token_embed(slots))
         tw = torch.softmax(self.token_router(tokens).float(), dim=-1).to(tokens.dtype)
-        te = torch.stack([F.silu(ex(tokens)) for ex in self.token_experts], dim=-2)
+        # all token experts in ONE batched matmul (no Python loop over experts): [B,K,d] x [E,d,d] -> [B,K,E,d]
+        Wx = torch.stack([ex.weight for ex in self.token_experts]).to(tokens.dtype)
+        Bx = torch.stack([ex.bias for ex in self.token_experts]).to(tokens.dtype)
+        te = F.silu(torch.einsum("bkd,efd->bkef", tokens, Wx) + Bx)
         tokens = (te * tw.unsqueeze(-1)).sum(-2)
         tokens = tokens * torch.sigmoid(self.gate(head)).unsqueeze(1)
 
@@ -109,10 +111,27 @@ class TokenMoEEntityEncoder(nn.Module):
         cw = torch.softmax(cs.float(), dim=-1).to(tokens.dtype)
         pooled = torch.matmul(cw, cv).squeeze(1)
         pooled = pooled * valid.any(-1, keepdim=True).to(pooled.dtype)
-        ctx = self.out(pooled)
+        return self.out(pooled), (tw * mask.to(tw.dtype)).sum((0, 1)), valid.sum()
 
-        denom = valid.sum().clamp_min(1).to(tw.dtype)
-        mean_route = (tw * mask.to(tw.dtype)).sum((0, 1)) / denom
+    def forward(self, head, slots):
+        if self.kcap is not None: slots = slots[:, :self.kcap]
+        if self.compact and head.shape[0] >= 2048:
+            # exact count-bucketed path for training updates: slots are sorted valid-first, so a sample with n valid entities only needs its
+            # first n slots. Most samples hold <= 3 entities; the few crowded ones get their own (wider) pass. One host sync per call.
+            cnt = (slots[..., 0] > 0.5).sum(-1)
+            small = cnt <= 3
+            idx_s = small.nonzero().squeeze(-1); idx_b = (~small).nonzero().squeeze(-1)
+            parts = []
+            if idx_s.numel(): parts.append((idx_s, self._core(head[idx_s], slots[idx_s][:, :3])))
+            if idx_b.numel(): parts.append((idx_b, self._core(head[idx_b], slots[idx_b][:, :int(cnt[idx_b].max())])))
+            ctx = head.new_zeros(head.shape[0], parts[0][1][0].shape[-1], dtype=parts[0][1][0].dtype)
+            rs, nv = 0.0, 0
+            for idx, (c_, r_, n_) in parts:
+                ctx = ctx.index_copy(0, idx, c_); rs = rs + r_; nv = nv + n_
+        else:
+            ctx, rs, nv = self._core(head, slots)
+        denom = nv.clamp_min(1).to(rs.dtype) if torch.is_tensor(nv) else rs.new_tensor(max(nv, 1))
+        mean_route = rs / denom
         balance = self.n_experts * mean_route.square().sum() - 1.0
         return ctx, balance.clamp_min(0.0)
 

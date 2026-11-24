@@ -73,6 +73,13 @@ void viper_env_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int 
     if (n_agents < 1) n_agents = 1;
     if (n_agents > 4) n_agents = 4;
     e->player_jet = 255;
+    e->dr_scale = 1.0f;
+    {   /* shared terrain pool: built once per process (host); the CUDA build mirrors it to the device in viper_cuda_env_setup */
+#ifndef __CUDA_ARCH__
+        static int pool_ready = 0;
+        if (!pool_ready) { viper_terrain_pool_init(); pool_ready = 1; }
+#endif
+    }
     e->n_agents = (uint8_t)n_agents;
     e->scenario_mode = (uint8_t)scenario; e->curriculum_level = (uint8_t)curriculum;
     e->rng_state = seed ? seed : 0xC0FFEEu;

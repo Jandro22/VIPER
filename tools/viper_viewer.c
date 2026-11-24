@@ -100,6 +100,11 @@ static Pose lerp_pose(Pose a, Pose b, float f) {
 }
 static void tri(Vector3 a, Vector3 b, Vector3 c, Color col) { DrawTriangle3D(a, b, c, col); }
 static Color shade(Color c, float k) { return (Color){ (unsigned char)fminf(255, c.r * k), (unsigned char)fminf(255, c.g * k), (unsigned char)fminf(255, c.b * k), c.a }; }
+static Color mix_color(Color a, Color b, float t) {
+    t = fmaxf(0.0f, fminf(1.0f, t));
+    return (Color){ (unsigned char)(a.r + (b.r - a.r) * t), (unsigned char)(a.g + (b.g - a.g) * t),
+                    (unsigned char)(a.b + (b.b - a.b) * t), 255 };
+}
 
 /* low-poly F-16 in body coordinates (m); s = visual scale */
 static void draw_jet(const Pose* p, Color col, float s, float ab, float power) {
@@ -135,18 +140,51 @@ static void draw_trail(const Trail* t, Color c) {
 }
 
 static void draw_terrain(Vec3 focus) {
-    const int N = 128; const float cell = 900.0f; float gx = floorf(focus.x / cell) * cell - (N / 2) * cell, gy = floorf(focus.y / cell) * cell - (N / 2) * cell;
-    static float hgt[129][129];
-    for (int i = 0; i <= N; i++) for (int j = 0; j <= N; j++) hgt[i][j] = viper_ground_height(&env.world, gx + i * cell, gy + j * cell);
-    for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) {
-        float h = hgt[i][j]; float k = 0.55f + 0.45f * fminf(1.0f, fmaxf(0.0f, h / 1500.0f));
-        Color base = ((i + (int)(gx / cell) + j + (int)(gy / cell)) & 1) ? (Color){ 70, 96, 62, 255 } : (Color){ 64, 88, 56, 255 };
-        if (h > 600.0f) base = (Color){ 120, 112, 96, 255 };
-        base = shade(base, k + 0.2f);
-        Vector3 a = { gy + j * cell, hgt[i][j], -(gx + i * cell) }, b = { gy + (j + 1) * cell, hgt[i][j + 1], -(gx + i * cell) };
-        Vector3 c = { gy + j * cell, hgt[i + 1][j], -(gx + (i + 1) * cell) }, d = { gy + (j + 1) * cell, hgt[i + 1][j + 1], -(gx + (i + 1) * cell) };
-        DrawTriangle3D(a, c, b, base); DrawTriangle3D(b, c, d, base);
+    const int N = 128; const float cell = 500.0f, radius = 0.5f * N * cell;
+    float gx = floorf(focus.x / cell) * cell - (N / 2) * cell, gy = floorf(focus.y / cell) * cell - (N / 2) * cell;
+    static float hgt[129][129]; static Vector3 pos[129][129], normal[129][129]; static Color color[129][129];
+    float top = -1.0e30f;
+    for (int i = 0; i <= N; i++) for (int j = 0; j <= N; j++) {
+        hgt[i][j] = viper_ground_height(&env.world, gx + i * cell, gy + j * cell);
+        if (hgt[i][j] > top) top = hgt[i][j];
+        pos[i][j] = (Vector3){ gy + j * cell, hgt[i][j], -(gx + i * cell) };
     }
+    const Vector3 sun = { -0.40f, 0.82f, 0.40f };
+    const Color valley = { 82, 142, 72, 255 }, pine = { 30, 73, 48, 255 };
+    const Color slate = { 102, 111, 120, 255 }, snow = { 239, 244, 248, 255 };
+    const Color sky = { 128, 176, 224, 255 };
+    float snowline = fmaxf(1600.0f, top - 200.0f);
+    for (int i = 0; i <= N; i++) for (int j = 0; j <= N; j++) {
+        int il = i > 0 ? i - 1 : i, ir = i < N ? i + 1 : i;
+        int jl = j > 0 ? j - 1 : j, jr = j < N ? j + 1 : j;
+        float dh_dn = (hgt[ir][j] - hgt[il][j]) / (float)(ir - il ? ir - il : 1) / cell;
+        float dh_de = (hgt[i][jr] - hgt[i][jl]) / (float)(jr - jl ? jr - jl : 1) / cell;
+        Vector3 n = { -dh_de, 1.0f, dh_dn };
+        float nl = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z) + 1.0e-8f;
+        n.x /= nl; n.y /= nl; n.z /= nl; normal[i][j] = n;
+
+        float h = hgt[i][j];
+        Color base = mix_color(valley, pine, (h - 250.0f) / 1100.0f);
+        if (n.y < 0.85f) base = slate;
+        if (h > snowline) base = mix_color(base, snow, (h - snowline) / 160.0f);
+        float diffuse = fmaxf(0.25f, fminf(1.0f, n.x * sun.x + n.y * sun.y + n.z * sun.z));
+        base = shade(base, diffuse);
+        float dx = (float)j * cell + gy - focus.y, dz = (float)i * cell + gx - focus.x;
+        float dist = sqrtf(dx * dx + dz * dz);
+        float fog = 0.4f * fmaxf(0.0f, fminf(1.0f, (dist - 0.72f * radius) / (0.28f * radius)));
+        color[i][j] = mix_color(base, sky, fog);
+    }
+    rlSetTexture(rlGetTextureIdDefault()); rlBegin(RL_TRIANGLES);
+    for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) {
+        int vi[6] = { i, i + 1, i, i, i + 1, i + 1 };
+        int vj[6] = { j, j, j + 1, j + 1, j, j + 1 };
+        /* Same winding as the old (a,c,b), (b,c,d) terrain triangles. */
+        for (int k = 0; k < 6; k++) {
+            Vector3 p = pos[vi[k]][vj[k]]; Color c = color[vi[k]][vj[k]];
+            rlColor4ub(c.r, c.g, c.b, c.a); rlVertex3f(p.x, p.y, p.z);
+        }
+    }
+    rlEnd(); rlSetTexture(0);
 }
 
 static void draw_runway(void) {
@@ -304,7 +342,7 @@ static int smoke_test(int ticks) {
         for (int a = -20; a <= 20; a++) for (int b = -20; b <= 20; b++) { float h = viper_ground_height(&env.world, bp.x + a * 1500.0f, bp.y + b * 1500.0f); if (h < hmin) hmin = h; if (h > hmax) hmax = h; }
         int clear = 0, blocked = 0;
         for (int k = 0; k < VIPER_MAX_SAMS; k++) if (env.sams[k].alive) { Vec3 sp = env.sams[k].pos; sp.z -= 6.0f; if (viper_los_clear(&env.world, sp, bp)) clear++; else blocked++; }
-        printf("terrain: %s, elevation in 60x60 km around blue [%.0f .. %.0f] m (spread %.0f m); SAM line-of-sight to blue: %d clear, %d terrain-masked\n", env.world.heightmap ? "procedural heightmap" : "flat", hmin, hmax, hmax - hmin, clear, blocked);
+        printf("terrain: %s, elevation in 60x60 km around blue [%.0f .. %.0f] m (spread %.0f m); SAM line-of-sight to blue: %d clear, %d terrain-masked\n", (env.world.terrain_id > 0 || env.world.heightmap) ? "procedural heightmap" : "flat", hmin, hmax, hmax - hmin, clear, blocked);
     }
     printf("tumble check: max|alpha| %.1f deg, max|beta| %.1f deg, ticks with |alpha|>35: %d of %d\n", amax, bmax, tumble, n);
     /* orientation checks through the same transform the renderer uses: nose-up pitch -> nose higher; right roll -> right wing lower */

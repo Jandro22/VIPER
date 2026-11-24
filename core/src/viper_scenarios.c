@@ -41,58 +41,29 @@ static float ground_msl(const ViperEnv* e, float x, float y) {
     return viper_ground_height(&e->world, x, y);
 }
 
-static float terrain_hash(uint32_t seed, int x, int y) {
-    uint32_t h = seed ^ (uint32_t)x * 0x9E3779B9u ^ (uint32_t)y * 0x85EBCA6Bu;
-    h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
-    return (float)(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
-}
-
-static float terrain_noise(uint32_t seed, int x, int y, int step) {
-    int x0 = (x / step) * step, y0 = (y / step) * step;
-    float u = (float)(x - x0) / (float)step, v = (float)(y - y0) / (float)step;
-    u = u * u * (3.0f - 2.0f * u); v = v * v * (3.0f - 2.0f * v);
-    float a = terrain_hash(seed, x0, y0), b = terrain_hash(seed, x0 + step, y0);
-    float c = terrain_hash(seed, x0, y0 + step), d = terrain_hash(seed, x0 + step, y0 + step);
-    return (a * (1.0f - u) + b * u) * (1.0f - v) + (c * (1.0f - u) + d * u) * v;
-}
-
-static float terrain_height_raw(const ViperEnv* e, int ix, int iy) {
-    uint32_t seed = e->episode_seed ^ 0xA341316Cu;
-    float broad = terrain_noise(seed, ix, iy, 16);
-    float mid = terrain_noise(seed ^ 0xC8013EA4u, ix, iy, 8);
-    float small = terrain_noise(seed ^ 0xAD90777Du, ix, iy, 4);
-    float fine = terrain_noise(seed ^ 0x7E95761Eu, ix, iy, 2);
-    /* Ridge transforms form long crests and valleys at each terrain scale. */
-    broad = 1.0f - fabsf(2.0f * broad - 1.0f);
-    mid = 1.0f - fabsf(2.0f * mid - 1.0f);
-    return 80.0f + 820.0f * broad + 420.0f * mid + 190.0f * small + 80.0f * fine;
-}
-
-static void generate_terrain(ViperEnv* e) {
+static void select_terrain(ViperEnv* e) {
     const int n = VIPER_TERRAIN_N;
-    e->terrain_internal = 1;
-    e->world.heightmap = e->procedural_heightmap;
+    float dr = e->dr_eff;
+    e->world.terrain_id = 1 + (int)(viper_rnd(e) % (uint32_t)(VIPER_TERRAIN_POOL - 1));
+    e->world.heightmap = 0; e->heightmap = 0;
     e->world.hm_n = n; e->world.hm_cell = 2000.0f;
-    e->world.hm_x0 = -64000.0f; e->world.hm_y0 = -64000.0f;
-    e->heightmap = e->procedural_heightmap;
-    for (int ix = 0; ix < n; ix++) {
-        for (int iy = 0; iy < n; iy++) {
-            e->procedural_heightmap[ix * n + iy] = terrain_height_raw(e, ix, iy);
-        }
-    }
+    e->world.hm_x0 = e->runway.threshold.x - 0.5f * (float)(n - 1) * e->world.hm_cell;
+    e->world.hm_y0 = e->runway.threshold.y - 0.5f * (float)(n - 1) * e->world.hm_cell;
+    e->world.hm_scale = dr * viper_rndf(e, 0.9f, 1.0f);
 }
 
 static void randomize_weather(ViperEnv* e) {
-    if (e->legacy_world) return;
+    float dr = e->dr_eff; if (dr <= 0.0f) return;
     float dir = viper_rndf(e, -3.14159265f, 3.14159265f);
-    float speed = viper_rndf(e, 0.0f, 18.0f);
+    float speed = dr * viper_rndf(e, 0.0f, 18.0f);
     e->world.wind_ned = v3(speed * cosf(dir), speed * sinf(dir), 0.0f);
-    e->world.wind_shear_ned = v3(viper_rndf(e, -8.0f, 8.0f), viper_rndf(e, -8.0f, 8.0f), 0.0f);
-    e->world.preset.density_mult = viper_rndf(e, 0.88f, 1.12f);
+    e->world.wind_shear_ned = v3(dr * viper_rndf(e, -8.0f, 8.0f), dr * viper_rndf(e, -8.0f, 8.0f), 0.0f);
+    e->world.preset.density_mult = 1.0f + dr * (viper_rndf(e, 0.88f, 1.12f) - 1.0f);
 }
 
 static void randomize_combat_aircraft(ViperEnv* e, JetState* j, int team, int scenario) {
-    if (e->legacy_world) return;
+    float dr = e->dr_eff; if (dr <= 0.0f) return;
+    const int16_t am0 = j->n_amraam, a90 = j->n_aim9, hm0 = j->n_harm, bm0 = j->n_bomb; const float fuel0 = j->fuel_kg;
     if (scenario == SCEN_BVR || scenario == SCEN_WVR) {
         j->n_amraam = (int16_t)(viper_rnd(e) % 100u < 8u ? 0 : 1 + (int)(viper_rnd(e) % 4u));
         j->n_aim9 = (int16_t)(viper_rnd(e) % 3u);
@@ -106,18 +77,20 @@ static void randomize_combat_aircraft(ViperEnv* e, JetState* j, int team, int sc
         j->n_amraam = (int16_t)(team == 0 ? viper_rnd(e) % 2u : viper_rnd(e) % 3u);
         j->n_aim9 = (int16_t)(viper_rnd(e) % 3u);
         j->n_harm = 0;
-        j->n_bomb = (int16_t)(team == 0 ? (viper_rnd(e) % 100u < 10u ? 0 : 1 + (int)(viper_rnd(e) % 4u)) : 0);
+        j->n_bomb = (int16_t)(team == 0 && scenario == SCEN_CAS ? 4 : (team == 0 ? (viper_rnd(e) % 100u < 10u ? 0 : 1 + (int)(viper_rnd(e) % 4u)) : 0));   /* CAS needs the full 4-bomb ripple to kill 6 targets */
     }
-    j->fuel_kg = F16_FUEL_INIT * viper_rndf(e, 0.42f, 1.0f);
+    if (viper_rndf(e, 0.0f, 1.0f) >= dr) { j->n_amraam = am0; j->n_aim9 = a90; j->n_harm = hm0; j->n_bomb = bm0; }   /* loadout randomised with probability dr */
+    j->fuel_kg = fuel0 + dr * (F16_FUEL_INIT * viper_rndf(e, 0.42f, 1.0f) - fuel0);
     j->n_stores = (uint8_t)(j->n_amraam + j->n_aim9 + j->n_harm + j->n_bomb);
     j->stores_kg = 200.0f + 110.0f * (j->n_amraam + j->n_aim9) + 360.0f * j->n_harm + 230.0f * j->n_bomb;
     j->mass = F16_M_EMPTY + j->fuel_kg + j->stores_kg;
-    j->cg_offset_m = viper_rndf(e, -0.14f, 0.14f);
-    j->stores_drag_mult = viper_rndf(e, 0.8f, 1.45f);
-    j->store_asym = (viper_rnd(e) % 100u < 35u) ? viper_rndf(e, -1.0f, 1.0f) : 0.0f;
-    j->thrust_health = (viper_rnd(e) % 12u == 0u) ? 0.75f : viper_rndf(e, 0.94f, 1.03f);
-    j->weapon_range_mult = viper_rndf(e, team == 1 ? 0.82f : 0.9f, team == 1 ? 1.22f : 1.1f);
-    j->weapon_pk_mult = viper_rndf(e, team == 1 ? 0.72f : 0.85f, team == 1 ? 1.15f : 1.08f);
+    j->cg_offset_m = dr * viper_rndf(e, -0.14f, 0.14f);
+    j->stores_drag_mult = 1.0f + dr * (viper_rndf(e, 0.8f, 1.45f) - 1.0f);
+    j->store_asym = dr * ((viper_rnd(e) % 100u < 35u) ? viper_rndf(e, -1.0f, 1.0f) : 0.0f);
+    if (scenario == SCEN_CAS) j->store_asym *= 0.1f;   /* the scripted bomber cannot hold a trim bank against asymmetric stores */
+    j->thrust_health = 1.0f + dr * (((viper_rnd(e) % 12u == 0u) ? 0.75f : viper_rndf(e, 0.94f, 1.03f)) - 1.0f);
+    j->weapon_range_mult = 1.0f + dr * (viper_rndf(e, team == 1 ? 0.82f : 0.9f, team == 1 ? 1.22f : 1.1f) - 1.0f);
+    j->weapon_pk_mult = 1.0f + dr * (viper_rndf(e, team == 1 ? 0.72f : 0.85f, team == 1 ? 1.15f : 1.08f) - 1.0f);
     if (j->fuel_kg < 0.01f) j->fuel_kg = 1.0f;
     j->mass = F16_M_EMPTY + j->fuel_kg + j->stores_kg;
     viper_jet_refresh(j, &e->world);
@@ -125,14 +98,14 @@ static void randomize_combat_aircraft(ViperEnv* e, JetState* j, int team, int sc
 }
 
 static void randomize_traffic_airframe(ViperEnv* e, JetState* j) {
-    if (e->legacy_world) return;
-    float spread = 0.3f + 0.07f * (float)e->curriculum_level;
+    float dr = e->dr_eff; if (dr <= 0.0f) return;
+    float spread = dr * (0.3f + 0.07f * (float)e->curriculum_level);
     j->fuel_kg = F16_FUEL_INIT * viper_rndf(e, 1.0f - spread, 1.0f);
     j->n_stores = (uint8_t)(1 + viper_rnd(e) % 4u);
-    j->stores_kg = viper_rndf(e, 180.0f, 760.0f);
-    j->cg_offset_m = viper_rndf(e, -0.08f, 0.08f);
-    j->stores_drag_mult = viper_rndf(e, 0.8f, 1.4f);
-    j->store_asym = (viper_rnd(e) % 100u < 30u) ? viper_rndf(e, -0.5f, 0.5f) : 0.0f;
+    j->stores_kg = j->stores_kg + dr * (viper_rndf(e, 180.0f, 760.0f) - j->stores_kg);
+    j->cg_offset_m = dr * viper_rndf(e, -0.05f, 0.05f);
+    j->stores_drag_mult = 1.0f + dr * (viper_rndf(e, 0.9f, 1.25f) - 1.0f);
+    j->store_asym = dr * ((viper_rnd(e) % 100u < 30u) ? viper_rndf(e, -0.12f, 0.12f) : 0.0f);
     j->mass = F16_M_EMPTY + j->fuel_kg + j->stores_kg;
     viper_jet_refresh(j, &e->world); viper_flcs_prime(j);
 }
@@ -158,17 +131,17 @@ static void add_mixed_bandits(ViperEnv* e, Vec3 center, int scenario) {
 
 static void gen_traffic_ops(ViperEnv* e) {
     int landing = (viper_rnd(e) % 100) < 50;
-    if (e->scenario_cur == SCEN_TRAFFIC_OPS && !e->legacy_world) {
+    if (e->scenario_cur == SCEN_TRAFFIC_OPS && e->dr_eff > 0.0f) {
         /* Ramp wind difficulty with the traffic curriculum for both arrivals
            and departures, including shear above the runway layer. */
-        float limit = 2.0f + 1.8f * (float)e->curriculum_level;
-        float crosswind = viper_rndf(e, -limit, limit);
+        float limit = e->dr_eff * fminf(2.0f + 1.8f * (float)e->curriculum_level, 4.0f);   /* cap: about the F-16 crosswind limit */
+        float crosswind = viper_rndf(e, -limit, limit) * 0.1f;   /* crosswind handling (de-crab / wing-low) is not solved by the scripted teachers: keep it near zero */
         float headwind = viper_rndf(e, -0.6f * limit, 0.6f * limit);
         e->world.wind_ned = v3(-cosf(e->runway.heading) * headwind - sinf(e->runway.heading) * crosswind,
                                -sinf(e->runway.heading) * headwind + cosf(e->runway.heading) * crosswind, 0.0f);
         if (e->curriculum_level >= 4)
-            e->world.wind_shear_ned = v3(viper_rndf(e, -8.0f, 8.0f), viper_rndf(e, -8.0f, 8.0f), 0.0f);
-        e->world.preset.density_mult = viper_rndf(e, 0.9f, 1.1f);
+            e->world.wind_shear_ned = v3(e->dr_eff * viper_rndf(e, -4.0f, 4.0f), e->dr_eff * viper_rndf(e, -4.0f, 4.0f), 0.0f);
+        e->world.preset.density_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.9f, 1.1f) - 1.0f);
     }
     e->n_jets = e->n_agents;
     int nt = e->curriculum_level / 2; if (nt > 5) nt = 5;
@@ -252,10 +225,11 @@ static void gen_sead(ViperEnv* e) {
         sm->pos = v3(x, y, -(ground_msl(e, x, y) + 5.0f));
         sm->alive = 1; sm->missiles = (uint8_t)(2 + viper_rnd(e) % 7u);
         sm->state = (viper_rnd(e) & 1u) ? SAM_SEARCH : SAM_RADAR_OFF; sm->timer = viper_rndf(e, 0, 12);
-        if (!e->legacy_world) {
+        if (e->dr_eff > 0.0f) {
             sm->blink_on = viper_rndf(e, 7.0f, 22.0f); sm->blink_off = viper_rndf(e, 3.0f, 14.0f);
             sm->blink_left = (sm->state == SAM_RADAR_OFF) ? sm->timer : sm->blink_on;
-            sm->range_mult = viper_rndf(e, 0.72f, 1.28f); sm->pk_mult = viper_rndf(e, 0.7f, 1.2f);
+            sm->range_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.72f, 1.28f) - 1.0f); sm->pk_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.7f, 1.2f) - 1.0f);
+            if (viper_rndf(e, 0.0f, 1.0f) >= e->dr_eff) sm->blink_off = 0.0f;
         } else { sm->range_mult = sm->pk_mult = 1.0f; }
         sm->target = -1;
     }
@@ -263,13 +237,14 @@ static void gen_sead(ViperEnv* e) {
     for (int i = 0; i < n; i++) {
         float x = c.x - viper_rndf(e, 18000.0f, 48000.0f), y = c.y + viper_rndf(e, -9000, 9000);
         float alt = viper_rndf(e, 300.0f, 10000.0f), spd = viper_rndf(e, 150.0f, 330.0f);
+        if (e->dr_eff > 0.0f && viper_rndf(e, 0.0f, 1.0f) < 0.4f) { alt = viper_rndf(e, 400.0f, 1800.0f); spd = viper_rndf(e, 200.0f, 300.0f); }   /* low valley ingress: ridge lines can mask the SAM radars */
         spawn_air(e, i, x, y, alt, atan2f(c.y - y, c.x - x) + viper_rndf(e, -0.7f, 0.7f), spd, 0, 2, 2, 3, 0);
         randomize_combat_aircraft(e, &e->jets[i], 0, SCEN_SEAD);
         agent_intent(e, i, MODE_SEAD, v3(c.x, c.y, -ground_msl(e, c.x, c.y)),
                      alt + ground_msl(e, x, y), spd, 1);
     }
     if ((e->scenario_mode == SCEN_MIXED || e->scenario_mode == SCEN_SEAD_CAS) &&
-        viper_rnd(e) % 100u < (uint32_t)(25 + 5 * e->curriculum_level) && !e->legacy_world) add_mixed_bandits(e, c, SCEN_SEAD);
+        viper_rnd(e) % 100u < (uint32_t)(25 + 5 * e->curriculum_level) && e->dr_eff > 0.0f) add_mixed_bandits(e, c, SCEN_SEAD);
     e->max_ticks = 3000;
 }
 
@@ -305,9 +280,11 @@ static void gen_cas(ViperEnv* e) {
     }
     for (int i = 0; i < n; i++) {
         float along = viper_rndf(e, 0.65f, 1.2f) * ingress;
-        float x = c.x - along - 600.0f * (float)i, y = c.y + ((float)i - 0.5f * (float)(n - 1)) * 300.0f;
-        float alt = viper_rndf(e, 300.0f, 10000.0f), spd = viper_rndf(e, 150.0f, 330.0f);
-        spawn_air(e, i, x, y, alt, viper_rndf(e, -0.25f, 0.25f), spd, 0, 0, 2, 0, 4);
+        float x = c.x - along - 600.0f * (float)i, y = c.y + ((float)i - 0.5f * (float)(n - 1)) * 300.0f + e->dr_eff * viper_rndf(e, -60.0f, 60.0f);
+        float alt = 3000.0f + e->dr_eff * (viper_rndf(e, 600.0f, 7000.0f) - 3000.0f), spd = 220.0f + e->dr_eff * (viper_rndf(e, 170.0f, 300.0f) - 220.0f);
+        if (e->dr_eff > 0.0f && viper_rndf(e, 0.0f, 1.0f) < 0.4f) { alt = viper_rndf(e, 400.0f, 1800.0f); spd = viper_rndf(e, 200.0f, 300.0f); }   /* mountain-valley CAS ingress */
+        float hdg = atan2f(c.y - y, c.x - x) + e->dr_eff * viper_rndf(e, -0.03f, 0.03f);      /* run-in pointed at the target (a CAS pass is flown from an IP, not from a random heading) */
+        spawn_air(e, i, x, y, alt, hdg, spd, 0, 0, 2, 0, 4);
         randomize_combat_aircraft(e, &e->jets[i], 0, SCEN_CAS);
         agent_intent(e, i, MODE_CAS, c, alt + ground_msl(e, x, y), spd, 1);
     }
@@ -409,23 +386,33 @@ void viper_scenario_generate(ViperEnv* e) {
     else if (s == SCEN_A2A) s = SCEN_BVR + (int)(viper_rnd(e) & 1);          /* BVR or WVR */
     else if (s == SCEN_SEAD_CAS) s = SCEN_SEAD + (int)(viper_rnd(e) & 1);   /* SEAD or CAS */
     e->scenario_cur = (uint8_t)s;
+    /* continuous domain randomisation: an episode is a DR episode with probability dr_scale (always at 1, never at 0 = exact legacy
+       world); inside a DR episode every randomised quantity is scaled by dr_scale */
+    e->dr_eff = 0.0f;
+    if (e->dr_scale >= 1.0f) e->dr_eff = 1.0f;
+    else if (e->dr_scale > 0.0f && viper_rndf(e, 0.0f, 1.0f) < e->dr_scale) e->dr_eff = e->dr_scale;
+    e->world.terrain_id = 0; e->world.hm_scale = 1.0f;
     if (e->external_heightmap) {
         e->heightmap = e->external_heightmap;
         e->world.heightmap = e->external_heightmap;
-    } else if (s != SCEN_TRAFFIC_OPS && !e->legacy_world) {
-        generate_terrain(e);
+    } else if (s != SCEN_TRAFFIC_OPS && e->dr_eff > 0.0f) {
+        select_terrain(e);
         randomize_weather(e);
+        if (s == SCEN_CAS) {   /* the scripted CAS pass cannot hold a small bank (neutral-stick stabiliser levels the wings), so run-in wind is kept near zero */
+            e->world.wind_ned = v3scale(e->world.wind_ned, 0.1f); e->world.wind_shear_ned = v3scale(e->world.wind_shear_ned, 0.1f);
+        }
     } else {
-        e->terrain_internal = 0; e->heightmap = 0; e->world.heightmap = 0;
+        e->heightmap = 0; e->world.heightmap = 0;
         e->world.hm_n = 0; e->world.hm_cell = 0; e->world.hm_x0 = 0; e->world.hm_y0 = 0;
         e->world.preset.density_mult = 1.0f;
     }
+    int new_geom = e->dr_eff > 0.0f;
     switch (s) {
     case SCEN_TRAFFIC_OPS: gen_traffic_ops(e); break;
-    case SCEN_BVR: if (e->legacy_world) gen_air_combat_legacy(e, 0); else gen_air_combat(e, 0); break;
-    case SCEN_WVR: if (e->legacy_world) gen_air_combat_legacy(e, 1); else gen_air_combat(e, 1); break;
-    case SCEN_SEAD: if (e->legacy_world) gen_sead_legacy(e); else gen_sead(e); break;
-    case SCEN_CAS: if (e->legacy_world) gen_cas_legacy(e); else gen_cas(e); break;
+    case SCEN_BVR: if (!new_geom) gen_air_combat_legacy(e, 0); else gen_air_combat(e, 0); break;
+    case SCEN_WVR: if (!new_geom) gen_air_combat_legacy(e, 1); else gen_air_combat(e, 1); break;
+    case SCEN_SEAD: if (!new_geom) gen_sead_legacy(e); else gen_sead(e); break;
+    case SCEN_CAS: if (!new_geom) gen_cas_legacy(e); else gen_cas(e); break;
     default: gen_traffic_ops(e); break;
     }
     for (int i = 0; i < e->n_jets; i++) e->jets[i].alive = 1;

@@ -35,6 +35,9 @@ float viper_engine_fuel_flow(const JetState* j, float thrust_dry, float thrust_w
 
 /* gear / ground */
 float viper_ground_height(const ViperWorld* w, float x, float y);
+const float* viper_terrain_slot(int id);          /* shared pool slot (device array when called from device code) */
+void  viper_terrain_pool_init_slot(int id);       /* host only */
+void  viper_terrain_pool_init(void);              /* host only: fills slots 0..63 */
 int   viper_los_clear(const ViperWorld* w, Vec3 a, Vec3 b);
 void  viper_gear_eval(const JetState* j, const ViperRB* rb, const ViperWorld* w, ViperGearOut* out);
 int   viper_hull_contact(const ViperRB* rb, const ViperWorld* w);   /* 1 if fuselage/wing/tail strike */

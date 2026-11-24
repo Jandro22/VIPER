@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
         static ViperEnv e; memset(&e, 0, sizeof(e));
         e.observations = obs; e.actions = act; e.rewards = rew; e.terminals = te; e.truncations = tr;
         viper_env_init(&e, 777u + sc, 1, sc, level);
-        if (!dr_world) { e.legacy_world = 1; viper_env_reset(&e); viper_env_write_obs(&e); }
+        e.dr_scale = dr_world ? 1.0f : 0.0f; viper_env_reset(&e); viper_env_write_obs(&e);
         int ok = 0, crash = 0, trunc = 0, n = 0;
         int traffic_n[2] = {0, 0}, traffic_ok[2] = {0, 0};
         float ret = 0;

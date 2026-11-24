@@ -55,6 +55,7 @@ def main():
     ap.add_argument("--minibatches", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--no-plr", action="store_true")
+    ap.add_argument("--log-every", type=int, default=10)
     a = ap.parse_args()
     cfg = load_config(a.config); dev = device()
     torch.manual_seed(int(cfg.get("seed", 0)) + 991)
@@ -82,11 +83,11 @@ def main():
     val_b = torch.zeros(T, N, device=dev); term_b = torch.zeros(T, N, device=dev)
     done_b = torch.zeros(T, N, device=dev); trunc_b = torch.zeros(T, N, device=dev)
     fobs_b = torch.zeros(T, N, 289, device=dev)
-    start = time.time(); steps = 0; it = 0
+    start = time.time(); steps = 0; it = 0; tm = {'rollout': 0.0, 'plr': 0.0, 'update': 0.0}
     while (time.time() - start) / 60 < a.minutes:
         if plr is not None:
             seeds, levels = plr.sample(N, level, max_level); env.set_episode_samples(seeds, levels)
-        gate.eval()
+        gate.eval(); torch.cuda.synchronize(); _t0 = time.time()
         for t in range(T):
             obs = env.obs
             obs_b[t].copy_(obs)
@@ -107,6 +108,7 @@ def main():
             done_b[t].copy_(done.float()); fobs_b[t].copy_(env.fobs)
             keep = (1.0 - done.float()).unsqueeze(-1)
             for k in range(len(hs)): hs[k].mul_(keep)
+        torch.cuda.synchronize(); tm['rollout'] += time.time() - _t0; _t0 = time.time()
         with torch.no_grad():
             _, nv = gate(env.obs)
             fv = gate(fobs_b.reshape(-1, 289))[1].reshape(T, N)
@@ -124,13 +126,14 @@ def main():
                 plr.observe(int(epi[ei, 1]) & 0xFFFFFFFF, int(epi[ei, 2]), bool(epi[ei, 3]))
             seen_episodes = epi[:, 0].copy()
 
+        torch.cuda.synchronize(); tm['plr'] += time.time() - _t0; _t0 = time.time()
         gate.train(); flat_obs = obs_b.reshape(T * N, 289); flat_exp = expert_b.reshape(T * N, 5, 45)
         flat_act = act_b.reshape(T * N, 7); flat_lp = logp_b.reshape(-1)
         flat_adv = adv.reshape(-1); flat_ret = ret.reshape(-1)
         ent_last = torch.zeros((), device=dev)
         for _ in range(a.epochs):
             perm = torch.randperm(T * N, device=dev)
-            for mb in perm.chunk(max(1, (T * N + n_minibatches - 1) // n_minibatches)):
+            for mb in perm.chunk(n_minibatches):                       # (was chunk(ceil(T*N/n)) = thousands of 4-sample minibatches)
                 gl, v = gate(flat_obs[mb]); w = torch.softmax(gl.float(), -1)
                 mix = (flat_exp[mb] * w.unsqueeze(-1)).sum(1)
                 lp, ent = evaluate_actions(mix, flat_act[mb])
@@ -143,11 +146,12 @@ def main():
                 opt.zero_grad(set_to_none=True); loss.backward()
                 torch.nn.utils.clip_grad_norm_(gate.parameters(), 0.5); opt.step()
                 ent_last = gate_ent.detach()
+        torch.cuda.synchronize(); tm['update'] += time.time() - _t0
         steps += N * T; it += 1
-        if it % 10 == 0 or it == 1:
+        if it % a.log_every == 0 or it == 1:
             wins = env.log(); plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
             print(f"gate it {it:4d} steps {steps/1e6:.2f}M level {level} successes {wins[1]}{plr_txt} "
-                  f"gate_entropy {ent_last.item():.3f} elapsed {(time.time()-start)/60:.1f} min", flush=True)
+                  f"gate_entropy {ent_last.item():.3f} elapsed {(time.time()-start)/60:.1f} min | per-iter ms: rollout {tm['rollout']/it*1000:.0f} plr/gae {tm['plr']/it*1000:.0f} update {tm['update']/it*1000:.0f} | {steps/(time.time()-start)/1000:.0f}k steps/s", flush=True)
             total = max(1, wins[0]); rate = wins[1] / total
             if total >= int(cfg.get("curriculum_min_episodes", 400)) and rate >= float(cfg.get("advance_success", 0.7)) and level < max_level:
                 level += 1; env.set_curriculum(level)

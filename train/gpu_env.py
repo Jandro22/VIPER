@@ -26,6 +26,8 @@ def _lib():
         d.viper_cuda_env_set_episode_samples.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_teacher.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_set_curriculum.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        d.viper_cuda_terrain_query.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        d.viper_cuda_env_set_dr_scale.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_void_p]
         d.viper_cuda_env_set_substeps.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         d.viper_cuda_env_log.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_red_obs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
@@ -126,6 +128,10 @@ class GpuVecEnv:
     def set_curriculum(self, level):
         self._chk(_lib().viper_cuda_env_set_curriculum(self.envs.data_ptr(), self.n, int(level), ctypes.c_void_p(self.stream)))
 
+    def set_dr_scale(self, x):
+        """continuous domain-randomisation scale (0 = exact flat legacy world, 1 = full DR); takes effect from each env's next episode."""
+        self._chk(_lib().viper_cuda_env_set_dr_scale(self.envs.data_ptr(), self.n, float(x), ctypes.c_void_p(self.stream)))
+
     def set_substeps(self, sub):
         """physics ticks per decision: 10 = 10 Hz AI (default), 20 = 5 Hz AI."""
         self._chk(_lib().viper_cuda_env_set_substeps(self.envs.data_ptr(), self.n, int(sub), ctypes.c_void_p(self.stream)))
@@ -135,3 +141,13 @@ class GpuVecEnv:
         self._chk(_lib().viper_cuda_env_log(self.envs.data_ptr(), self.n, self._log.data_ptr(), ctypes.c_void_p(self.stream)))
         s = self._log.sum(0).cpu().numpy()
         return int(s[0]), int(s[1]), int(s[2])
+
+
+def terrain_query(slot, x0, y0, scale, q):
+    """GPU terrain height + terrain-masked LOS for q [n,8] float32 rows (ax,ay,az,bx,by,bz,hx,hy) -> out [n,2] (height, clear)."""
+    q = q.contiguous().cuda(); out = torch.zeros(q.shape[0], 2, device="cuda")
+    _lib()
+    e = _dll.viper_cuda_terrain_query(int(slot), float(x0), float(y0), float(scale), q.shape[0], q.data_ptr(), out.data_ptr(), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    if e != 0: raise RuntimeError(f"CUDA error {e}")
+    torch.cuda.synchronize()
+    return out.cpu().numpy()
