@@ -48,6 +48,7 @@ void  viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, flo
 void  viper_jet_spawn_air(JetState* j, float x, float y, float alt_msl, float heading, float speed);
 void  viper_jet_spawn_ground(JetState* j, float x, float y, float heading, const ViperWorld* w);
 void  viper_world_default(ViperWorld* w);
+Vec3  viper_wind_at(const ViperWorld* w, Vec3 pos);
 void  viper_jet_step(JetState* j, const ViperCmd* c, const ViperWorld* w, float dt);  /* one 100 Hz tick */
 void  viper_jet_refresh(JetState* j, const ViperWorld* w);           /* recompute derived values */
 void  viper_cmd_neutral(ViperCmd* c);

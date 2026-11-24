@@ -11,20 +11,22 @@ import argparse
 import os
 import time
 
+import numpy as np
 import torch
 
 from common import ViperNet, load_config, device, ROOT
 from gpu_env import GpuVecEnv
 from models.entity_attention import sample_actions, evaluate_actions, bc_loss, padded_logp
+from plr import PrioritizedLevelReplay
 
 
-def build_net(init, fast, dev, mlp=False):
+def build_net(init, fast, dev, mlp=False, legacy=False):
     if init:
-        ck = torch.load(init, map_location=dev)
+        ck = torch.load(init, map_location=dev, weights_only=False)
         sd = ck["model"] if "model" in ck else ck
-        net = ViperNet.from_state_dict(sd).to(dev)
-        net.load_state_dict(sd)
-        return net
+        if legacy:                                   # keep a legacy DeepSets checkpoint as legacy (no MoE upgrade)
+            net = ViperNet.from_state_dict(sd).to(dev); net.load_state_dict(sd); return net
+        return ViperNet.upgrade_from_state_dict(sd).to(dev)
     return (ViperNet.mlp() if mlp else ViperNet.fast() if fast else ViperNet()).to(dev)
 
 
@@ -44,11 +46,13 @@ def main():
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--minibatches", type=int, default=None)
     ap.add_argument("--kl-frac", type=float, default=0.25, help="fraction of envs per iteration on which the KL anchor is evaluated (1 = all)")
+    ap.add_argument("--legacy-net", action="store_true", help="keep a legacy DeepSets checkpoint as legacy instead of upgrading it to the Soft-MoE architecture")
     ap.add_argument("--no-compact", action="store_true", help="disable the compact entity path in updates")
     ap.add_argument("--update-graph", action="store_true", help="capture the minibatch update + Adam step in a 2nd CUDA graph (reactive --mlp-net only; no target_kl / lr decay)")
     ap.add_argument("--kl-refresh-iters", type=int, default=0, help="move the KL anchor to the current policy every N iterations when the rolling win rate improved")
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
     ap.add_argument("--critic-warmup-iters", type=int, default=None)
+    ap.add_argument("--no-plr", action="store_true", help="disable prioritized randomized episode replay")
     a = ap.parse_args()
     c = load_config(a.config)
     dev = device()
@@ -59,7 +63,14 @@ def main():
     level = int(c.get("curriculum_start", 0)); max_level = int(c.get("curriculum_max", 6))
     env = GpuVecEnv(N, c.get("scenario", "traffic"), level, seed=int(c.get("seed", 0)) + 3)
     if a.ai_hz == 5: env.set_substeps(20)
-    net = build_net(a.init, a.fast_net, dev, a.mlp_net)
+    use_plr = bool(c.get("plr", True)) and not a.no_plr
+    plr = PrioritizedLevelReplay(int(c.get("plr_capacity", 8192)), float(c.get("plr_new_fraction", 0.4)),
+                                 int(c.get("seed", 0)) + 17, float(c.get("plr_solved_retest", 0.1))) if use_plr else None
+    seen_episodes = env.episode_info()[0][:, 0].copy() if plr is not None else None
+    if plr is not None and a.init:
+        prior_ck = torch.load(a.init, map_location="cpu", weights_only=False)
+        if prior_ck.get("plr") is not None: plr.load_state_dict(prior_ck["plr"])
+    net = build_net(a.init, a.fast_net, dev, a.mlp_net, a.legacy_net)
     H = net.hidden
     kl_coef = float(c.get("kl_coef", 0.0))
     anchor = None
@@ -82,6 +93,12 @@ def main():
     total = int(a.total_steps or c.get("total_steps", 1e9))
     up = float(c.get("advance_success", 0.9)); min_eps = int(c.get("curriculum_min_episodes", 400))
     out = a.out or os.path.join(ROOT, "train", "checkpoints", c.get("name", "gpu") + "_gpu.pt")
+    initial_weights = {k: v.detach().clone() for k, v in net.state_dict().items()}
+    aux_coef = float(c.get("aux_coef", 0.02))
+    moe_balance_coef = float(c.get("moe_balance_coef", 0.01))
+    plasticity_every = int(c.get("shrink_perturb_every", 250))
+    plasticity_shrink = float(c.get("shrink_perturb", 0.001))
+    plasticity_noise = float(c.get("perturb_std", 0.0001))
     lr0 = opt.param_groups[0]["lr"]
     use_teacher = bc0 > 0
     league = a.league or bool(c.get("league", False))
@@ -102,6 +119,7 @@ def main():
     logp_b = torch.zeros(T, N, **f32); rew_b = torch.zeros(T, N, **f32); done_b = torch.zeros(T, N, **f32)
     term_b = torch.zeros(T, N, **f32); trunc_b = torch.zeros(T, N, **f32); val_b = torch.zeros(T, N, **f32)
     priv_b = torch.zeros(T, N, 16, **f32); fobs_b = torch.zeros(T, N, 289, **f32); fpriv_b = torch.zeros(T, N, 16, **f32)
+    aux_b = torch.zeros(T, N, 6, **f32)
     hpost_b = torch.zeros(T, N, H, **f32); dprev_b = torch.zeros(T, N, **f32)
     hS = net.initial_state(N, dev); dpS = torch.zeros(N, **f32); idx = torch.zeros(1, dtype=torch.long, device=dev); ct = [0]
 
@@ -116,6 +134,7 @@ def main():
             logits, hn = net.step(obs, hS)
             hS.copy_(hn.float())
             pv = env.privileged(); put(priv_b, pv)
+            put(aux_b, env.auxiliary())
             put(val_b, se(net.value(hS, pv).float()))
             acts, logp, _ = sample_actions(logits)
             put(act_b, acts); put(logp_b, logp)
@@ -176,6 +195,9 @@ def main():
           f"scenario={c.get('scenario')} level={level}", flush=True)
 
     while steps < total and (time.time() - t_start) / 60 < a.minutes:
+        if plr is not None:
+            replay_seed, replay_level = plr.sample(N, level, max_level)
+            env.set_episode_samples(replay_seed, replay_level)
         for m_ in (net, anchor):
             if m_ is not None: m_.enc.compact = False; m_.enc.kcap = None if kc['cap'] >= 16 else kc['cap']
         if pending_cap is not None:
@@ -190,6 +212,13 @@ def main():
                 if use_teacher and (it < bc_iters or bc_floor > 0): teach_b[t] = env.teacher_actions().long()
                 rollout_step()
         torch.cuda.synchronize(); t_roll = time.time() - t_r                       # graph replay (env + policy inference + buffer writes) only
+        if plr is not None:
+            epi, _ = env.episode_info()
+            finished = epi[:, 0] != seen_episodes
+            for ei in np.nonzero(finished)[0]:
+                seed = int(epi[ei, 1]) & 0xFFFFFFFF
+                plr.observe(seed, int(epi[ei, 2]), bool(epi[ei, 3]))
+            seen_episodes = epi[:, 0].copy()
         t_p = time.time()
         for m_ in (net, anchor):                                                    # post-rollout passes use the exact compact entity path
             if m_ is not None: m_.enc.kcap = None; m_.enc.compact = not a.no_compact
@@ -254,6 +283,10 @@ def main():
                         pg = -torch.min(ratio * A, ratio.clamp(1 - clip, 1 + clip) * A).mean()
                         vl = 0.5 * (v.float() - sl(ug["ret"][:, mbx])).pow(2).mean()
                         loss = vf_c * vl - ent_c * ent_.mean() + pg
+                        if net.last_aux_prediction is not None:
+                            loss = loss + aux_coef * (net.last_aux_prediction.float() - aux_b[:, mbx]).square().mean()
+                        if net.last_balance_loss is not None:
+                            loss = loss + moe_balance_coef * net.last_balance_loss
                         if ug["ref"] is not None:
                             cp_ = padded_logp(logits.float()); rp = ug["ref"][:, mbx]
                             loss = loss + kl_coef * (rp.exp() * (rp - cp_)).sum(-1).sum(-1).mean()
@@ -301,12 +334,27 @@ def main():
                                 loss = loss + kl_coef * (kl_t * mk).sum() / (mk.sum() * kl_t.shape[0]).clamp(min=1.0)
                     else:
                         loss = vf_c * vl
+                    if net.last_aux_prediction is not None:
+                        loss = loss + aux_coef * (net.last_aux_prediction.float() - aux_b[:, mb]).square().mean()
+                    if pg_on and net.last_balance_loss is not None:
+                        loss = loss + moe_balance_coef * net.last_balance_loss
                 opt.zero_grad(set_to_none=True); loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
                 if pg_on and target_kl > 0 and ((ratio - 1) - torch.log(ratio)).mean().item() > 1.5 * target_kl:
                     stop = True; break
         torch.cuda.synchronize(); t_upd = time.time() - t_u
         steps += N * T; it += 1
+        if plasticity_every > 0 and it % plasticity_every == 0 and (plasticity_shrink > 0.0 or plasticity_noise > 0.0):
+            with torch.no_grad():
+                for name, p in net.named_parameters():
+                    if name not in initial_weights: continue
+                    p.mul_(1.0 - plasticity_shrink).add_(initial_weights[name], alpha=plasticity_shrink)
+                    if plasticity_noise > 0.0:
+                        p.add_(torch.randn_like(p), alpha=plasticity_noise)
+                    state = opt.state.get(p, {})
+                    if "exp_avg" in state: state["exp_avg"].mul_(1.0 - plasticity_shrink)
+                    if "exp_avg_sq" in state: state["exp_avg_sq"].mul_(1.0 - plasticity_shrink)
+            print(f"  >>> shrink-and-perturb applied at iteration {it}", flush=True)
         if anchor is not None and a.kl_refresh_iters and it % a.kl_refresh_iters == 0 and cur_rate > best_rate + 0.005:
             anchor.load_state_dict(net.state_dict()); best_rate = cur_rate
             print(f"  >>> KL anchor refreshed (rolling win rate {cur_rate:.1%})", flush=True)
@@ -321,12 +369,14 @@ def main():
             for _ in range(T): env.step()          # profile only: env cost under the current (maneuvering) states
             torch.cuda.synchronize(); prof['env'] = (time.time() - _t) * 1000.0
             tot = t_roll + t_post + t_gae + t_upd
-            print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ent {ent.mean().item():.2f} "
+            plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
+            print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ent {ent.mean().item():.2f}{plr_txt} "
                   f"env_ms {prof.get('env', 0):.0f} rollout_infer_ms {max(0.0, t_roll*1000 - prof.get('env', 0)):.0f} (rollout total {t_roll*1000:.0f}) post_ms {t_post*1000:.0f} gae_ms {t_gae*1000:.0f} "
                   f"update_ms {t_upd*1000:.0f} total_ms {tot*1000:.0f} sps {N*T/tot/1000:.0f}k [{(time.time()-t_start)/60:.1f} min]", flush=True)
             if te >= min_eps and rate >= up and level < max_level:
                 level += 1; env.set_curriculum(level); hist = []; print(f"  >>> curriculum -> level {level}", flush=True)
-    torch.save({"model": net.state_dict(), "steps": steps, "level": level}, out)
+    torch.save({"model": net.state_dict(), "steps": steps, "level": level,
+                "plr": plr.state_dict() if plr is not None else None}, out)
     print("saved", out, f"{steps:,} steps in {(time.time()-t_start)/60:.1f} min", flush=True)
 
 

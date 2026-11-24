@@ -20,7 +20,7 @@ from models.entity_attention import sample_actions, padded_logp
 
 def load(path, dev):
     p = path if os.path.exists(path) else os.path.join(ROOT, "train", "checkpoints", path)
-    ck = torch.load(p, map_location=dev)
+    ck = torch.load(p, map_location=dev, weights_only=False)
     sd = ck["model"] if "model" in ck else ck
     net = ViperNet.from_state_dict(sd).to(dev)
     net.load_state_dict(sd)

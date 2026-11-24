@@ -46,14 +46,14 @@ def main():
     NA = env.total_agents
     net = ViperNet().to(dev)
     if a.init:
-        ck = torch.load(a.init, map_location=dev)
+        ck = torch.load(a.init, map_location=dev, weights_only=False)
         net.load_state_dict(ck["model"] if "model" in ck else ck)
         print("initialised from", a.init)
     kl_coef = float(c.get("kl_coef", 0.0))
     anchor = None
     if kl_coef > 0:
         anchor = ViperNet().to(dev)
-        ack = torch.load(a.anchor or a.init, map_location=dev)
+        ack = torch.load(a.anchor or a.init, map_location=dev, weights_only=False)
         anchor.load_state_dict(ack["model"] if "model" in ack else ack)
         anchor.eval()
         for q_ in anchor.parameters():

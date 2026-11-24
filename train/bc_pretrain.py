@@ -86,7 +86,7 @@ def main():
     steps = a.transitions // a.envs
     t0 = time.time()
     if a.init:
-        ck = torch.load(a.init, map_location=dev)
+        ck = torch.load(a.init, map_location=dev, weights_only=False)
         sd = ck["model"] if "model" in ck else ck
         net = ViperNet.from_state_dict(sd).to(dev)
         net.load_state_dict(sd)

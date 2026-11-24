@@ -34,6 +34,10 @@ __global__ void k_bind(ViperEnv* envs, int n, int na, float* obs, int32_t* act, 
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     ViperEnv* e = &envs[i];
+    if (e->terrain_internal) {
+        e->heightmap = e->procedural_heightmap;
+        e->world.heightmap = e->procedural_heightmap;
+    }
     e->observations = obs + (size_t)i * na * VIPER_OBS_DIM;
     e->actions = act + (size_t)i * na * VIPER_ACT_BRANCHES;
     e->rewards = rew + (size_t)i * na;
@@ -110,6 +114,29 @@ __global__ void k_priv(ViperEnv* envs, int n, int na, float* out) {
     if (i >= n) return;
     for (int a = 0; a < envs[i].n_agents && a < na; a++) viper_env_privileged(&envs[i], a, out + ((size_t)i * na + a) * VIPER_PRIV_DIM);
 }
+__global__ void k_aux(ViperEnv* envs, int n, int na, float* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    for (int a = 0; a < envs[i].n_agents && a < na; a++)
+        viper_env_auxiliary(&envs[i], a, out + ((size_t)i * na + a) * VIPER_AUX_DIM);
+}
+__global__ void k_episode_info(ViperEnv* envs, int n, int32_t* ints, float* rets) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const ViperEnv* e = &envs[i];
+    ints[i * 4 + 0] = (int32_t)e->log.n_episodes;
+    ints[i * 4 + 1] = (int32_t)e->last_episode_seed;
+    ints[i * 4 + 2] = (int32_t)e->last_episode_level;
+    ints[i * 4 + 3] = (int32_t)e->last_episode_success;
+    rets[i] = e->last_episode_return;
+}
+__global__ void k_episode_samples(ViperEnv* envs, int n, const uint32_t* seeds, const int32_t* levels) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        envs[i].next_episode_seed = seeds[i];
+        envs[i].next_episode_level = (uint8_t)levels[i];
+    }
+}
 __global__ void k_teacher(ViperEnv* envs, int n, int na, int32_t* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -131,6 +158,15 @@ __global__ void k_log(ViperEnv* envs, int n, int32_t* out) {
 }
 VEXPORT int viper_cuda_env_privileged(void* envs, int n, int na, void* out, void* stream) {
     k_priv<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, na, (float*)out); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_auxiliary(void* envs, int n, int na, void* out, void* stream) {
+    k_aux<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, na, (float*)out); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_episode_info(void* envs, int n, void* ints, void* rets, void* stream) {
+    k_episode_info<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (int32_t*)ints, (float*)rets); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_set_episode_samples(void* envs, int n, void* seeds, void* levels, void* stream) {
+    k_episode_samples<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (const uint32_t*)seeds, (const int32_t*)levels); return (int)cudaGetLastError();
 }
 VEXPORT int viper_cuda_env_teacher(void* envs, int n, int na, void* out, void* stream) {
     k_teacher<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, na, (int32_t*)out); return (int)cudaGetLastError();

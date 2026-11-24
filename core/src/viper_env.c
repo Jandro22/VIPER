@@ -19,9 +19,24 @@ static float specific_energy(const JetState* j) { return -j->rb.pos.z + j->V * j
 static int is_enemy_kind(int k) { return k == EK_ENEMY_JET || k == EK_SAM || k == EK_HOSTILE_GND; }
 
 /* ------------------------------------------------------------------ reset / init */
-void viper_env_set_preset(ViperEnv* e, const ViperPhysicsPreset* p) { e->world.preset = *p; }
+void viper_env_set_preset(ViperEnv* e, const ViperPhysicsPreset* p) {
+    e->world.preset = *p;
+    if (!isfinite(e->world.preset.density_mult) || e->world.preset.density_mult < 0.75f || e->world.preset.density_mult > 1.25f)
+        e->world.preset.density_mult = 1.0f;
+}
 
 void viper_env_reset(ViperEnv* e) {
+    if (e->next_episode_seed) {
+        e->rng_state = e->next_episode_seed;
+        if (e->next_episode_level <= 10) e->curriculum_level = e->next_episode_level;
+        e->next_episode_seed = 0;
+    }
+    if (!e->rng_state) e->rng_state = 0xC0FFEEu;
+    e->episode_seed = e->rng_state & 0x00FFFFFFu;
+    if (!e->episode_seed) e->episode_seed = 1;
+    e->rng_state = e->episode_seed;
+    e->episode_level = e->curriculum_level;
+    e->episode_success = 0;
     viper_scenario_generate(e);
     e->tick = 0; e->time_s = 0.0f;
     e->log.ep_return = 0.0f; e->log.ep_len = 0;
@@ -53,7 +68,8 @@ void viper_env_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int 
     unsigned char* t = e->terminals; unsigned char* tr = e->truncations; const float* hm = e->heightmap;
     memset(e, 0, sizeof(*e));
     e->observations = o; e->final_observations = fo; e->final_privileged = fp;
-    e->actions = ac; e->rewards = r; e->terminals = t; e->truncations = tr; e->heightmap = hm;
+    e->actions = ac; e->rewards = r; e->terminals = t; e->truncations = tr;
+    e->heightmap = hm; e->external_heightmap = hm;
     if (n_agents < 1) n_agents = 1;
     if (n_agents > 4) n_agents = 4;
     e->player_jet = 255;
@@ -289,6 +305,37 @@ void viper_env_privileged(const ViperEnv* e, int agent, float* out) {
     }
     for (int s = 0; s < VIPER_MAX_SAMS && 10 + s < VIPER_PRIV_DIM; s++)
         out[10 + s] = e->sams[s].alive ? e->sams[s].state / 3.0f : -1.0f;
+}
+
+void viper_env_auxiliary(const ViperEnv* e, int agent, float* out) {
+    memset(out, 0, sizeof(float) * VIPER_AUX_DIM);
+    if (agent < 0 || agent >= e->n_jets) return;
+    const JetState* j = &e->jets[agent];
+    int best = -1; float br = 1e30f;
+    for (int s = 0; s < VIPER_MAX_SAMS; s++) {
+        const SamState* sm = &e->sams[s];
+        if (!sm->alive) continue;
+        float r = v3len(v3sub(sm->pos, j->rb.pos));
+        if (r < br) { best = s; br = r; }
+    }
+    if (best >= 0) {
+        Vec3 rel = qrot_inv(j->rb.q, v3sub(e->sams[best].pos, j->rb.pos));
+        out[0] = vclampf(rel.x / 80000.0f, -1.0f, 1.0f);
+        out[1] = vclampf(rel.y / 80000.0f, -1.0f, 1.0f);
+        out[2] = vclampf(rel.z / 80000.0f, -1.0f, 1.0f);
+        out[3] = 1.0f;
+    } else out[3] = -1.0f;
+    float tti = 60.0f; int found = 0;
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* ms = &e->missiles[m];
+        if (!ms->active || ms->team == j->team || ms->target != agent) continue;
+        Vec3 rel = v3sub(ms->pos, j->rb.pos), vr = v3sub(ms->vel, j->rb.vel);
+        float r = v3len(rel) + 1.0f, cl = -v3dot(rel, vr) / r;
+        float t = cl > 1.0f ? r / cl : 60.0f;
+        if (!found || t < tti) { tti = t; found = 1; }
+    }
+    out[4] = vclampf(tti / 60.0f, 0.0f, 1.0f);
+    out[5] = found ? 1.0f : -1.0f;
 }
 
 /* ------------------------------------------------------------------ rewards */
@@ -576,7 +623,7 @@ void viper_env_step(ViperEnv* e) {
         }
         if (e->scenario_cur != SCEN_TRAFFIC_OPS && j->alive && j->agl < 150.0f && j->V > 80.0f) r -= 0.01f;   /* low-altitude hazard */
         if (dead) { r -= 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_crash++; }
-        else if (success) { r += 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_success++; }
+        else if (success) { r += 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_success++; e->episode_success = 1; }
         e->rewards[i] = vclampf(r, -1.0f, 1.0f);
         a->ep_return += e->rewards[i];
         if (!a->done) all_done = 0;
@@ -604,6 +651,10 @@ void viper_env_step(ViperEnv* e) {
         float ret = e->log.ep_return; uint32_t ne = e->log.n_episodes, ns = e->log.n_success, nc = e->log.n_crash;
         uint8_t lc = e->log.last_crash, lm = e->log.last_mode; float lx = e->log.last_x, la = e->log.last_agl;
         (void)ret;
+        e->last_episode_seed = e->episode_seed;
+        e->last_episode_level = e->episode_level;
+        e->last_episode_success = e->episode_success;
+        e->last_episode_return = e->log.ep_return;
         viper_env_reset(e);
         e->log.n_episodes = ne; e->log.n_success = ns; e->log.n_crash = nc;
         e->log.last_crash = lc; e->log.last_mode = lm; e->log.last_x = lx; e->log.last_agl = la;

@@ -30,6 +30,7 @@ void viper_env_step(ViperEnv* e);                 /* one 10 Hz decision = 10 phy
 void viper_env_write_obs_agent(ViperEnv* e, int jet, float* out);   /* obs for ANY jet (red policy / live AI) */
 void viper_env_write_obs(ViperEnv* e);            /* refresh observation buffer (after reset) */
 void viper_env_privileged(const ViperEnv* e, int agent, float* out);   /* CTDE critic-only state */
+void viper_env_auxiliary(const ViperEnv* e, int agent, float* out);    /* training-only belief targets */
 
 /* action <-> physical command (shared by env, autopilot/BC, and the Godot runtime) */
 void viper_action_to_cmd(const JetState* j, const int32_t* act, ViperCmd* c, int* weapon, int* cm);

@@ -30,3 +30,12 @@ p_hist: 0.3
 seed: 3
 kl_coef: 0.1
 league_rotate: 8
+plr: true
+plr_capacity: 8192
+plr_new_fraction: 0.4
+plr_solved_retest: 0.1
+aux_coef: 0.02
+moe_balance_coef: 0.01
+shrink_perturb_every: 250
+shrink_perturb: 0.001
+perturb_std: 0.0001

@@ -482,6 +482,15 @@ static PyObject* py_router_step(PyObject* self, PyObject* args) {
     PyBuffer_Release(&ab); PyBuffer_Release(&ub); Py_RETURN_NONE;
 }
 
+
+/* set_legacy_world(handle, flag): flat ground + no domain randomisation (pre-DR baseline); resets every env so the flag takes effect */
+static PyObject* py_set_legacy_world(PyObject* self, PyObject* args) {
+    PyObject* cap; int f; if (!PyArg_ParseTuple(args, "Oi", &cap, &f)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) { v->envs[i].legacy_world = (uint8_t)f; viper_env_reset(&v->envs[i]); viper_env_write_obs(&v->envs[i]); v->envs[i].tick = 0; }
+    Py_RETURN_NONE;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -515,6 +524,7 @@ static PyMethodDef methods[] = {
     { "set_substeps", py_set_substeps, METH_VARARGS, "set_substeps(handle, n): 10 = 10 Hz decisions, 20 = 5 Hz" },
     { "router_load", py_router_load, METH_VARARGS, "router_load(dir, n_slots) -> capsule" },
     { "router_step", py_router_step, METH_VARARGS, "router_step(handle, router, act_out, used_out)" },
+    { "set_legacy_world", py_set_legacy_world, METH_VARARGS, "set_legacy_world(handle, flag)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }

@@ -1,4 +1,4 @@
-/* viper_nn.h - dependency-free C99 forward pass of the exported ViperNet actor (gated DeepSets + fuse MLP + GRUCell + heads). */
+/* viper_nn.h - dependency-free C99 forward pass of exported ViperNet actors (VNN1 DeepSets and VNN2 token/soft-MoE). */
 #ifndef VIPER_NN_H
 #define VIPER_NN_H
 #include <stdint.h>

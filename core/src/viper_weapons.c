@@ -46,6 +46,8 @@ static void spawn_missile(ViperEnv* e, int jet, int type, int target, Vec3 mem) 
     m->vel = v3add(j->rb.vel, v3scale(fwd, 30.0f));
     m->mem = mem; m->tv_prev = v3(0, 0, 0);
     m->burn_t = MP[type].burn; m->fov = MP[type].fov;
+    m->performance_mult = j->weapon_range_mult; m->life_mult = j->weapon_range_mult;
+    m->pk_mult = j->weapon_pk_mult;
     m->owner = (int8_t)jet; m->target = (int8_t)target; m->type = (uint8_t)type; m->active = 1; m->team = j->team;
 }
 
@@ -191,7 +193,9 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             continue;
         }
         const MslParams* P = &MP[m->type];
-        if (m->age > P->life) { m->active = 0; continue; }
+        float perf = m->performance_mult > 0.0f ? m->performance_mult : 1.0f;
+        float life = m->life_mult > 0.0f ? P->life * m->life_mult : P->life;
+        if (m->age > life) { m->active = 0; continue; }
 
         /* target state */
         Vec3 tp = {0, 0, 0}, tv = {0, 0, 0}; float rcs; int kind, have = 0;
@@ -238,7 +242,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
 
         /* propulsion + drag */
         float thr = 0.0f;
-        if (m->age < P->burn) thr = (m->age < P->boost_t) ? P->a_boost : P->a_sus;
+        if (m->age < P->burn) thr = ((m->age < P->boost_t) ? P->a_boost : P->a_sus) * perf;
         float aG = v3len(acmd) / VIPER_G0;
         float drag = 0.00002f * spd * spd * (rho / 1.225f) + 0.4f * aG * aG;
         Vec3 vdir = v3add(m->vel, v3scale(v3add(acmd, v3(0, 0, VIPER_G0)), dt));
@@ -259,16 +263,16 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             if (v3len(c) < P->fuse) {
                 if (m->type == MSL_HARM) {
                     int s = m->target - ENT_SAM0;
-                    if (viper_rndf(e, 0, 1) < P->pk) { e->sams[s].alive = 0; e->ev[m->owner] += 0.5f; }
+                    if (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) { e->sams[s].alive = 0; e->ev[m->owner] += 0.5f; }
                 } else if (m->target < ENT_SAM0) {
-                    float dmg = (viper_rndf(e, 0, 1) < P->pk) ? 1.0f : 0.4f;
+                    float dmg = (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) ? 1.0f : 0.4f;
                     viper_jet_damage(e, m->target, dmg, m->type == MSL_SAM ? -1 : m->owner);
                 }
                 m->active = 0; continue;
             }
         }
         if (-m->pos.z <= viper_ground_height(&e->world, m->pos.x, m->pos.y)) {
-            if (m->type == MSL_HARM && have && v3len(v3sub(tp, m->pos)) < 80.0f && viper_rndf(e, 0, 1) < P->pk) {
+            if (m->type == MSL_HARM && have && v3len(v3sub(tp, m->pos)) < 80.0f && viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) {
                 int s = m->target - ENT_SAM0;
                 if (s >= 0 && s < VIPER_MAX_SAMS && e->sams[s].alive) { e->sams[s].alive = 0; e->ev[m->owner] += 0.5f; }
             }
@@ -289,13 +293,18 @@ void viper_defenses_step(ViperEnv* e, float dt) {
             if (ms->active && ms->type == MSL_HARM && ms->target == ENT_SAM0 + s && ms->age > 1.0f &&
                 v3len(v3sub(ms->pos, sm->pos)) < 30000.0f) harm = 1;
         }
-        if (harm && sm->state != SAM_RADAR_OFF) { sm->state = SAM_RADAR_OFF; sm->timer = 12.0f; sm->target = -1; sm->dwell = 0; }
+        if (harm && sm->state != SAM_RADAR_OFF) { sm->state = SAM_RADAR_OFF; sm->timer = fmaxf(8.0f, sm->blink_off); sm->target = -1; sm->dwell = 0; }
         if (sm->state == SAM_RADAR_OFF) {
             sm->timer -= dt;
-            if (sm->timer <= 0.0f && !harm) { sm->state = SAM_SEARCH; sm->dwell = 0; }
+            if (sm->timer <= 0.0f && !harm) { sm->state = SAM_SEARCH; sm->dwell = 0; sm->blink_left = sm->blink_on; }
             continue;
         }
-        int tgt = -1; float br = 45000.0f;
+        sm->blink_left -= dt;
+        if (sm->blink_left <= 0.0f && sm->blink_off > 0.0f) {
+            sm->state = SAM_RADAR_OFF; sm->timer = sm->blink_off; sm->target = -1; sm->dwell = 0.0f;
+            continue;
+        }
+        int tgt = -1; float br = 45000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f);
         for (int k = 0; k < e->n_jets; k++) {
             const JetState* j = &e->jets[k];
             if (!j->alive || j->team == 1 || j->agl < 30.0f) continue;
@@ -306,12 +315,14 @@ void viper_defenses_step(ViperEnv* e, float dt) {
         sm->target = (int8_t)tgt; sm->dwell += dt;
         if (sm->state == SAM_SEARCH && sm->dwell > 2.0f) { sm->state = SAM_TRACK; sm->dwell = 0; }
         else if (sm->state == SAM_TRACK && sm->dwell > 2.0f) { sm->state = SAM_LAUNCH; sm->dwell = 0; }
-        else if (sm->state == SAM_LAUNCH && sm->missiles > 0 && sm->cool <= 0.0f && br < 35000.0f) {
+        else if (sm->state == SAM_LAUNCH && sm->missiles > 0 && sm->cool <= 0.0f && br < 35000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f)) {
             MissileState* m = alloc_missile(e);
             if (m) {
                 memset(m, 0, sizeof(*m));
                 m->pos = v3add(sm->pos, v3(0, 0, -5.0f)); m->vel = v3(0, 0, -150.0f);
                 m->burn_t = MP[MSL_SAM].burn; m->fov = MP[MSL_SAM].fov; m->owner = -1; m->target = (int8_t)tgt;
+                m->performance_mult = sm->range_mult > 0.0f ? sm->range_mult : 1.0f;
+                m->life_mult = m->performance_mult; m->pk_mult = sm->pk_mult > 0.0f ? sm->pk_mult : 1.0f;
                 m->type = MSL_SAM; m->active = 1; m->team = 1;
                 sm->missiles--; sm->cool = 6.0f;
             }

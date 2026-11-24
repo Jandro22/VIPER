@@ -1,4 +1,4 @@
-/* viper_terrain.c - 2D heightmap bilinear lookup + fixed 16-sample ray-marched line of sight. */
+/* viper_terrain.c - 2D heightmap bilinear lookup + terrain-aware ray-marched line of sight. */
 #include <math.h>
 #include "viper_types.h"
 #include "viper_math.h"
@@ -22,8 +22,8 @@ int viper_los_clear(const ViperWorld* w, Vec3 a, Vec3 b) {
     if (!w->heightmap) {
         return (-a.z > w->ground_elev - 1.0f) && (-b.z > w->ground_elev - 1.0f);
     }
-    for (int i = 1; i < 16; i++) {
-        float t = (float)i * (1.0f / 16.0f);
+    for (int i = 1; i < 32; i++) {
+        float t = (float)i * (1.0f / 32.0f);
         float x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t, z = a.z + (b.z - a.z) * t;
         if (-z < viper_ground_height(w, x, y) + 2.0f) return 0;
     }

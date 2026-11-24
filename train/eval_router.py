@@ -13,12 +13,14 @@ from common import ViperVecEnv, ROOT, OWN_DIM, MODE_NAMES
 
 d = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "train", "checkpoints", "c99_specialists")
 EPS = int(sys.argv[2]) if len(sys.argv) > 2 else 240
+LEGACY = len(sys.argv) > 3 and sys.argv[3] == 'flat'      # flat ground, no domain randomisation (the 200c57d baseline world)
 SPEC = ["traffic", "bvr", "wvr", "sead", "cas"]
 rt = vb.router_load(d, 96)
 for sc, lv in (("traffic", 3), ("bvr", 2), ("wvr", 2), ("sead", 2), ("cas", 2), ("mixed", 3)):
     N = 96
-    env = ViperVecEnv(N, 1, sc, lv, seed=123)
+    env = ViperVecEnv(N, 1, sc, lv, seed=int(os.environ.get("SEED", 123)))
     env.reset()
+    if LEGACY: vb.set_legacy_world(env._h, 1)
     vb.router_load  # (router state resets itself when the env tick goes backwards)
     router = vb.router_load(d, N)
     act = np.zeros((N, 7), np.int32); used = np.zeros(N, np.uint8)

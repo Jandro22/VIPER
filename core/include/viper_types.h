@@ -20,6 +20,8 @@
 #define VIPER_MAX_SAMS     6
 #define VIPER_MAX_GROUND   16
 #define VIPER_MAX_TRAFFIC  8
+#define VIPER_TERRAIN_N    65
+#define VIPER_AUX_DIM      6
 
 /* ---- timing ---- */
 #define VIPER_PHYS_DT      0.01f   /* 100 Hz physics + FLCS */
@@ -78,6 +80,7 @@ typedef struct {
     float thrust_mult;  /* default 1 */
     float drag_mult;    /* default 1 */
     float ammo_mult;    /* default 1 */
+    float density_mult; /* episode atmosphere perturbation */
 } ViperPhysicsPreset;
 
 /* ---- world environment shared across jets (read-only during step) ---- */
@@ -87,6 +90,7 @@ typedef struct {
     int   hm_n;
     float hm_cell, hm_x0, hm_y0;
     Vec3  wind_ned;         /* m/s */
+    Vec3  wind_shear_ned;   /* additional wind at 3 km AGL */
     ViperPhysicsPreset preset;
 } ViperWorld;
 
@@ -111,6 +115,8 @@ typedef VIPER_ALIGN_PRE struct {
     ViperRB rb;
     /* mass properties */
     float fuel_kg, stores_kg, mass;
+    float cg_offset_m, stores_drag_mult, store_asym;
+    float thrust_health, weapon_range_mult, weapon_pk_mult;
     uint8_t n_stores;
     /* effectors (actual) */
     float power, ab, gear_pos, speedbrake, nws_angle, brake_l, brake_r;
@@ -143,6 +149,7 @@ enum { MSL_NONE = 0, MSL_AMRAAM, MSL_AIM9X, MSL_HARM, MSL_SAM, MSL_BOMB };
 typedef struct {
     Vec3 pos, vel, mem, tv_prev; /* mem = last known target position (HARM memory mode) */
     float burn_t, age, fov;
+    float performance_mult, pk_mult, life_mult;
     int8_t owner, target;        /* ENT_* codes */
     uint8_t type, active, team, rolled;
 } MissileState;
@@ -157,7 +164,8 @@ typedef struct {
 
 enum { SAM_RADAR_OFF = 0, SAM_SEARCH, SAM_TRACK, SAM_LAUNCH };
 typedef struct {
-    Vec3 pos; float timer, dwell, cool; int8_t target; uint8_t state, alive, missiles;
+    Vec3 pos; float timer, dwell, cool, blink_left, blink_on, blink_off;
+    float range_mult, pk_mult; int8_t target; uint8_t state, alive, missiles;
 } SamState;
 
 enum { GU_HOSTILE_ARMOR = 0, GU_HOSTILE_AAA, GU_FRIENDLY_TROOPS };
@@ -225,6 +233,10 @@ typedef struct ViperEnv {
     Airfield     runway;
     ViperWorld   world;
     const float* heightmap;
+    const float* external_heightmap;
+    float procedural_heightmap[VIPER_TERRAIN_N * VIPER_TERRAIN_N];
+    uint8_t terrain_internal;
+    uint8_t legacy_world;      /* 1: flat ground, no weather / airframe / loadout / SAM randomisation (pre-domain-randomisation baseline, deterministic tests) */
 
     /* sensor products (refreshed every env step) */
     uint64_t trk_own[VIPER_MAX_JETS];   /* bit per entity code 0..63 */
@@ -237,6 +249,10 @@ typedef struct ViperEnv {
     uint16_t sams_total, armor_total;
     uint32_t rng_state, tick, max_ticks;
     uint8_t  scenario_mode, curriculum_level;
+    uint32_t episode_seed, next_episode_seed, last_episode_seed;
+    uint8_t episode_level, next_episode_level, last_episode_level;
+    uint8_t episode_success, last_episode_success;
+    float last_episode_return;
     ViperLog log;
 
     /* ---- live (game) mode and externally driven opponents ---- */

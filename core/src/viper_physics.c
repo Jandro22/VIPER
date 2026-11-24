@@ -25,7 +25,7 @@ typedef struct { ViperAeroOut aero; ViperGearOut gear; } Derived;
 static void deriv(const RBU* x, const Ctx* c, RBU* dx, Derived* d) {
     const ViperRB* rb = &x->s;
     const ViperWorld* w = c->w;
-    Vec3 vrel = v3sub(rb->vel, w->wind_ned);
+    Vec3 vrel = v3sub(rb->vel, viper_wind_at(w, rb->pos));
     Vec3 vb = qrot_inv(rb->q, vrel);
     float h_msl = -rb->pos.z;
     float h_agl = h_msl - viper_ground_height(w, rb->pos.x, rb->pos.y);
@@ -66,6 +66,13 @@ static inline void axpy(RBU* out, const RBU* x, const RBU* k, float h) {
 void viper_world_default(ViperWorld* w) {
     memset(w, 0, sizeof(*w));
     w->preset.max_g = 9.0f; w->preset.thrust_mult = 1.0f; w->preset.drag_mult = 1.0f; w->preset.ammo_mult = 1.0f;
+    w->preset.density_mult = 1.0f;
+}
+
+Vec3 viper_wind_at(const ViperWorld* w, Vec3 pos) {
+    float agl = -pos.z - viper_ground_height(w, pos.x, pos.y);
+    float f = vclampf(agl / 3000.0f, 0.0f, 1.0f);
+    return v3add(w->wind_ned, v3scale(w->wind_shear_ned, f));
 }
 
 void viper_cmd_neutral(ViperCmd* c) {
@@ -77,13 +84,15 @@ static void init_common(JetState* j) {
     memset(j, 0, sizeof(*j));
     j->fuel_kg = F16_FUEL_INIT; j->stores_kg = F16_STORES_INIT; j->n_stores = 6;
     j->mass = F16_M_EMPTY + j->fuel_kg + j->stores_kg;
+    j->stores_drag_mult = 1.0f; j->thrust_health = 1.0f;
+    j->weapon_range_mult = 1.0f; j->weapon_pk_mult = 1.0f;
     j->alive = 1;
     j->gun_rounds = 511; j->n_amraam = 2; j->n_aim9 = 2; j->n_harm = 0;
 }
 
 void viper_jet_refresh(JetState* j, const ViperWorld* w) {
     const ViperRB* rb = &j->rb;
-    Vec3 vb = qrot_inv(rb->q, v3sub(rb->vel, w->wind_ned));
+    Vec3 vb = qrot_inv(rb->q, v3sub(rb->vel, viper_wind_at(w, rb->pos)));
     float h_msl = -rb->pos.z;
     float h_agl = h_msl - viper_ground_height(w, rb->pos.x, rb->pos.y);
     ViperAeroOut ao;

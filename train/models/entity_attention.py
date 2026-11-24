@@ -12,7 +12,7 @@ import numpy as np
 from torch.nn.utils.rnn import pack_sequence, pad_packed_sequence
 
 OBS_DIM = 289
-UNROLL_LOOP = True
+UNROLL_LOOP = True          # short horizons: plain GRUCell loop instead of the segment/cuDNN path (exact, no host sync)
 OWN_DIM = 49
 INTENT_DIM = 16
 HEAD_DIM = OWN_DIM + INTENT_DIM          # 65
@@ -61,14 +61,91 @@ class EntityEncoder(nn.Module):
         return self.out(torch.cat([mean, mx], dim=-1))
 
 
+class TokenMoEEntityEncoder(nn.Module):
+    """Entity-token encoder with masked self-attention and ownship cross-attention.
+
+    A soft token router blends small maneuver/semantic experts per entity.  The
+    output stays permutation-invariant while retaining threat-to-threat
+    relationships until the ownship query pools the tokens.
+    """
+    def __init__(self, d=64, ctx=128, experts=4):
+        super().__init__()
+        self.d, self.ctx, self.n_experts = d, ctx, experts
+        self.kcap = None       # optional exact prefix cap; observation slots are sorted valid-first
+        self.compact = False   # ragged compaction is not used because entity attention needs token positions
+        self.token_embed = nn.Linear(SLOT_DIM, d)
+        self.token_router = nn.Linear(d, experts)
+        self.token_experts = nn.ModuleList(nn.Linear(d, d) for _ in range(experts))
+        self.gate = nn.Linear(HEAD_DIM, d)
+        self.self_q = nn.Linear(d, d, bias=False)
+        self.self_k = nn.Linear(d, d, bias=False)
+        self.self_v = nn.Linear(d, d, bias=False)
+        self.self_out = nn.Linear(d, d)
+        self.query = nn.Linear(HEAD_DIM, d)
+        self.cross_key = nn.Linear(d, d, bias=False)
+        self.cross_value = nn.Linear(d, d, bias=False)
+        self.out = nn.Sequential(nn.Linear(d, ctx), nn.SiLU())
+
+    def forward(self, head, slots):
+        if self.kcap is not None: slots = slots[:, :self.kcap]
+        valid = slots[..., 0] > 0.5
+        mask = valid.unsqueeze(-1)
+        tokens = F.silu(self.token_embed(slots))
+        tw = torch.softmax(self.token_router(tokens).float(), dim=-1).to(tokens.dtype)
+        te = torch.stack([F.silu(ex(tokens)) for ex in self.token_experts], dim=-2)
+        tokens = (te * tw.unsqueeze(-1)).sum(-2)
+        tokens = tokens * torch.sigmoid(self.gate(head)).unsqueeze(1)
+
+        q, k, v = self.self_q(tokens), self.self_k(tokens), self.self_v(tokens)
+        score = torch.matmul(q, k.transpose(-1, -2)) / (self.d ** 0.5)
+        score = score.masked_fill(~valid.unsqueeze(1), -1e4)
+        attn = torch.softmax(score.float(), dim=-1).to(tokens.dtype)
+        tokens = (tokens + self.self_out(torch.matmul(attn, v))) * mask.to(tokens.dtype)
+
+        cq = self.query(head).unsqueeze(1)
+        ck, cv = self.cross_key(tokens), self.cross_value(tokens)
+        cs = torch.matmul(cq, ck.transpose(-1, -2)) / (self.d ** 0.5)
+        cs = cs.masked_fill(~valid.unsqueeze(1), -1e4)
+        cw = torch.softmax(cs.float(), dim=-1).to(tokens.dtype)
+        pooled = torch.matmul(cw, cv).squeeze(1)
+        pooled = pooled * valid.any(-1, keepdim=True).to(pooled.dtype)
+        ctx = self.out(pooled)
+
+        denom = valid.sum().clamp_min(1).to(tw.dtype)
+        mean_route = (tw * mask.to(tw.dtype)).sum((0, 1)) / denom
+        balance = self.n_experts * mean_route.square().sum() - 1.0
+        return ctx, balance.clamp_min(0.0)
+
+
+class SoftMoE(nn.Module):
+    """Dense soft task router; all experts remain differentiable under PPO."""
+    def __init__(self, dim, experts=4):
+        super().__init__()
+        self.dim, self.n_experts = dim, experts
+        self.router = nn.Linear(dim, experts)
+        self.experts = nn.ModuleList(nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim), nn.SiLU(),
+                                                   nn.Linear(dim, dim)) for _ in range(experts))
+
+    def forward(self, x):
+        w = torch.softmax(self.router(x).float(), dim=-1).to(x.dtype)
+        y = torch.stack([expert(x) for expert in self.experts], dim=-2)
+        mixed = (y * w.unsqueeze(-1)).sum(-2)
+        mean_w = w.float().mean(tuple(range(w.ndim - 1)))
+        balance = self.n_experts * mean_w.square().sum() - 1.0
+        return x + mixed, balance.clamp_min(0.0)
+
 class ViperNet(nn.Module):
-    def __init__(self, hidden=128, d=64, ctx=128, trunk=256, priv=128, use_gru=True):
+    def __init__(self, hidden=128, d=64, ctx=128, trunk=256, priv=128, use_gru=True,
+                 architecture="token_moe", token_experts=4, task_experts=4):
         super().__init__()
         self.hidden = hidden
         self.use_gru = use_gru
-        self.enc = EntityEncoder(d=d, ctx=ctx)
+        self.architecture = architecture
+        self.enc = (TokenMoEEntityEncoder(d=d, ctx=ctx, experts=token_experts)
+                    if architecture == "token_moe" else EntityEncoder(d=d, ctx=ctx))
         self.fuse = nn.Sequential(nn.Linear(HEAD_DIM + ctx, trunk), nn.LayerNorm(trunk), nn.SiLU(),
                                   nn.Linear(trunk, trunk), nn.LayerNorm(trunk), nn.SiLU())
+        self.task_moe = SoftMoE(trunk, task_experts) if architecture == "token_moe" else None
         if use_gru:
             self.gru = nn.GRUCell(trunk, hidden)
             # PPO/BC updates use cuDNN's fused sequence kernel. Share the exact
@@ -85,8 +162,21 @@ class ViperNet(nn.Module):
         self.actor = nn.Linear(hidden, N_LOGITS)
         self.priv = nn.Sequential(nn.Linear(PRIV_DIM, priv), nn.SiLU())
         self.critic = nn.Sequential(nn.Linear(hidden + priv, priv), nn.SiLU(), nn.Linear(priv, 1))
+        self.aux_head = nn.Linear(hidden, 6) if architecture == "token_moe" else None
+        self.last_aux_prediction = None
+        self.last_balance_loss = None
         nn.init.orthogonal_(self.actor.weight, gain=0.01)
         nn.init.zeros_(self.actor.bias)
+
+    def load_state_dict(self, state_dict, strict=True):
+        """Load older GRUCell checkpoints that predate the shared sequence-GRU alias."""
+        if self.use_gru and "gru.weight_ih" in state_dict and "gru_seq.weight_ih_l0" not in state_dict:
+            metadata = getattr(state_dict, "_metadata", None)
+            state_dict = state_dict.copy()
+            if metadata is not None: state_dict._metadata = metadata
+            for name in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
+                state_dict[f"gru_seq.{name}_l0"] = state_dict[f"gru.{name}"]
+        return super().load_state_dict(state_dict, strict=strict)
 
     @classmethod
     def fast(cls):
@@ -100,12 +190,60 @@ class ViperNet(nn.Module):
 
     @classmethod
     def from_state_dict(cls, sd):
-        """Rebuild whichever preset a checkpoint was trained with from its tensor shapes."""
-        if "gru.weight_hh" not in sd:
-            return cls(hidden=sd["head_proj.0.weight"].shape[0], d=sd["enc.mlp.0.weight"].shape[0], ctx=sd["enc.out.0.weight"].shape[0],
-                       trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0], use_gru=False)
-        return cls(hidden=sd["gru.weight_hh"].shape[1], d=sd["enc.mlp.0.weight"].shape[0], ctx=sd["enc.out.0.weight"].shape[0],
-                   trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0])
+        """Rebuild legacy DeepSets checkpoints and current token/soft-MoE checkpoints."""
+        use_gru = "gru.weight_hh" in sd
+        hidden = sd["gru.weight_hh"].shape[1] if use_gru else sd["head_proj.0.weight"].shape[0]
+        if "enc.token_embed.weight" not in sd:
+            d = sd["enc.mlp.0.weight"].shape[0]
+            return cls(hidden=hidden, d=d, ctx=sd["enc.out.0.weight"].shape[0],
+                       trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0],
+                       use_gru=use_gru, architecture="legacy")
+        d = sd["enc.token_embed.weight"].shape[0]
+        token_experts = max(int(k.split(".")[2]) for k in sd if k.startswith("enc.token_experts.")) + 1
+        task_experts = max(int(k.split(".")[2]) for k in sd if k.startswith("task_moe.experts.")) + 1
+        return cls(hidden=hidden, d=d, ctx=sd["enc.out.0.weight"].shape[0],
+                   trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0],
+                   use_gru=use_gru, architecture="token_moe", token_experts=token_experts, task_experts=task_experts)
+
+    @classmethod
+    def upgrade_from_state_dict(cls, sd):
+        """Initialize the token-MoE architecture from matching legacy actor/critic weights."""
+        old = cls.from_state_dict(sd)
+        if old.architecture == "token_moe":
+            old.load_state_dict(sd)
+            return old
+        net = cls(hidden=old.hidden, d=old.enc.d, ctx=old.enc.ctx, trunk=old.fuse[0].out_features,
+                  priv=old.priv[0].out_features, use_gru=old.use_gru, architecture="token_moe")
+        dst = {k: v.clone() for k, v in net.state_dict().items()}
+        for k, v in sd.items():
+            if k in dst and dst[k].shape == v.shape:
+                dst[k] = v
+        dst["enc.token_embed.weight"] = sd["enc.mlp.0.weight"]
+        dst["enc.token_embed.bias"] = sd["enc.mlp.0.bias"]
+        dst["enc.gate.weight"] = sd["enc.gate.weight"]
+        dst["enc.gate.bias"] = sd["enc.gate.bias"]
+        for i in range(4):
+            dst[f"enc.token_experts.{i}.weight"] = sd["enc.mlp.2.weight"]
+            dst[f"enc.token_experts.{i}.bias"] = sd["enc.mlp.2.bias"]
+        dst["enc.token_router.weight"].zero_(); dst["enc.token_router.bias"].zero_()
+        for name in ("self_q", "self_k", "self_v", "self_out"):
+            dst[f"enc.{name}.weight"].zero_()
+            if f"enc.{name}.bias" in dst: dst[f"enc.{name}.bias"].zero_()
+        dst["enc.query.weight"] = sd["enc.gate.weight"]
+        dst["enc.query.bias"] = sd["enc.gate.bias"]
+        dst["enc.cross_key.weight"].zero_()
+        dst["enc.cross_value.weight"].copy_(torch.eye(old.enc.d))
+        dst["enc.out.0.weight"].copy_(sd["enc.out.0.weight"][:, :old.enc.d])
+        dst["enc.out.0.bias"].copy_(sd["enc.out.0.bias"])
+        if old.use_gru:
+            for name in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
+                dst[f"gru_seq.{name}_l0"] = sd[f"gru.{name}"].clone()
+        dst["task_moe.router.weight"].zero_(); dst["task_moe.router.bias"].zero_()
+        for i in range(4):
+            dst[f"task_moe.experts.{i}.3.weight"].zero_()
+            dst[f"task_moe.experts.{i}.3.bias"].zero_()
+        net.load_state_dict(dst)
+        return net
 
     # ---- pieces ----
     def features(self, obs):
@@ -114,14 +252,24 @@ class ViperNet(nn.Module):
         lead = obs.shape[:-1]
         flat_h = head.reshape(-1, HEAD_DIM)
         flat_s = slots.reshape(-1, SLOTS, SLOT_DIM)
-        ctx = self.enc(flat_h, flat_s)
+        if self.architecture == "token_moe":
+            ctx, token_balance = self.enc(flat_h, flat_s)
+        else:
+            ctx = self.enc(flat_h, flat_s)
+            token_balance = None
         z = self.fuse(torch.cat([flat_h, ctx], dim=-1))
+        if self.task_moe is not None:
+            z, task_balance = self.task_moe(z)
+            self.last_balance_loss = task_balance + token_balance
+        else:
+            self.last_balance_loss = z.new_zeros(())
         return z.reshape(*lead, -1)
 
     def step(self, obs, h):
         """One decision step. obs [B,289], h [B,128] -> logits [B,45], h'."""
         z = self.features(obs)
         h2 = self.gru(z, h) if self.use_gru else self.head_proj(z)
+        self.last_aux_prediction = self.aux_head(h2) if self.aux_head is not None else None
         return self.actor(h2), h2
 
     def value(self, h, priv=None):
@@ -136,19 +284,23 @@ class ViperNet(nn.Module):
         vectorised numpy - no per-segment Python loop)."""
         T, B = obs.shape[:2]
         z = self.features(obs)                                       # [T,B,256]
-        if self.use_gru and T <= 16 and UNROLL_LOOP:                 # short horizons: a plain GRUCell loop (no host sync, no segment indexing) is exact and faster
+        if not self.use_gru:
+            H = self.head_proj(z)
+            logits = self.actor(H)
+            self.last_aux_prediction = self.aux_head(H) if self.aux_head is not None else None
+            Hc = H.detach() if detach_value else H
+            pv = self.priv(priv if priv is not None else H.new_zeros(*H.shape[:2], PRIV_DIM))
+            return logits, self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1), H[-1]
+        if T <= 16 and UNROLL_LOOP:                                  # re-merged from b0df5b5: no host sync, no segment indexing
             h = h0; outs = []
             for t in range(T):
                 h = self.gru(z[t], h * (1.0 - done_prev[t]).unsqueeze(-1).to(z.dtype))
                 outs.append(h)
-            H = torch.stack(outs); logits = self.actor(H); Hc = H.detach() if detach_value else H
-            pv = self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))
-            return logits, self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1), H[-1]
-        if not self.use_gru:
-            H = self.head_proj(z)
+            H = torch.stack(outs)
             logits = self.actor(H)
+            self.last_aux_prediction = self.aux_head(H) if self.aux_head is not None else None
             Hc = H.detach() if detach_value else H
-            pv = self.priv(priv if priv is not None else H.new_zeros(*H.shape[:2], PRIV_DIM))
+            pv = self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))
             return logits, self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1), H[-1]
         reset = done_prev.detach().bool().cpu().numpy()              # [T,B]
         starts = reset.copy(); starts[0, :] = True
@@ -175,6 +327,7 @@ class ViperNet(nn.Module):
         H = out[pos_t, sid_t]                                        # [T,B,128]
         h_T = H[-1]
         logits = self.actor(H)
+        self.last_aux_prediction = self.aux_head(H) if self.aux_head is not None else None
         Hc = H.detach() if detach_value else H
         pv = self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))
         v = self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1)

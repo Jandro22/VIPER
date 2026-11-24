@@ -1,0 +1,160 @@
+"""Train a soft policy-level gate over five frozen mission specialists.
+
+The experts retain independent recurrent state. Their action logits are mixed
+by the learned gate before the MultiDiscrete policy is sampled.
+"""
+import argparse
+import os
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from common import ViperNet, load_config, device, ROOT
+from gpu_env import GpuVecEnv
+from models.entity_attention import sample_actions, evaluate_actions
+from plr import PrioritizedLevelReplay
+
+
+class GateNet(nn.Module):
+    def __init__(self, hidden=96, experts=5):
+        super().__init__()
+        self.fc1 = nn.Linear(289, hidden)
+        self.gate = nn.Linear(hidden, experts)
+        self.value = nn.Linear(hidden, 1)
+
+    def forward(self, obs):
+        z = F.silu(self.fc1(obs))
+        return self.gate(z), self.value(z).squeeze(-1)
+
+
+def load_expert(path, dev):
+    ck = torch.load(path, map_location=dev, weights_only=False)
+    sd = ck["model"] if "model" in ck else ck
+    net = ViperNet.from_state_dict(sd).to(dev)
+    net.load_state_dict(sd); net.eval()
+    for p in net.parameters(): p.requires_grad_(False)
+    return net
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--traffic", required=True)
+    ap.add_argument("--bvr", required=True)
+    ap.add_argument("--wvr", required=True)
+    ap.add_argument("--sead", required=True)
+    ap.add_argument("--cas", required=True)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--envs", type=int, default=1024)
+    ap.add_argument("--horizon", type=int, default=32)
+    ap.add_argument("--minutes", type=float, default=15.0)
+    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--minibatches", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--no-plr", action="store_true")
+    a = ap.parse_args()
+    cfg = load_config(a.config); dev = device()
+    torch.manual_seed(int(cfg.get("seed", 0)) + 991)
+    N, T = a.envs, a.horizon
+    level = int(cfg.get("curriculum_start", 2)); max_level = int(cfg.get("curriculum_max", 10))
+    env = GpuVecEnv(N, cfg.get("scenario", "mixed"), level, seed=int(cfg.get("seed", 0)) + 71)
+    paths = [a.traffic, a.bvr, a.wvr, a.sead, a.cas]
+    experts = [load_expert(p, dev) for p in paths]
+    hs = [net.initial_state(N, dev) for net in experts]
+    gate = GateNet().to(dev)
+    opt = torch.optim.Adam(gate.parameters(), lr=a.lr, eps=1e-5, fused=dev.type == "cuda")
+    gamma, lam = float(cfg.get("gamma", 0.995)), float(cfg.get("gae_lambda", 0.95))
+    clip = float(cfg.get("clip", 0.2)); ent_coef = float(cfg.get("gate_entropy_coef", 0.002))
+    vf_coef = float(cfg.get("vf_coef", 0.5)); n_minibatches = max(1, int(a.minibatches))
+    use_plr = bool(cfg.get("plr", True)) and not a.no_plr
+    plr = PrioritizedLevelReplay(int(cfg.get("plr_capacity", 8192)), float(cfg.get("plr_new_fraction", 0.4)),
+                                 int(cfg.get("seed", 0)) + 93, float(cfg.get("plr_solved_retest", 0.1))) if use_plr else None
+    seen_episodes = env.episode_info()[0][:, 0].copy() if plr is not None else None
+    out = a.out or os.path.join(ROOT, "train", "checkpoints", "soft_gate.pt")
+
+    obs_b = torch.zeros(T, N, 289, device=dev)
+    expert_b = torch.zeros(T, N, 5, 45, device=dev)
+    act_b = torch.zeros(T, N, 7, dtype=torch.long, device=dev)
+    logp_b = torch.zeros(T, N, device=dev); rew_b = torch.zeros(T, N, device=dev)
+    val_b = torch.zeros(T, N, device=dev); term_b = torch.zeros(T, N, device=dev)
+    done_b = torch.zeros(T, N, device=dev); trunc_b = torch.zeros(T, N, device=dev)
+    fobs_b = torch.zeros(T, N, 289, device=dev)
+    start = time.time(); steps = 0; it = 0
+    while (time.time() - start) / 60 < a.minutes:
+        if plr is not None:
+            seeds, levels = plr.sample(N, level, max_level); env.set_episode_samples(seeds, levels)
+        gate.eval()
+        for t in range(T):
+            obs = env.obs
+            obs_b[t].copy_(obs)
+            with torch.no_grad(), torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                logits = []
+                for k, net in enumerate(experts):
+                    lg, hs[k] = net.step(obs, hs[k]); logits.append(lg.float())
+                el = torch.stack(logits, dim=1); expert_b[t].copy_(el)
+                gl, val = gate(obs)
+                weights = torch.softmax(gl.float(), dim=-1)
+                mixed = (el * weights.unsqueeze(-1)).sum(1)
+                actions, logp, _ = sample_actions(mixed)
+                val_b[t].copy_(val.float()); act_b[t].copy_(actions)
+                logp_b[t].copy_(logp); env.act.copy_(actions.int())
+            env.step()
+            rew_b[t].copy_(env.rew); term_b[t].copy_(env.term.float()); trunc_b[t].copy_(env.trunc.float())
+            done = (env.term | env.trunc).bool()
+            done_b[t].copy_(done.float()); fobs_b[t].copy_(env.fobs)
+            keep = (1.0 - done.float()).unsqueeze(-1)
+            for k in range(len(hs)): hs[k].mul_(keep)
+        with torch.no_grad():
+            _, nv = gate(env.obs)
+            fv = gate(fobs_b.reshape(-1, 289))[1].reshape(T, N)
+            next_v = torch.cat([val_b[1:], nv.float().unsqueeze(0)], dim=0)
+            next_v = torch.where(trunc_b > 0, fv.float(), next_v)
+            adv = torch.zeros_like(rew_b); last = torch.zeros(N, device=dev)
+            for t in reversed(range(T)):
+                delta = rew_b[t] + gamma * next_v[t] * (1.0 - term_b[t]) - val_b[t]
+                last = delta + gamma * lam * (1.0 - done_b[t]) * last
+                adv[t] = last
+            ret = adv + val_b
+        if plr is not None:
+            epi, _ = env.episode_info(); finished = epi[:, 0] != seen_episodes
+            for ei in np.nonzero(finished)[0]:
+                plr.observe(int(epi[ei, 1]) & 0xFFFFFFFF, int(epi[ei, 2]), bool(epi[ei, 3]))
+            seen_episodes = epi[:, 0].copy()
+
+        gate.train(); flat_obs = obs_b.reshape(T * N, 289); flat_exp = expert_b.reshape(T * N, 5, 45)
+        flat_act = act_b.reshape(T * N, 7); flat_lp = logp_b.reshape(-1)
+        flat_adv = adv.reshape(-1); flat_ret = ret.reshape(-1)
+        ent_last = torch.zeros((), device=dev)
+        for _ in range(a.epochs):
+            perm = torch.randperm(T * N, device=dev)
+            for mb in perm.chunk(max(1, (T * N + n_minibatches - 1) // n_minibatches)):
+                gl, v = gate(flat_obs[mb]); w = torch.softmax(gl.float(), -1)
+                mix = (flat_exp[mb] * w.unsqueeze(-1)).sum(1)
+                lp, ent = evaluate_actions(mix, flat_act[mb])
+                ratio = (lp - flat_lp[mb]).exp()
+                A = flat_adv[mb]; A = (A - A.mean()) / (A.std() + 1e-8)
+                pg = -torch.minimum(ratio * A, ratio.clamp(1 - clip, 1 + clip) * A).mean()
+                vl = 0.5 * (v.float() - flat_ret[mb]).square().mean()
+                gate_ent = -(w * w.clamp_min(1e-8).log()).sum(-1).mean()
+                loss = pg + vf_coef * vl - ent_coef * ent.mean() - 0.001 * gate_ent
+                opt.zero_grad(set_to_none=True); loss.backward()
+                torch.nn.utils.clip_grad_norm_(gate.parameters(), 0.5); opt.step()
+                ent_last = gate_ent.detach()
+        steps += N * T; it += 1
+        if it % 10 == 0 or it == 1:
+            wins = env.log(); plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
+            print(f"gate it {it:4d} steps {steps/1e6:.2f}M level {level} successes {wins[1]}{plr_txt} "
+                  f"gate_entropy {ent_last.item():.3f} elapsed {(time.time()-start)/60:.1f} min", flush=True)
+            total = max(1, wins[0]); rate = wins[1] / total
+            if total >= int(cfg.get("curriculum_min_episodes", 400)) and rate >= float(cfg.get("advance_success", 0.7)) and level < max_level:
+                level += 1; env.set_curriculum(level)
+    torch.save({"model": gate.state_dict(), "steps": steps, "level": level,
+                "specialists": paths, "plr": plr.state_dict() if plr is not None else None}, out)
+    print("saved", out, flush=True)
+
+
+if __name__ == "__main__":
+    main()

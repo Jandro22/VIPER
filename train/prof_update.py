@@ -7,7 +7,7 @@ from gpu_env import GpuVecEnv
 from models.entity_attention import evaluate_actions
 
 dev = device()
-ck = torch.load("train/checkpoints/stage2_bvr_clean.pt", map_location=dev)
+ck = torch.load("train/checkpoints/stage2_bvr_clean.pt", map_location=dev, weights_only=False)
 net = ViperNet.from_state_dict(ck["model"]).to(dev); net.load_state_dict(ck["model"])
 T, N = (int(sys.argv[2]), int(sys.argv[3])) if len(sys.argv) > 3 else (32, 4096)
 env = GpuVecEnv(N, "bvr", 1, seed=3)

@@ -27,7 +27,7 @@ class ExportActor(nn.Module):
 
 def export(ckpt, out, opset=17):
     if ckpt:
-        ck = torch.load(ckpt, map_location="cpu")
+        ck = torch.load(ckpt, map_location="cpu", weights_only=False)
         sd = ck["model"] if "model" in ck else ck
         net = ViperNet.from_state_dict(sd)          # works for both the 331k and the --fast-net (91k) presets
         net.load_state_dict(sd)

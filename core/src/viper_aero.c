@@ -149,6 +149,7 @@ void viper_aero_eval(const JetState* j, Vec3 vb, Vec3 om, float h_msl, float h_w
                      const ViperWorld* w, ViperAeroOut* o) {
     float rho, T, a, p;
     viper_atmosphere(h_msl, &rho, &T, &a, &p);
+    rho *= vclampf(w->preset.density_mult, 0.75f, 1.25f);
     float V = v3len(vb);
     float Vs = V < 1.0f ? 1.0f : V;
     float alpha = atan2f(vb.z, vb.x);
@@ -199,7 +200,8 @@ void viper_aero_eval(const JetState* j, Vec3 vb, Vec3 om, float h_msl, float h_w
     float cy = cy0 + (cy_lef0 - cy0) * lef_norm
              + (cy_da20 + cy_da20lef * lef_norm) * da20 + cy_dr30 * dr30
              + (F16_B / (2.0f * Vs)) * (table_1d(F16_AERO_CYR, a1) + table_1d(F16_AERO_DCYR_LEF, a2) * lef_norm) * rb
-             + (F16_B / (2.0f * Vs)) * (table_1d(F16_AERO_CYP, a1) + table_1d(F16_AERO_DCYP_LEF, a2) * lef_norm) * pb;
+             + (F16_B / (2.0f * Vs)) * (table_1d(F16_AERO_CYP, a1) + table_1d(F16_AERO_DCYP_LEF, a2) * lef_norm) * pb
+             + 0.0025f * j->store_asym;
 
     float cm0 = table_3d(&F16_AERO_CM[0][0][0], 20, 19, b, a1, d1);
     float cm_de0 = table_3d(&F16_AERO_CM[0][0][0], 20, 19, b, a1, d10);
@@ -232,7 +234,7 @@ void viper_aero_eval(const JetState* j, Vec3 vb, Vec3 om, float h_msl, float h_w
              + (cn_da20 + cn_da20lef * lef_norm) * da20 + cn_dr30 * dr30
              + (F16_B / (2.0f * Vs)) * (table_1d(F16_AERO_CNR, a1) + table_1d(F16_AERO_DCNR_LEF, a2) * lef_norm) * rb
              + (F16_B / (2.0f * Vs)) * (table_1d(F16_AERO_CNP, a1) + table_1d(F16_AERO_DCNP_LEF, a2) * lef_norm) * pb
-             + table_1d(F16_AERO_DCNBETA, a1) * bd;
+             + table_1d(F16_AERO_DCNBETA, a1) * bd + 0.012f * j->store_asym;
 
     /* Convert the tabulated body-axis force to wind axes for stores, gear,
        speedbrake, and the existing ground-effect layer. */
@@ -245,12 +247,13 @@ void viper_aero_eval(const JetState* j, Vec3 vb, Vec3 om, float h_msl, float h_w
     float ind_factor = 1.0f - ge_w * (1.0f - phi);
     cd -= 0.12f * cl * cl * (1.0f - ind_factor);
     cl *= 1.0f + 0.12f * ge_w * (1.0f - phi);
-    cd += 0.0030f * (float)j->n_stores + 0.020f * j->gear_pos + 0.045f * j->speedbrake;
+    cd += 0.0030f * (float)j->n_stores * j->stores_drag_mult + 0.020f * j->gear_pos + 0.045f * j->speedbrake;
     cd *= w->preset.drag_mult;
     cx = -cd * ca + cl * sa;
     cz = -cd * sa - cl * ca;
 
     float qS = qbar * F16_S;
+    cm += (j->cg_offset_m / F16_CBAR) * cl;
     o->F = v3(qS * cx, qS * cy, qS * cz);
     o->M = v3(qS * F16_B * cl_roll, qS * F16_CBAR * cm, qS * F16_B * cn);
     o->alpha = alpha; o->beta = beta; o->V = V; o->mach = mach; o->qbar = qbar; o->cl = cl; o->rho = rho;
@@ -273,7 +276,7 @@ float viper_engine_thrust(const JetState* j, float rho, float mach, const ViperW
     if (tw < td) tw = td;
     float dry = td * (0.06f + 0.94f * j->power);
     float t = dry + j->ab * (tw - dry);
-    return t * w->preset.thrust_mult;
+    return t * w->preset.thrust_mult * j->thrust_health;
 }
 
 /* kg/s: TSFC ~ 22.7 mg/N/s dry, 54 mg/N/s wet */

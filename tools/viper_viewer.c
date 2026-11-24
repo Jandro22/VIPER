@@ -299,6 +299,13 @@ static int smoke_test(int ticks) {
         }
         if (0) { }
          if (jj->alive && !jj->wow) { float a = fabsf(jj->alpha / DEG2RAD), b = fabsf(jj->beta / DEG2RAD); if (a > amax) amax = a; if (b > bmax) bmax = b; if (a > 35.0f) tumble++; n++; } }
+    {   /* procedural terrain probe: elevation spread under/around the blue jet + terrain-masked LOS to each live SAM */
+        Vec3 bp = env.jets[0].rb.pos; float hmin = 1e9f, hmax = -1e9f;
+        for (int a = -20; a <= 20; a++) for (int b = -20; b <= 20; b++) { float h = viper_ground_height(&env.world, bp.x + a * 1500.0f, bp.y + b * 1500.0f); if (h < hmin) hmin = h; if (h > hmax) hmax = h; }
+        int clear = 0, blocked = 0;
+        for (int k = 0; k < VIPER_MAX_SAMS; k++) if (env.sams[k].alive) { Vec3 sp = env.sams[k].pos; sp.z -= 6.0f; if (viper_los_clear(&env.world, sp, bp)) clear++; else blocked++; }
+        printf("terrain: %s, elevation in 60x60 km around blue [%.0f .. %.0f] m (spread %.0f m); SAM line-of-sight to blue: %d clear, %d terrain-masked\n", env.world.heightmap ? "procedural heightmap" : "flat", hmin, hmax, hmax - hmin, clear, blocked);
+    }
     printf("tumble check: max|alpha| %.1f deg, max|beta| %.1f deg, ticks with |alpha|>35: %d of %d\n", amax, bmax, tumble, n);
     /* orientation checks through the same transform the renderer uses: nose-up pitch -> nose higher; right roll -> right wing lower */
     Pose p = { v3(0, 0, -3000), qmake(1, 0, 0, 0) };

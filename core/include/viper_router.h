@@ -9,7 +9,8 @@ extern "C" {
 #endif
 enum { VR_TRAFFIC = 0, VR_BVR, VR_WVR, VR_SEAD, VR_CAS, VR_N };
 typedef struct ViperRouter ViperRouter;
-/* dir must contain traffic.bin bvr.bin wvr.bin sead.bin cas.bin (train/export_c99.py). n_slots = independent pilots (envs x agents). */
+/* dir contains traffic.bin bvr.bin wvr.bin sead.bin cas.bin; optional gate.vgt adds learned soft-logit mixing.
+   n_slots = independent pilots (envs x agents). */
 ViperRouter* viper_router_load(const char* dir, int n_slots);
 void viper_router_free(ViperRouter* r);
 const char* viper_router_name(int specialist);

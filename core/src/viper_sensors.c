@@ -56,7 +56,7 @@ int viper_radar_sees(const ViperEnv* e, int jet, Vec3 tp, Vec3 tv, float rcs) {
     if (fabsf(atan2f(b.y, b.x)) > RADAR_FOV || fabsf(atan2f(-b.z, b.x)) > RADAR_FOV) return 0;
     Vec3 vr = v3sub(tv, j->rb.vel);
     float closure = -v3dot(rel, vr) / r;
-    if (fabsf(closure) < NOTCH_MS && -tp.z < 3000.0f + e->world.ground_elev) return 0;   /* Doppler notch vs ground clutter */
+    if (fabsf(closure) < NOTCH_MS && -tp.z - viper_ground_height(&e->world, tp.x, tp.y) < 3000.0f) return 0;   /* Doppler notch vs terrain clutter */
     return viper_los_clear(&e->world, j->rb.pos, tp);
 }
 

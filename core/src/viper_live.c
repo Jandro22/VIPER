@@ -8,8 +8,8 @@
 #include "viper_sim.h"
 #include "viper_live.h"
 
-void viper_preset_realistic(ViperPhysicsPreset* p) { p->max_g = 9.0f; p->thrust_mult = 1.0f; p->drag_mult = 1.0f; p->ammo_mult = 1.0f; }
-void viper_preset_arcade(ViperPhysicsPreset* p) { p->max_g = 12.0f; p->thrust_mult = 1.35f; p->drag_mult = 0.75f; p->ammo_mult = 3.0f; }
+void viper_preset_realistic(ViperPhysicsPreset* p) { p->max_g = 9.0f; p->thrust_mult = 1.0f; p->drag_mult = 1.0f; p->ammo_mult = 1.0f; p->density_mult = 1.0f; }
+void viper_preset_arcade(ViperPhysicsPreset* p) { p->max_g = 12.0f; p->thrust_mult = 1.35f; p->drag_mult = 0.75f; p->ammo_mult = 3.0f; p->density_mult = 1.0f; }
 
 void viper_live_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int curriculum, int arcade) {
     viper_env_init(e, seed, n_agents, scenario, curriculum);
