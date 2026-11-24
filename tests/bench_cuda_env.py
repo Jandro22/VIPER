@@ -5,7 +5,7 @@ import numpy as np, torch
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "bindings", "puffer"))
 from viper_puffer import ACT_BINS, OBS_DIM, PRIV_DIM, SCENARIOS
-dll = ctypes.CDLL(os.path.join(ROOT, "bindings", "cuda", "viper_cuda_env.dll"))
+dll = ctypes.CDLL(os.environ.get("VIPER_CUDA_DLL", os.path.join(ROOT, "bindings", "cuda", "viper_cuda_env.dll")))
 SZ = dll.viper_cuda_env_sizeof()
 dll.viper_cuda_env_init_host.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 dll.viper_cuda_env_bind.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 7

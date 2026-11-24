@@ -41,6 +41,10 @@ def main():
     ap.add_argument("--mlp-net", action="store_true", help="reactive net without the GRU (flat [T,B] updates)")
     ap.add_argument("--no-graph", action="store_true")
     ap.add_argument("--ai-hz", type=int, default=10, choices=[5, 10], help="decision rate (5 = 20 physics ticks per decision)")
+    ap.add_argument("--epochs", type=int, default=None)
+    ap.add_argument("--minibatches", type=int, default=None)
+    ap.add_argument("--kl-frac", type=float, default=0.25, help="fraction of envs per iteration on which the KL anchor is evaluated (1 = all)")
+    ap.add_argument("--no-compact", action="store_true", help="disable the compact entity path in updates")
     ap.add_argument("--update-graph", action="store_true", help="capture the minibatch update + Adam step in a 2nd CUDA graph (reactive --mlp-net only; no target_kl / lr decay)")
     ap.add_argument("--kl-refresh-iters", type=int, default=0, help="move the KL anchor to the current policy every N iterations when the rolling win rate improved")
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
@@ -71,7 +75,7 @@ def main():
     sl = (lambda x: torch.sign(x) * torch.log1p(x.abs())) if vsym else (lambda x: x)
     se = (lambda x: torch.sign(x) * torch.expm1(x.abs())) if vsym else (lambda x: x)
     clip, ent_c, vf_c = float(c.get("clip", 0.2)), float(c.get("ent_coef", 0.0005)), float(c.get("vf_coef", 0.5))
-    epochs, n_mb = int(c.get("epochs", 2)), int(c.get("minibatches", 2))
+    epochs, n_mb = a.epochs or int(c.get("epochs", 2)), a.minibatches or int(c.get("minibatches", 2))
     bc0, bc_iters, bc_floor = float(c.get("bc_coef", 0.0)), int(c.get("bc_decay_iters", 1000)), float(c.get("bc_floor", 0.0))
     target_kl = float(c.get("target_kl", 0.0))
     warm = a.critic_warmup_iters if a.critic_warmup_iters is not None else int(c.get("critic_warmup_iters", 10))
@@ -99,10 +103,10 @@ def main():
     term_b = torch.zeros(T, N, **f32); trunc_b = torch.zeros(T, N, **f32); val_b = torch.zeros(T, N, **f32)
     priv_b = torch.zeros(T, N, 16, **f32); fobs_b = torch.zeros(T, N, 289, **f32); fpriv_b = torch.zeros(T, N, 16, **f32)
     hpost_b = torch.zeros(T, N, H, **f32); dprev_b = torch.zeros(T, N, **f32)
-    hS = net.initial_state(N, dev); dpS = torch.zeros(N, **f32); idx = torch.zeros(1, dtype=torch.long, device=dev)
+    hS = net.initial_state(N, dev); dpS = torch.zeros(N, **f32); idx = torch.zeros(1, dtype=torch.long, device=dev); ct = [0]
 
     def put(buf, x):
-        buf.index_copy_(0, idx, x.unsqueeze(0).to(buf.dtype))
+        buf[ct[0]].copy_(x.to(buf.dtype))          # plain slice copy (t is a Python constant inside the captured whole-rollout graph)
 
     def rollout_step():                      # fixed shapes, no host syncs -> CUDA-graph capturable
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -128,25 +132,43 @@ def main():
             put(rew_b, env.rew); put(term_b, env.term.float()); put(trunc_b, env.trunc.float())
             put(fobs_b, env.fobs); put(fpriv_b, env.fpriv); put(hpost_b, hS)
             dpS.copy_(((env.term | env.trunc) > 0).float()); put(done_b, dpS)
-            idx.add_(1)
 
-    graph = None
+    def rollout_all():
+        for t_ in range(T):
+            ct[0] = t_
+            rollout_step()
+
     net.eval()
-    if not a.no_graph and not use_teacher:
-        try:
-            s = torch.cuda.Stream()
-            s.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(s):
-                for _ in range(3): rollout_step()
-            torch.cuda.current_stream().wait_stream(s); torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                rollout_step()
-            print("rollout step captured in a CUDA graph", flush=True)
-        except Exception as e:                    # fall back cleanly, say why
-            graph = None
-            print("CUDA-graph capture failed, using eager rollout:", repr(e)[:300], flush=True)
+    kc = {"cap": 16}                           # entity-slot cap: slots are priority-sorted with valid ones first -> slicing is exact when cap >= max valid
 
+    def set_cap(c_):
+        kc["cap"] = c_
+        for m_ in (net, net_h if league else None, anchor):
+            if m_ is not None: m_.enc.kcap = None if c_ >= 16 else c_
+
+    def build_graph():
+        if a.no_graph or use_teacher: return None
+        try:
+            s_ = torch.cuda.Stream()
+            s_.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s_):
+                for _ in range(2): rollout_all()
+            torch.cuda.current_stream().wait_stream(s_); torch.cuda.synchronize()
+            g_ = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_):
+                rollout_all()
+            return g_
+        except Exception as e:                    # fall back cleanly, say why
+            print("CUDA-graph capture failed, using eager rollout:", repr(e)[:300], flush=True)
+            return None
+
+    graph = build_graph()
+    if graph is not None: print("rollout step captured in a CUDA graph", flush=True)
+    prof = {}
+    pending_cap = None
+    env.act.zero_(); torch.cuda.synchronize(); _t = time.time()
+    for _ in range(T): env.step()
+    torch.cuda.synchronize(); prof['env'] = (time.time() - _t) * 1000.0
     steps, it = 0, 0
     best_rate, cur_rate = 0.0, 0.0
     t_start = time.time(); last = env.log(); hist = []
@@ -154,26 +176,50 @@ def main():
           f"scenario={c.get('scenario')} level={level}", flush=True)
 
     while steps < total and (time.time() - t_start) / 60 < a.minutes:
+        for m_ in (net, anchor):
+            if m_ is not None: m_.enc.compact = False; m_.enc.kcap = None if kc['cap'] >= 16 else kc['cap']
+        if pending_cap is not None:
+            set_cap(pending_cap); pending_cap = None; idx.zero_(); graph = build_graph()
+            if a.update_graph: ug['graph'] = None
         net.eval(); h0 = hS.clone(); idx.zero_()
         torch.cuda.synchronize(); t_r = time.time()
-        for t in range(T):
-            if graph is not None: graph.replay()
-            else:
+        if graph is not None: graph.replay()                                   # the whole T-step rollout is ONE graph launch
+        else:
+            for t in range(T):
+                ct[0] = t
                 if use_teacher and (it < bc_iters or bc_floor > 0): teach_b[t] = env.teacher_actions().long()
                 rollout_step()
+        torch.cuda.synchronize(); t_roll = time.time() - t_r                       # graph replay (env + policy inference + buffer writes) only
+        t_p = time.time()
+        for m_ in (net, anchor):                                                    # post-rollout passes use the exact compact entity path
+            if m_ is not None: m_.enc.kcap = None; m_.enc.compact = not a.no_compact
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
             nv = se(net.value(net.step(env.obs, hS * (1 - dpS).unsqueeze(-1))[1], env.privileged()).float())
-            tmask = trunc_b > 0
             trunc_val = torch.zeros(T, N, device=dev)
-            fh = net.step(fobs_b.view(-1, 289), hpost_b.view(-1, H))[1]          # all rows (fixed shape, no host sync)
-            tv = se(net.value(fh, fpriv_b.view(-1, 16)).float()).view(T, N)
-            trunc_val = torch.where(tmask, tv, trunc_val)
-            ref_lp = None
+            ti = (trunc_b > 0).nonzero(as_tuple=True)                               # only truncated rows need a bootstrap value (~1%)
+            if ti[0].numel() > 0:
+                fh = net.step(fobs_b[ti], hpost_b[ti])[1]
+                trunc_val[ti] = se(net.value(fh, fpriv_b[ti]).float())
+            ref_lp = None; ref_mask = None
             if anchor is not None and warm <= it + 1:
-                ref_lp = torch.cat([padded_logp(anchor.unroll(obs_b[:, m], h0[m], dprev_b[:, m], None)[0].float())
-                                    for m in torch.arange(N, device=dev).chunk(2)], dim=1)   # once per rollout
-        torch.cuda.synchronize(); t_roll = time.time() - t_r
+                if a.kl_frac >= 1.0 or a.update_graph:
+                    ref_lp = torch.cat([padded_logp(anchor.unroll(obs_b[:, m], h0[m], dprev_b[:, m], None)[0].float())
+                                        for m in torch.arange(N, device=dev).chunk(2)], dim=1)   # once per rollout
+                    ref_mask = None
+                else:                                    # KL anchor on a rotating fraction of the envs: same regulariser, a fraction of the anchor forward pass
+                    nk = max(1, int(N * a.kl_frac)); o0 = (it * nk) % N; o0 = min(o0, N - nk)
+                    ref_lp = torch.zeros(T, N, 7, 11, device=dev); ref_mask = torch.zeros(N, device=dev)
+                    sl_ = slice(o0, o0 + nk)
+                    ref_lp[:, sl_] = padded_logp(anchor.unroll(obs_b[:, sl_], h0[sl_], dprev_b[:, sl_], None)[0].float()); ref_mask[sl_] = 1.0
+        torch.cuda.synchronize(); t_post = time.time() - t_p
+        cap_used = kc['cap']
+        _cnt = (obs_b[:, :, 65::14] > 0.5).sum(-1); kmax = int(_cnt.max().item())
+        want = min(16, max(4, kmax + 3))
+        if want > kc['cap'] or want < kc['cap'] - 2: pending_cap = want          # applied at the top of the next iteration (buffers are rewritten then)
+        for m_ in (net, anchor):                                      # updates use the exact compact entity path (valid slots only)
+            if m_ is not None: m_.enc.kcap = None; m_.enc.compact = not a.no_compact
 
+        torch.cuda.synchronize(); t_g = time.time()
         adv = torch.zeros(T, N, device=dev); last_a = torch.zeros(N, device=dev)
         for t in reversed(range(T)):
             nxt = nv if t == T - 1 else val_b[t + 1]
@@ -182,6 +228,7 @@ def main():
             last_a = delta + gamma * lam * (1 - done_b[t]) * last_a
             adv[t] = last_a
         ret = adv + val_b
+        torch.cuda.synchronize(); t_gae = time.time() - t_g
 
         t_u = time.time(); net.train()
         if total < 1e9:
@@ -247,7 +294,11 @@ def main():
                         if bc_coef > 0: loss = loss + bc_coef * bc_loss(logits, teach_b[:, mb])
                         if ref_lp is not None:
                             cp_ = padded_logp(logits.float()); rp = ref_lp[:, mb]
-                            loss = loss + kl_coef * (rp.exp() * (rp - cp_)).sum(-1).sum(-1).mean()
+                            kl_t = (rp.exp() * (rp - cp_)).sum(-1).sum(-1)
+                            if ref_mask is None: loss = loss + kl_coef * kl_t.mean()
+                            else:
+                                mk = ref_mask[mb].unsqueeze(0)
+                                loss = loss + kl_coef * (kl_t * mk).sum() / (mk.sum() * kl_t.shape[0]).clamp(min=1.0)
                     else:
                         loss = vf_c * vl
                 opt.zero_grad(set_to_none=True); loss.backward()
@@ -266,9 +317,13 @@ def main():
             cur = env.log(); dE, dS = cur[0] - last[0], cur[1] - last[1]; last = cur
             hist.append((dE, dS)); hist = hist[-6:]
             te, ts = sum(x[0] for x in hist), sum(x[1] for x in hist); rate = ts / max(1, te); cur_rate = rate
+            torch.cuda.synchronize(); _t = time.time()
+            for _ in range(T): env.step()          # profile only: env cost under the current (maneuvering) states
+            torch.cuda.synchronize(); prof['env'] = (time.time() - _t) * 1000.0
+            tot = t_roll + t_post + t_gae + t_upd
             print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ent {ent.mean().item():.2f} "
-                  f"rollout_ms {t_roll*1000:.0f} update_ms {t_upd*1000:.0f} end2end {N*T/(t_roll+t_upd)/1000:.0f}k SPS "
-                  f"[{(time.time()-t_start)/60:.1f} min]", flush=True)
+                  f"env_ms {prof.get('env', 0):.0f} rollout_infer_ms {max(0.0, t_roll*1000 - prof.get('env', 0)):.0f} (rollout total {t_roll*1000:.0f}) post_ms {t_post*1000:.0f} gae_ms {t_gae*1000:.0f} "
+                  f"update_ms {t_upd*1000:.0f} total_ms {tot*1000:.0f} sps {N*T/tot/1000:.0f}k [{(time.time()-t_start)/60:.1f} min]", flush=True)
             if te >= min_eps and rate >= up and level < max_level:
                 level += 1; env.set_curriculum(level); hist = []; print(f"  >>> curriculum -> level {level}", flush=True)
     torch.save({"model": net.state_dict(), "steps": steps, "level": level}, out)

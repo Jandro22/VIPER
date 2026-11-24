@@ -12,6 +12,7 @@ import numpy as np
 from torch.nn.utils.rnn import pack_sequence, pad_packed_sequence
 
 OBS_DIM = 289
+UNROLL_LOOP = True
 OWN_DIM = 49
 INTENT_DIM = 16
 HEAD_DIM = OWN_DIM + INTENT_DIM          # 65
@@ -30,11 +31,26 @@ class EntityEncoder(nn.Module):
     def __init__(self, d=64, ctx=128):
         super().__init__()
         self.d, self.ctx = d, ctx
+        self.compact = False      # exact compact path for training updates: only the valid slots are pushed through the entity MLP (dynamic shapes, 1 host sync)
+        self.kcap = None          # slots are priority-sorted with the valid ones first: processing only slots[:kcap] is exact when kcap >= max valid
         self.mlp = nn.Sequential(nn.Linear(SLOT_DIM, d), nn.SiLU(), nn.Linear(d, d), nn.SiLU())
         self.gate = nn.Linear(HEAD_DIM, d)               # ownship-conditioned gate on entity features
         self.out = nn.Sequential(nn.Linear(2 * d, ctx), nn.SiLU())
 
+    def _forward_compact(self, head, slots):
+        valid = slots[..., 0] > 0.5                                    # [B,16]
+        b_idx, s_idx = valid.nonzero(as_tuple=True)                    # [M]  (host sync)
+        B = head.shape[0]
+        g = torch.sigmoid(self.gate(head))                             # [B,d] ownship-conditioned gate, once per sample
+        e = self.mlp(slots[b_idx, s_idx]) * g[b_idx]                   # [M,d]
+        cnt = valid.sum(1).clamp(min=1).unsqueeze(-1).to(e.dtype)
+        mean = torch.zeros(B, e.shape[-1], dtype=e.dtype, device=e.device).index_add_(0, b_idx, e) / cnt
+        mx = torch.zeros(B, e.shape[-1], dtype=e.dtype, device=e.device).scatter_reduce(0, b_idx.unsqueeze(-1).expand(-1, e.shape[-1]), e, reduce="amax", include_self=False)
+        return self.out(torch.cat([mean, mx], dim=-1))
+
     def forward(self, head, slots):
+        if self.compact: return self._forward_compact(head, slots)
+        if self.kcap is not None: slots = slots[:, :self.kcap]
         valid = (slots[..., 0] > 0.5).unsqueeze(-1)                    # [B,16,1]
         e = self.mlp(slots) * torch.sigmoid(self.gate(head)).unsqueeze(1)
         vf = valid.to(e.dtype)
@@ -120,6 +136,14 @@ class ViperNet(nn.Module):
         vectorised numpy - no per-segment Python loop)."""
         T, B = obs.shape[:2]
         z = self.features(obs)                                       # [T,B,256]
+        if self.use_gru and T <= 16 and UNROLL_LOOP:                 # short horizons: a plain GRUCell loop (no host sync, no segment indexing) is exact and faster
+            h = h0; outs = []
+            for t in range(T):
+                h = self.gru(z[t], h * (1.0 - done_prev[t]).unsqueeze(-1).to(z.dtype))
+                outs.append(h)
+            H = torch.stack(outs); logits = self.actor(H); Hc = H.detach() if detach_value else H
+            pv = self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))
+            return logits, self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1), H[-1]
         if not self.use_gru:
             H = self.head_proj(z)
             logits = self.actor(H)
