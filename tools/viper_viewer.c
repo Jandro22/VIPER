@@ -32,11 +32,11 @@ static const char* TERRAIN_VS =
     "in vec3 vertexPosition;\n"
     "in vec3 vertexNormal;\n"
     "uniform mat4 mvp;\n"
-    "uniform mat4 matModel;\n"
+    ""
     "out vec3 worldPos;\n"
     "out vec3 worldNormal;\n"
-    "void main(){ vec4 p=matModel*vec4(vertexPosition,1.0); worldPos=p.xyz;"
-    " worldNormal=normalize(mat3(matModel)*vertexNormal); gl_Position=mvp*vec4(vertexPosition,1.0); }\n";
+    "void main(){ worldPos=vertexPosition;"
+    " worldNormal=normalize(vertexNormal); gl_Position=mvp*vec4(vertexPosition,1.0); }\n";
 
 static const char* TERRAIN_FS =
     "#version 330\n"
@@ -63,7 +63,7 @@ static const char* TERRAIN_FS =
     " float minorLine=1.0-smoothstep(0.0,w,minorD);"
     " float majorD=abs(fract(h1000+0.5)-0.5), majorLine=1.0-smoothstep(0.0,max(fwidth(h1000)*1.5,0.006),majorD);"
     " lit=mix(lit,vec3(0.12,0.16,0.15),minorLine*0.28); lit=mix(lit,vec3(0.08,0.12,0.12),majorLine*0.64); }\n"
-    " float d=distance(worldPos,uCameraPos); float fog=1.0-exp(-max(d-7500.0,0.0)*0.00019);\n"
+    " float d=distance(worldPos,uCameraPos); float fog=smoothstep(20000.0,80000.0,d);\n"
     " finalColor=vec4(mix(lit,uFogColor,clamp(fog,0.0,0.985)),1.0);\n"
     "}\n";
 
@@ -180,7 +180,10 @@ static Color mix_color(Color a, Color b, float t) {
 static void renderer_init(void) {
     terrain_shader=LoadShaderFromMemory(TERRAIN_VS,TERRAIN_FS);
     unit_shader=LoadShaderFromMemory(UNIT_VS,UNIT_FS);
-    terrain_material=LoadMaterialDefault(); terrain_material.shader=terrain_shader;
+    terrain_material=LoadMaterialDefault();
+    if (IsShaderValid(terrain_shader)) terrain_material.shader=terrain_shader;
+    else fprintf(stderr,"ERROR: terrain shader invalid; using default shader\n");
+    if (!IsShaderValid(unit_shader)) fprintf(stderr,"ERROR: unit shader invalid; using default shader\n");
     terrain_material.maps[MATERIAL_MAP_DIFFUSE].color=WHITE;
     terrain_camera_loc=GetShaderLocation(terrain_shader,"uCameraPos");
     terrain_sun_loc=GetShaderLocation(terrain_shader,"uSunDir");
@@ -207,34 +210,12 @@ static void renderer_init(void) {
 static void renderer_unload(void) {
     UnloadMesh(terrain_mesh); UnloadMaterial(terrain_material);
     /* UnloadMaterial releases terrain_shader in this raylib build. */
-    UnloadShader(unit_shader);
+    if (IsShaderValid(unit_shader)) UnloadShader(unit_shader);
 }
 
 static Vector3 viewer_sun_dir(void) {
     Vector3 s={-0.38f,0.42f,-0.78f}; float n=sqrtf(s.x*s.x+s.y*s.y+s.z*s.z)+1.0e-8f;
     return (Vector3){s.x/n,s.y/n,s.z/n};
-}
-
-static void draw_sky(Vector3 camera) {
-    const int rings=24, slices=64; const float rad=40000.0f;
-    rlSetTexture(rlGetTextureIdDefault()); rlBegin(RL_TRIANGLES);
-    for(int i=0;i<rings;i++) for(int j=0;j<slices;j++) {
-        float p0=-0.5f*PI_F+PI_F*(float)i/(float)rings, p1=-0.5f*PI_F+PI_F*(float)(i+1)/(float)rings;
-        float t0=2.0f*PI_F*(float)j/(float)slices, t1=2.0f*PI_F*(float)(j+1)/(float)slices;
-        float cp0=cosf(p0), cp1=cosf(p1);
-        Vector3 a={cp0*cosf(t0),sinf(p0),cp0*sinf(t0)}, b={cp1*cosf(t0),sinf(p1),cp1*sinf(t0)};
-        Vector3 c={cp0*cosf(t1),sinf(p0),cp0*sinf(t1)}, d={cp1*cosf(t1),sinf(p1),cp1*sinf(t1)};
-        Vector3 v[6]={a,c,b,c,d,b};
-        for(int k=0;k<6;k++) {
-            float y=v[k].y, h=fmaxf(0.0f,fminf(1.0f,(y+0.08f)/0.78f)); h=h*h*(3.0f-2.0f*h);
-            Color col=mix_color((Color){150,190,220,255},(Color){18,42,91,255},h);
-            rlColor4ub(col.r,col.g,col.b,255); rlVertex3f(camera.x+v[k].x*rad,camera.y+v[k].y*rad,camera.z+v[k].z*rad);
-        }
-    }
-    rlEnd(); rlSetTexture(0);
-    Vector3 sun=viewer_sun_dir();
-    Vector3 p={camera.x+sun.x*33000.0f,camera.y+sun.y*33000.0f,camera.z+sun.z*33000.0f};
-    DrawSphere(p,420.0f,(Color){255,232,185,255});
 }
 
 /* low-poly F-16 in body coordinates (m); s = visual scale */
@@ -624,16 +605,25 @@ int main(int argc, char** argv) {
         cam.fovy = cam_mode == 3 ? 50.0f : 60.0f;
 
         BeginDrawing();
-        DrawRectangleGradientV(0,0,GetScreenWidth(),GetScreenHeight(),(Color){18,42,91,255},(Color){150,190,220,255});
+        ClearBackground((Color){150,190,220,255});
+        Vector3 view=Vector3Normalize(Vector3Subtract(cam.target,cam.position));
+        int horizon=(int)(GetScreenHeight()*(0.5f+view.y));
+        horizon=horizon<1?1:(horizon>GetScreenHeight()?GetScreenHeight():horizon);
+        DrawRectangleGradientV(0,0,GetScreenWidth(),horizon,(Color){18,42,91,255},(Color){150,190,220,255});
+        rlSetClipPlanes(2.0, 120000.0);
         BeginMode3D(cam);
-        rlSetClipPlanes(2.0, 450000.0);
         rlDisableBackfaceCulling();
-        draw_sky(cam.position);
         draw_terrain(bp.pos,cam.position);
         Vector3 sun=viewer_sun_dir(); float cpos[3]={cam.position.x,cam.position.y,cam.position.z}, sdir[3]={sun.x,sun.y,sun.z};
         SetShaderValue(unit_shader,unit_camera_loc,cpos,SHADER_UNIFORM_VEC3);
         SetShaderValue(unit_shader,unit_sun_loc,sdir,SHADER_UNIFORM_VEC3);
-        BeginShaderMode(unit_shader); draw_world(f,overlay,vis_scale,cam.position); EndShaderMode();
+        rlDrawRenderBatchActive();
+        if (IsShaderValid(unit_shader)) BeginShaderMode(unit_shader);
+        rlDrawRenderBatchActive();
+        draw_world(f,overlay,vis_scale,cam.position);
+        rlDrawRenderBatchActive();
+        if (IsShaderValid(unit_shader)) EndShaderMode();
+        rlDrawRenderBatchActive();
         rlEnableBackfaceCulling();
         EndMode3D();
         if (record) {
