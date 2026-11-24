@@ -16,6 +16,7 @@
 #include "viper_env.h"
 #include "viper_math.h"
 #include "viper_nn.h"
+#include "viper_router.h"
 #include "viper_sim.h"
 
 #define PI_F 3.14159265f
@@ -34,6 +35,8 @@ static float obs_buf[4 * VIPER_OBS_DIM], fobs_buf[4 * VIPER_OBS_DIM], fpriv_buf[
 static int32_t act_buf[4 * VIPER_ACT_BRANCHES];
 static unsigned char term_buf[4], trunc_buf[4];
 static ViperNN* nn;
+static ViperRouter* router;
+static int router_spec = -1;
 static float hstate[VNN_MAX_H];
 static int32_t last_act[VIPER_ACT_BRANCHES];
 static int use_nn = 1, scen_idx = 1, level = 2;
@@ -60,6 +63,7 @@ static void sim_reset(void) {
     env.tick = 0;
     viper_env_write_obs(&env);
     memset(hstate, 0, sizeof(hstate));
+    if (router) viper_router_reset(router, 0);
     clear_trails();
     for (int i = 0; i < VIPER_MAX_JETS; i++) { prev_j[i].pos = env.jets[i].rb.pos; prev_j[i].q = env.jets[i].rb.q; }
     for (int i = 0; i < VIPER_MAX_MISSILES; i++) { prev_m[i].pos = env.missiles[i].pos; prev_m[i].q = qmake(1, 0, 0, 0); }
@@ -74,7 +78,8 @@ static void snapshot_prev(void) {
 
 static void sim_tick(void) {
     snapshot_prev();
-    if (use_nn && nn) viper_nn_step(nn, env.observations, hstate, NULL, act_buf);
+    if (use_nn && router) router_spec = viper_router_step(router, 0, &env, 0, env.observations, act_buf);
+    else if (use_nn && nn) viper_nn_step(nn, env.observations, hstate, NULL, act_buf);
     else viper_autopilot_action(&env, 0, act_buf);
     memcpy(last_act, act_buf, sizeof(last_act));
     viper_env_step(&env);
@@ -208,7 +213,7 @@ static void draw_hud(int paused, int speed_i, int cam_mode, int overlay) {
     #define LINE(...) do { snprintf(b, sizeof b, __VA_ARGS__); DrawText(b, x, y, fs, RAYWHITE); y += fs + 3; } while (0)
     DrawRectangle(0, 0, 460, 470, (Color){ 0, 0, 0, 140 });
     LINE("%s  L%d  tick %u  t=%.1fs  %s%s", SCEN_NAMES[scen_idx], level, env.tick, env.time_s, paused ? "[PAUSED] " : "", SPEEDS[speed_i] == 1.0f ? "1x" : TextFormat("%.2gx", SPEEDS[speed_i]));
-    LINE("Pilot: %s", use_nn && nn ? "C99 NEURAL NET" : "SCRIPTED TEACHER");
+    LINE("Pilot: %s", use_nn && router ? TextFormat("C99 ROUTER -> %s", viper_router_name(router_spec)) : (use_nn && nn ? "C99 NEURAL NET" : "SCRIPTED TEACHER"));
     LINE("Episodes %d  wins %d  (%.0f%%)", episodes, successes, episodes ? 100.0f * successes / episodes : 0.0f);
     y += 6;
     LINE("V %.0f m/s  M%.2f   AGL %.0f m  ALT %.0f m", j->V, j->mach, j->agl, -j->rb.pos.z);
@@ -263,7 +268,7 @@ static void auto_camera(Camera3D* cam, Pose bp, float dt, float* vis_scale) {
 static void draw_record_overlay(void) {
     const JetState* j = &env.jets[0]; int W = GetScreenWidth(), H = GetScreenHeight(); char b[240];
     DrawRectangle(0, 0, W, 62, (Color){ 0, 0, 0, 150 });
-    DrawText(TextFormat("VIPER - %s  (level %d)   pilot: %s   t=%.0fs", SCEN_NAMES[scen_idx], level, use_nn ? "C99 neural net (91k params, 10 Hz)" : "scripted teacher", env.time_s), 10, 6, 20, RAYWHITE);
+    DrawText(TextFormat("VIPER - %s  (level %d)   pilot: %s   t=%.0fs", SCEN_NAMES[scen_idx], level, use_nn ? (router ? TextFormat("C99 router (%s specialist)", viper_router_name(router_spec)) : "C99 neural net (91k params, 10 Hz)") : "scripted teacher", env.time_s), 10, 6, 20, RAYWHITE);
     DrawText(SCEN_DESC[scen_idx], 10, 34, 15, (Color){ 220, 230, 255, 255 });
     int r = rwr_max();
     snprintf(b, sizeof b, "V %.0f m/s  M%.2f  AGL %.0f m  AoA %.1f  Nz %.1f G  fuel %.0f  AMRAAM %d AIM9 %d HARM %d BOMB %d", j->V, j->mach, j->agl, j->alpha / DEG2RAD, j->nz, j->fuel_kg, j->n_amraam, j->n_aim9, j->n_harm, j->n_bomb);
@@ -314,7 +319,7 @@ static int smoke_test(int ticks) {
 }
 
 int main(int argc, char** argv) {
-    const char* weights = "train/checkpoints/c99/unified_gpu_v6.bin"; int smoke = 0, record = 0, rfps = 20, rw = 960, rh = 540, rframes = 400; float rspeed = 3.0f; const char* rout = "clip.mp4";
+    const char* weights = "train/checkpoints/c99/unified_gpu_v6.bin"; int smoke = 0, record = 0, rfps = 20, rw = 960, rh = 540, rframes = 400; float rspeed = 3.0f; const char* rout = "clip.mp4"; const char* router_dir = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
         else if (!strcmp(argv[i], "--scenario") && i + 1 < argc) scen_idx = arg_scen(argv[++i]);
@@ -322,6 +327,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--teacher")) use_nn = 0;
+        else if (!strcmp(argv[i], "--router") && i + 1 < argc) router_dir = argv[++i];
         else if (!strcmp(argv[i], "--record") && i + 1 < argc) { record = 1; rout = argv[++i]; }
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) rframes = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) rfps = atoi(argv[++i]);
@@ -329,8 +335,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--size") && i + 2 < argc) { rw = atoi(argv[++i]); rh = atoi(argv[++i]); }
     }
     nn = viper_nn_load(weights);
-    if (!nn) { fprintf(stderr, "could not load weights '%s' (export with train/export_c99.py)\n", weights); if (smoke) return 2; use_nn = 0; }
+    if (!nn && !router_dir) { fprintf(stderr, "could not load weights '%s' (export with train/export_c99.py)\n", weights); if (smoke) return 2; use_nn = 0; }
     else printf("loaded %s (hidden %d)\n", weights, viper_nn_hidden(nn));
+    if (router_dir) { router = viper_router_load(router_dir, 1); if (!router) { fprintf(stderr, "could not load router from %s\n", router_dir); return 2; } printf("loaded 5-specialist router from %s\n", router_dir); }
     sim_reset();
     if (smoke) { int bad = smoke_test(smoke); viper_nn_free(nn); return bad ? 1 : 0; }
 

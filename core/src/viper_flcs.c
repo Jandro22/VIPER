@@ -91,7 +91,7 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
         if (j->flcs_cache_age == 0 || j->flcs_cache_age >= 4 || ground != j->flcs_ground_mode) {
             float W = j->mass * VIPER_G0;
             j->flcs_nz_hi = j->qbar * F16_S * viper_aero_cl_at(AOA_SOFT, j->qbar, j->rho) / W;          /* lift available at the SOFT alpha limit */
-            j->flcs_nz_lo = j->qbar * F16_S * viper_aero_cl_at(-8.0f * DEG2RAD, j->qbar, j->rho) / W;
+            j->flcs_nz_lo = j->qbar * F16_S * viper_aero_cl_at(-11.0f * DEG2RAD, j->qbar, j->rho) / W;
             j->flcs_de_trim = trim_elevator(j->alpha, j->qbar, j->rho);
             j->flcs_cache_age = 0;
         }
@@ -110,11 +110,11 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
                 if (alpha_p > 23.0f * DEG2RAD) cap = fminf(cap, 1.0f - 1.0f * vclampf((alpha_p - 23.0f * DEG2RAD) / (2.0f * DEG2RAD), 0.0f, 1.0f));
                 nz_cmd = fminf(nz_cmd, cap);
             }
-            if (alpha_p < -3.0f * DEG2RAD) {
-                float t = vclampf((alpha_p + 9.0f * DEG2RAD) / (6.0f * DEG2RAD), 0.0f, 1.0f);
+            if (alpha_p < -6.0f * DEG2RAD) {          /* inverted level flight needs alpha of about -3..-6 deg at combat speeds: the taper starts below that */
+                float t = vclampf((alpha_p + 12.0f * DEG2RAD) / (6.0f * DEG2RAD), 0.0f, 1.0f);
                 float floor_ = 1.0f + (fminf(nz_cmd, 1.0f) - 1.0f) * t;
                 nz_cmd = fmaxf(nz_cmd, floor_);
-                if (alpha_p < -9.0f * DEG2RAD) nz_cmd = fmaxf(nz_cmd, 1.0f);
+                if (alpha_p < -12.0f * DEG2RAD) nz_cmd = fmaxf(nz_cmd, 1.0f);
             }
         }
         /* command slew limit: a step stick input must not slam the elevator against its stop */
@@ -127,9 +127,9 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
         de = de_trim - (K_NZ * s * err + j->flcs_integ) + K_Q * s * q;
         /* hard backstop deep in the stall region: full nose-down authority, and the integrator is dumped */
         if (j->alpha > AOA_HARD) { de = fmaxf(de, de_trim + 4.0f * (j->alpha - AOA_HARD) + 0.25f); j->flcs_integ *= 0.98f; }
-        if (j->alpha < -0.5f * AOA_HARD) { de = fminf(de, de_trim - 4.0f * (-0.5f * AOA_HARD - j->alpha) - 0.15f); j->flcs_integ *= 0.98f; }
+        if (j->alpha < -0.55f * AOA_HARD) { de = fminf(de, de_trim - 4.0f * (-0.55f * AOA_HARD - j->alpha) - 0.15f); j->flcs_integ *= 0.98f; }
         /* conditional integration (anti-windup): only near the command, only unsaturated, never while the alpha protection is active */
-        int prot = (alpha_p > 17.0f * DEG2RAD) || (alpha_p < -3.0f * DEG2RAD);
+        int prot = (alpha_p > 17.0f * DEG2RAD) || (alpha_p < -6.0f * DEG2RAD);
         if (fabsf(err) < 1.5f && fabsf(de) < F16_DE_MAX && !prot)
             j->flcs_integ += KI_NZ * s * err * dt;
     } else {

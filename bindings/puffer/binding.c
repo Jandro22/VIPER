@@ -16,6 +16,7 @@
 #include "viper_env.h"
 #include "viper_lookahead.h"
 #include "viper_nn.h"
+#include "viper_router.h"
 #include "viper_acmi.h"
 #include "viper_sim.h"
 
@@ -462,6 +463,25 @@ static PyObject* py_set_substeps(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+
+static void router_destructor(PyObject* cap) { viper_router_free((ViperRouter*)PyCapsule_GetPointer(cap, "viper.router")); }
+static PyObject* py_router_load(PyObject* self, PyObject* args) {
+    const char* dir; int n; if (!PyArg_ParseTuple(args, "si", &dir, &n)) return 0;
+    ViperRouter* r = viper_router_load(dir, n); if (!r) { PyErr_SetString(PyExc_IOError, "viper_router_load failed"); return 0; }
+    return PyCapsule_New(r, "viper.router", router_destructor);
+}
+/* router_step(handle, router, act_out int32[n,7], used_out uint8[n]) : agent 0 of every env, slot = env index */
+static PyObject* py_router_step(PyObject* self, PyObject* args) {
+    PyObject *cap, *rc; Py_buffer ab, ub; if (!PyArg_ParseTuple(args, "OOw*w*", &cap, &rc, &ab, &ub)) return 0;
+    Vec* v = get_vec(cap); ViperRouter* r = (ViperRouter*)PyCapsule_GetPointer(rc, "viper.router");
+    if (!v || !r) { PyBuffer_Release(&ab); PyBuffer_Release(&ub); return 0; }
+    for (int i = 0; i < v->n_envs; i++) {
+        int used = viper_router_step(r, i, &v->envs[i], 0, v->envs[i].observations, (int32_t*)ab.buf + (size_t)i * VIPER_ACT_BRANCHES);
+        ((unsigned char*)ub.buf)[i] = (unsigned char)used;
+    }
+    PyBuffer_Release(&ab); PyBuffer_Release(&ub); Py_RETURN_NONE;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -493,6 +513,8 @@ static PyMethodDef methods[] = {
     { "nn_load", py_nn_load, METH_VARARGS, "nn_load(path) -> capsule" },
     { "la_action", py_la_action, METH_VARARGS, "la_action(k, step, hold) -> action list or None" },
     { "set_substeps", py_set_substeps, METH_VARARGS, "set_substeps(handle, n): 10 = 10 Hz decisions, 20 = 5 Hz" },
+    { "router_load", py_router_load, METH_VARARGS, "router_load(dir, n_slots) -> capsule" },
+    { "router_step", py_router_step, METH_VARARGS, "router_step(handle, router, act_out, used_out)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }
