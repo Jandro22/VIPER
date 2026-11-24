@@ -12,15 +12,23 @@
 #define RAD2DEG 57.29578f
 
 /* gains */
-#define K_NZ    0.050f   /* rad per G (direct normal-acceleration feedback) */
+#define K_NZ    0.035f   /* rad per G (direct normal-acceleration feedback) */
 #define KI_NZ   0.020f   /* rad per G per s */
-#define K_Q     0.080f   /* rad per rad/s (q damping, combat mode) */
+#define K_Q     0.220f   /* rad per rad/s (q damping, combat mode: the F-16 pitch axis is unstable, rate feedback must dominate) */
 #define K_QR    0.350f   /* rad per rad/s (rate-command mode, P) */
 #define KI_QR   0.040f   /* rad per rad/s per s */
 #define K_P     0.300f   /* rad per rad/s (roll rate) at reference qbar */
 #define K_BETA  1.000f   /* rudder per rad sideslip; lower low-qbar loop gain avoids approach oscillation */
 #define K_R     0.300f   /* yaw damper */
+#ifndef K_BETA_AIR
+#define K_BETA_AIR -0.30f  /* NASA-table rudder sign: positive deflection yaws the nose LEFT, so feedback gains are negative in this form */
+#endif
+#ifndef K_R_AIR
+#define K_R_AIR -0.80f
+#endif
 #define QREF    24500.0f
+#define AOA_SOFT (23.0f * DEG2RAD)   /* lift ceiling is computed at this alpha */
+#define AOA_HARD (25.0f * DEG2RAD)   /* hard nose-down backstop */
 #ifndef VIPER_CRUISE_STAB
 #define VIPER_CRUISE_STAB 1
 #endif
@@ -77,39 +85,52 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
         float nzmax = fminf(w->preset.max_g, 14.0f);
         float nz_cmd = vclampf(c->pitch, F16_NZ_MIN, nzmax);
         if (gcas) nz_cmd = (cosf(j->roll) > 0.3f) ? fminf(6.0f, nzmax) : 1.0f;     /* Auto-GCAS: pull only once the lift vector is up */
-        /* 100 Hz alpha / q-bar envelope protection (gear-up): lift-limited G ceiling at CL 1.15, and an AoA taper 15 -> 20 deg to 1 G,
-           0 G beyond 22 deg, so the jet cannot be driven into the deep-stall bucket */
-        if (!gcas) {
-            float nz_q = fmaxf(1.0f, j->qbar * F16_S * 1.15f / (j->mass * VIPER_G0));
-            nz_cmd = fminf(nz_cmd, nz_q);
-            float aoa = j->alpha / DEG2RAD;
-            if (aoa > 15.0f) nz_cmd = fminf(nz_cmd, 1.0f + (nz_cmd - 1.0f) * vclampf((20.0f - aoa) / 5.0f, 0.0f, 1.0f));
-            if (aoa > 22.0f) nz_cmd = fminf(nz_cmd, 0.0f);
-        }
-        /* AoA limiter: never command more Nz than the limit alpha can generate */
         /* The AoA/Nz envelope and the tabulated trim elevator vary slowly: refresh them at 25 Hz, not 100 Hz
-           (each refresh costs ~14 tabulated-aero evaluations). */
+           (each refresh costs ~14 tabulated-aero evaluations). They are only used as feed-forward / ceilings; the
+           alpha protection below runs every tick on the measured state. */
         if (j->flcs_cache_age == 0 || j->flcs_cache_age >= 4 || ground != j->flcs_ground_mode) {
             float W = j->mass * VIPER_G0;
-            j->flcs_nz_hi = j->qbar * F16_S * viper_aero_cl_at(F16_ALPHA_LIM, j->qbar, j->rho) / W;
-            j->flcs_nz_lo = j->qbar * F16_S * viper_aero_cl_at(-12.0f * DEG2RAD, j->qbar, j->rho) / W;
+            j->flcs_nz_hi = j->qbar * F16_S * viper_aero_cl_at(AOA_SOFT, j->qbar, j->rho) / W;          /* lift available at the SOFT alpha limit */
+            j->flcs_nz_lo = j->qbar * F16_S * viper_aero_cl_at(-8.0f * DEG2RAD, j->qbar, j->rho) / W;
             j->flcs_de_trim = trim_elevator(j->alpha, j->qbar, j->rho);
             j->flcs_cache_age = 0;
         }
         j->flcs_cache_age++;
         float nz_hi = j->flcs_nz_hi, nz_lo = j->flcs_nz_lo;
         nz_cmd = vclampf(nz_cmd, fminf(nz_lo, 0.0f), fmaxf(nz_hi, 0.0f));
-        float err = nz_cmd - j->nz;
+        /* predictive alpha protection, symmetric: alpha_p = alpha + tau*q looks ahead of the airframe response, then a smooth
+           proportional pitch-over (positive side 14 -> 22 deg, negative side -4 -> -10 deg); no step discontinuities */
+        float alpha_p = j->alpha + 0.12f * q;
+        if (!gcas) {
+            /* bounded taper (never a large opposing command): positive side the commanded G shrinks to 1 G at alpha_p = 23 deg and to
+               0 G at 25 deg; negative side a negative-G request fades to +1 G between alpha_p = -3 and -9 deg */
+            if (alpha_p > 17.0f * DEG2RAD) {
+                float t = vclampf((23.0f * DEG2RAD - alpha_p) / (6.0f * DEG2RAD), 0.0f, 1.0f);
+                float cap = 1.0f + (nz_cmd - 1.0f) * t;
+                if (alpha_p > 23.0f * DEG2RAD) cap = fminf(cap, 1.0f - 1.0f * vclampf((alpha_p - 23.0f * DEG2RAD) / (2.0f * DEG2RAD), 0.0f, 1.0f));
+                nz_cmd = fminf(nz_cmd, cap);
+            }
+            if (alpha_p < -3.0f * DEG2RAD) {
+                float t = vclampf((alpha_p + 9.0f * DEG2RAD) / (6.0f * DEG2RAD), 0.0f, 1.0f);
+                float floor_ = 1.0f + (fminf(nz_cmd, 1.0f) - 1.0f) * t;
+                nz_cmd = fmaxf(nz_cmd, floor_);
+                if (alpha_p < -9.0f * DEG2RAD) nz_cmd = fmaxf(nz_cmd, 1.0f);
+            }
+        }
+        /* command slew limit: a step stick input must not slam the elevator against its stop */
+        if (j->flcs_nzc == 0.0f) j->flcs_nzc = j->nz;
+        float dn = nz_cmd - j->flcs_nzc, lim = (dn > 0.0f ? 30.0f : 45.0f) * dt;
+        j->flcs_nzc += vclampf(dn, -lim, lim);
+        float nzc = j->flcs_nzc;
+        float err = nzc - j->nz;
         float de_trim = j->flcs_de_trim;
         de = de_trim - (K_NZ * s * err + j->flcs_integ) + K_Q * s * q;
-        /* The measured AoA guard unloads before the high-alpha tables enter
-           their post-stall region; the normal-G loop remains the primary command. */
-        const float alpha_warn = 20.0f * DEG2RAD;
-        if (j->alpha > alpha_warn)
-            de = fmaxf(de, de_trim + 3.0f * (j->alpha - alpha_warn));
-        if (j->alpha > F16_ALPHA_LIM)
-            de = fmaxf(de, F16_DE_MAX);
-        if (fabsf(de) < F16_DE_MAX || (de > 0.0f) == (err > 0.0f))
+        /* hard backstop deep in the stall region: full nose-down authority, and the integrator is dumped */
+        if (j->alpha > AOA_HARD) { de = fmaxf(de, de_trim + 4.0f * (j->alpha - AOA_HARD) + 0.25f); j->flcs_integ *= 0.98f; }
+        if (j->alpha < -0.5f * AOA_HARD) { de = fminf(de, de_trim - 4.0f * (-0.5f * AOA_HARD - j->alpha) - 0.15f); j->flcs_integ *= 0.98f; }
+        /* conditional integration (anti-windup): only near the command, only unsaturated, never while the alpha protection is active */
+        int prot = (alpha_p > 17.0f * DEG2RAD) || (alpha_p < -3.0f * DEG2RAD);
+        if (fabsf(err) < 1.5f && fabsf(de) < F16_DE_MAX && !prot)
             j->flcs_integ += KI_NZ * s * err * dt;
     } else {
         q_cmd = gear_air ? vclampf(2.0f * (c->pitch - j->pitch) - 0.5f * q, -0.07f, 0.07f) : c->pitch;
@@ -139,10 +160,18 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
     if (VIPER_CRUISE_STAB && !gear_air && !j->wow && fabsf(c->roll) < 0.05f && fabsf(j->roll) < 15.0f * DEG2RAD)
         p_cmd = vclampf(-1.2f * j->roll - 0.5f * p, -0.6f, 0.6f);
     if (gcas) p_cmd = vclampf(-2.5f * j->roll - 0.5f * p, -2.0f, 2.0f);
-    if (!ground && !gcas) {   /* high-AoA roll washout: 100% at 15 deg -> 20% at 22 deg */
-        float aoa = j->alpha / DEG2RAD;
-        p_cmd *= 1.0f - 0.8f * vclampf((aoa - 15.0f) / 7.0f, 0.0f, 1.0f);
+    if (!ground && !gcas) {   /* roll-rate cap shrinks smoothly with |alpha| (15 -> 24 deg) and |beta| (6 -> 14 deg) so rolling never feeds a departure */
+        float aoa = fabsf(j->alpha) / DEG2RAD, bet = fabsf(j->beta) / DEG2RAD;
+        p_cmd *= (1.0f - 0.85f * vclampf((aoa - 15.0f) / 9.0f, 0.0f, 1.0f)) * (1.0f - 0.7f * vclampf((bet - 6.0f) / 8.0f, 0.0f, 1.0f));
+        /* G-dependent roll limiter: full 220 dps below 3 G, shrinking to 35% at 8 G+, so a max-pull + max-roll command cannot create inertial coupling */
+        float gl = fmaxf(j->nz, j->flcs_nzc);
+        p_cmd *= 1.0f - 0.65f * vclampf((gl - 3.0f) / 5.0f, 0.0f, 1.0f);
     }
+    if (!ground) {                /* roll-acceleration limit: a full-rate reversal takes ~0.6 s, so bin flips cannot slam the ailerons into overshoot */
+        float dpc = p_cmd - j->flcs_pc, lim = 12.0f * dt;
+        j->flcs_pc += vclampf(dpc, -lim, lim);
+        p_cmd = j->flcs_pc;
+    } else j->flcs_pc = p;
     float sr = vclampf(QREF / vclampf(j->qbar, 6000.0f, 100000.0f), 0.25f, 2.5f);
     /* NASA table delta-a sign produces negative Cl for positive deflection. */
     j->da_cmd = vclampf(-K_P * sr * (p_cmd - p), -F16_DA_MAX, F16_DA_MAX);
@@ -156,7 +185,12 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
     /* The yaw damper and beta coordination remain active in flight with gear
        down; only disable beta coordination while weight-on-wheels. */
     float sy = vclampf(s, 0.25f, 2.0f);
-    if (j->V > 20.0f) dr = K_BETA * j->beta * 0.5f * (j->wow ? 0.0f : 1.0f) * sy - K_R * sy * (r - j->r_wash);
+    if (!ground && j->V > 20.0f) {
+        /* stability-axis roll coordination: a body-axis roll rate p at angle of attack alpha needs yaw rate r = p*tan(alpha) to keep
+           beta at zero; the yaw damper works on the DEVIATION from that, plus sideslip feedback (inertial-coupling / dutch-roll damping) */
+        float r_stab = vclampf(p * tanf(vclampf(j->alpha, -0.45f, 0.45f)), -1.0f, 1.0f);
+        dr = K_BETA_AIR * j->beta * sy - K_R_AIR * sy * (r - r_stab - j->r_wash);
+    } else if (j->V > 20.0f) dr = K_BETA * j->beta * 0.5f * (j->wow ? 0.0f : 1.0f) * sy - K_R * sy * (r - j->r_wash);
     dr += vsatf(rud_pedal) * F16_DR_MAX;
     j->dr_cmd = vclampf(dr, -F16_DR_MAX, F16_DR_MAX);
 

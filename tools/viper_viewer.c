@@ -282,7 +282,19 @@ static int arg_scen(const char* s) { for (int i = 0; i < 6; i++) if (!strcmp(s, 
 
 static int smoke_test(int ticks) {
     int bad = 0;
-    for (int t = 0; t < ticks; t++) sim_tick();
+    float amax = 0, bmax = 0; int tumble = 0, n = 0; static float ring[40][16]; int rcnt = 0, reported = 0;
+    for (int t = 0; t < ticks; t++) {
+        sim_tick(); const JetState* jj = &env.jets[0];
+        float* r = ring[rcnt % 40]; rcnt++;
+        r[0] = (float)t; r[1] = jj->V; r[2] = jj->alpha / DEG2RAD; r[3] = jj->beta / DEG2RAD; r[4] = jj->rb.omega.x / DEG2RAD; r[5] = jj->rb.omega.y / DEG2RAD; r[6] = jj->rb.omega.z / DEG2RAD;
+        r[7] = jj->nz; for (int k = 0; k < 7; k++) r[8 + k] = (float)last_act[k]; r[15] = jj->roll / DEG2RAD;
+        if (!reported && jj->alive && !jj->wow && (fabsf(r[2]) > 30.0f || fabsf(r[3]) > 25.0f)) {
+            reported = 1; printf("FIRST DEPARTURE at tick %d (last 40 ticks; bins = pitch roll thr brk gear wpn cm):\n   tick      V  alpha   beta      p      q      r     nz  bins            bank\n", t);
+            for (int k = 0; k < 40; k += 2) { float* q = ring[(rcnt - 40 + k + 400) % 40]; if (rcnt - 40 + k < 0) continue; printf("%7.0f %6.1f %6.1f %6.1f %6.1f %6.1f %6.1f %6.2f  %2.0f %2.0f %2.0f %2.0f %2.0f %2.0f %2.0f  %6.1f\n", q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]); }
+        }
+        if (0) { }
+         if (jj->alive && !jj->wow) { float a = fabsf(jj->alpha / DEG2RAD), b = fabsf(jj->beta / DEG2RAD); if (a > amax) amax = a; if (b > bmax) bmax = b; if (a > 35.0f) tumble++; n++; } }
+    printf("tumble check: max|alpha| %.1f deg, max|beta| %.1f deg, ticks with |alpha|>35: %d of %d\n", amax, bmax, tumble, n);
     /* orientation checks through the same transform the renderer uses: nose-up pitch -> nose higher; right roll -> right wing lower */
     Pose p = { v3(0, 0, -3000), qmake(1, 0, 0, 0) };
     float c = cosf(0.2f), s = sinf(0.2f); Pose up = p; up.q = qmake(cosf(0.1f), 0, sinf(0.1f) * -1.0f, 0);   /* pitch-up = rotation about -Y(body)... verified below */

@@ -104,6 +104,39 @@ static void test_9g_turn(void) {
     CHECK(fabsf(yaw_acc) > DEG(60.0f), "turns through >60 deg before the alpha envelope limits the maneuver (%.0f deg)", fabsf(yaw_acc) * 57.3f);
 }
 
+
+/* ---------------- 3b. combat maneuver stress suite (departure resistance) ---------------- */
+static void maneuver_cmd(int m, float t, ViperCmd* c) {
+    viper_cmd_neutral(c); c->throttle = 1.0f; c->ab = 1.0f; c->pitch = 1.0f; c->roll = 0.0f;
+    if (t < 0.5f) return;
+    switch (m) {
+    case 0: c->pitch = 6.0f; break;                                              /* +6G pull */
+    case 1: c->pitch = 9.0f; break;                                              /* +9G pull */
+    case 2: c->roll = DEG(220.0f); break;                                        /* +220 dps roll */
+    case 3: c->roll = -DEG(220.0f); break;                                       /* -220 dps roll */
+    case 4: c->pitch = 5.0f; c->roll = DEG(120.0f); break;                       /* combined break turn */
+    case 5: c->pitch = (t < 3.5f) ? 6.0f : (t < 5.0f ? -2.0f : 6.0f); break;     /* full reversal +6 -> -2 -> +6 */
+    }
+}
+static void test_combat_stress(void) {
+    static const char* names[6] = { "+6G pull", "+9G pull", "+220dps roll", "-220dps roll", "+5G&+120dps break", "6G/-2G/6G reversal" };
+    printf("[combat maneuver stress: 10 s open loop, AB100, 240 m/s]\n");
+    const float alts[2] = { 1000.0f, 6000.0f };
+    for (int ai = 0; ai < 2; ai++) for (int m = 0; m < 6; m++) {
+        JetState j; ViperCmd c; viper_jet_spawn_air(&j, 0, 0, alts[ai], 0.0f, 240.0f);
+        float amax = -90, amin = 90, bmax = 0, vmin = 1e9f;
+        for (int i = 0; i < 1000; i++) {
+            maneuver_cmd(m, i * VIPER_PHYS_DT, &c);
+            viper_jet_step(&j, &c, &W, VIPER_PHYS_DT);
+            float a = j.alpha / DEG(1.0f), b = fabsf(j.beta / DEG(1.0f));
+            if (a > amax) amax = a; if (a < amin) amin = a; if (b > bmax) bmax = b; if (j.V < vmin) vmin = j.V;
+            if (j.crashed) break;
+        }
+        int ok = !j.crashed && amax <= 28.0f && amin >= -28.0f && bmax <= 18.0f && vmin > 110.0f;
+        CHECK(ok, "%-20s @%4.0f m: alpha [%.1f..%.1f] |beta| %.1f Vmin %.0f%s", names[m], alts[ai], amin, amax, bmax, vmin, j.crashed ? " CRASHED" : "");
+    }
+}
+
 /* ---------------- 4. takeoff + 5. landing ---------------- */
 typedef struct { float liftoff_x, liftoff_V, max_y; int ok; } TakeoffResult;
 
@@ -304,6 +337,7 @@ int main(int argc, char** argv) {
     test_atmosphere();
     test_trim();
     test_9g_turn();
+    test_combat_stress();
     test_takeoff_and_landing();
     test_crash_detection();
     test_fuzz(fuzz_n);

@@ -123,6 +123,8 @@ typedef VIPER_ALIGN_PRE struct {
     float flcs_integ, r_wash;
     uint8_t flcs_ground_mode, flcs_cache_age;
     float flcs_de_trim, flcs_nz_hi, flcs_nz_lo;   /* slowly varying FLCS schedule, refreshed every few ticks */
+    float flcs_nzc;                               /* rate-limited normal-acceleration command (G) */
+    float flcs_pc;                                /* rate-limited roll-rate command (rad/s) */
     /* derived (refreshed each physics tick) */
     float alpha, beta, V, mach, qbar, nz, rho, cl;
     float roll, pitch, yaw;       /* Euler rad */
