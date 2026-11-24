@@ -1,3 +1,9 @@
+# ROUND 3 (Auto-GCAS + KL-refresh league): exported model is STILL `unified_gpu_v2.pt`
+Changes: (1) roll bins were already nonlinear (ROLL_RATE_BINS {-220,-120,-45,-15,-5,0,5,15,45,120,220}, finer near zero than the proposed table) so no table change. (2) Crash diagnosis: terrain hits were dominant (BVR 18%, WVR 15% of episodes) -> added Auto-GCAS in `core/src/viper_flcs.c` (gear-up, AGL<900 m, descending, time-to-ground<3.5 s -> wings-level + pull to 6G); `tests/test_physics_sanity.c` belly-strike test now uses vz=14 m/s so GCAS does not rescue it. (3) `--kl-refresh-iters` moving KL anchor in `train_gpu_ppo.py`; Stage 2A now runs with `--league` (kl 0.05, lr 6e-5, ent 0.00025).
+Results (CPU C99 env, deterministic, 240 eps): stage2_a2a_v3 BVR 55.4 / WVR 75.4 (was 52.5 / 71.8); distilled unified_gpu_v3: traffic 100/100, BVR 51.7, WVR 71.7, SEAD 87.1, CAS 0, mixed 61.5 -> WORSE on A2A than unified_gpu_v2 (57.1 / 73.8 / 85.8), so v2 stays exported. ONNX parity PASS (1.9e-5, p50 0.10 ms). Replays: `train/replays/{traffic,bvr,wvr,sead,cas,mixed}` (.acmi).
+Gates NOT met: BVR (>=70), WVR (>=75), CAS (>=70; 0%, unsolved: post-release instability). Not run: stage1_v3/cas_v3/sead_v3 fresh retrains and gentle Stage 3 (existing stage1_gpu / sead_gpu already meet traffic/SEAD gates; Stage 3 never beat unified).
+Next ideas: retrain A2A from BC with GCAS in the env for longer (GCAS removes most terrain crashes, not yet trained against); CAS needs a different approach (student instability after release).
+
 # LATEST RESULT: `viper_pilot.onnx` = `unified_gpu_v2.pt` (--fast-net 91k params). Read this first.
 Original CPU C99 env, deterministic, 240 episodes (cross-backend transfer from the GPU-trained policy):
 | mode | result | gate |

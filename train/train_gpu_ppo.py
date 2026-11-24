@@ -39,6 +39,7 @@ def main():
     ap.add_argument("--total-steps", type=float, default=None)
     ap.add_argument("--fast-net", action="store_true")
     ap.add_argument("--no-graph", action="store_true")
+    ap.add_argument("--kl-refresh-iters", type=int, default=0, help="move the KL anchor to the current policy every N iterations when the rolling win rate improved")
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
     ap.add_argument("--critic-warmup-iters", type=int, default=None)
     a = ap.parse_args()
@@ -135,6 +136,7 @@ def main():
             print("CUDA-graph capture failed, using eager rollout:", repr(e)[:300], flush=True)
 
     steps, it = 0, 0
+    best_rate, cur_rate = 0.0, 0.0
     t_start = time.time(); last = env.log(); hist = []
     print(f"GPU PPO: {N} envs x {T} = {N*T:,} steps/iter, net {sum(p.numel() for p in net.parameters())/1e3:.0f}k params, "
           f"scenario={c.get('scenario')} level={level}", flush=True)
@@ -200,13 +202,16 @@ def main():
                     stop = True; break
         torch.cuda.synchronize(); t_upd = time.time() - t_u
         steps += N * T; it += 1
+        if anchor is not None and a.kl_refresh_iters and it % a.kl_refresh_iters == 0 and cur_rate > best_rate + 0.005:
+            anchor.load_state_dict(net.state_dict()); best_rate = cur_rate
+            print(f"  >>> KL anchor refreshed (rolling win rate {cur_rate:.1%})", flush=True)
         if league and it % 10 == 0:
             archive.append({k: v.detach().cpu().clone() for k, v in net.state_dict().items()}); archive = archive[-64:]
             net_h.load_state_dict(archive[int(torch.randint(len(archive), (1,)))])        # rotate the historical VRAM slot
         if it % 10 == 0 or it == 1:
             cur = env.log(); dE, dS = cur[0] - last[0], cur[1] - last[1]; last = cur
             hist.append((dE, dS)); hist = hist[-6:]
-            te, ts = sum(x[0] for x in hist), sum(x[1] for x in hist); rate = ts / max(1, te)
+            te, ts = sum(x[0] for x in hist), sum(x[1] for x in hist); rate = ts / max(1, te); cur_rate = rate
             print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ent {ent.mean().item():.2f} "
                   f"rollout_ms {t_roll*1000:.0f} update_ms {t_upd*1000:.0f} end2end {N*T/(t_roll+t_upd)/1000:.0f}k SPS "
                   f"[{(time.time()-t_start)/60:.1f} min]", flush=True)

@@ -228,7 +228,7 @@ static void test_crash_detection(void) {
     JetState j;
     /* gear up belly landing */
     viper_jet_spawn_air(&j, 0, 0, 8.0f, 0.0f, 80.0f); j.gear_pos = 0.0f;
-    j.rb.vel.z = 3.0f; c.gear = 0;
+    j.rb.vel.z = 14.0f; c.gear = 0;
     c.throttle = 0.3f; c.pitch = 0.6f;
     for (int i = 0; i < 600 && !j.crashed; i++) tick(&j, &c);
     CHECK(j.crashed && j.crash_reason == CRASH_HULL, "gear-up touchdown is a hull strike (reason %d)", j.crash_reason);

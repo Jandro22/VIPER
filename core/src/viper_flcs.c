@@ -56,6 +56,9 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
     const float q = j->rb.omega.y, p = j->rb.omega.x, r = j->rb.omega.z;
     int ground = (j->wow || j->gear_pos > 0.5f) ? 1 : 0;
     int gear_air = !j->wow && j->gear_pos > 0.5f;
+    /* Auto-GCAS (clean airborne only): predicted ground impact within 3.5 s below 900 m AGL -> level the wings and pull */
+    int gcas = 0;
+    if (!j->wow && j->gear_pos < 0.5f && j->agl < 900.0f && j->rb.vel.z > 1.0f && j->agl / j->rb.vel.z < 3.5f) gcas = 1;
     if (ground != j->flcs_ground_mode) {            /* bumpless transfer */
         j->flcs_integ = -j->de_cmd;
         j->flcs_ground_mode = (uint8_t)ground;
@@ -68,6 +71,7 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
     if (!ground) {
         float nzmax = fminf(w->preset.max_g, 14.0f);
         float nz_cmd = vclampf(c->pitch, F16_NZ_MIN, nzmax);
+        if (gcas) nz_cmd = (cosf(j->roll) > 0.3f) ? fminf(6.0f, nzmax) : 1.0f;     /* Auto-GCAS: pull only once the lift vector is up */
         /* AoA limiter: never command more Nz than the limit alpha can generate */
         /* The AoA/Nz envelope and the tabulated trim elevator vary slowly: refresh them at 25 Hz, not 100 Hz
            (each refresh costs ~14 tabulated-aero evaluations). */
@@ -120,6 +124,7 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
        so a one-bin quantisation error in a cruise leg cannot ratchet into a spiral */
     if (VIPER_CRUISE_STAB && !gear_air && !j->wow && fabsf(c->roll) < 0.05f && fabsf(j->roll) < 15.0f * DEG2RAD)
         p_cmd = vclampf(-1.2f * j->roll - 0.5f * p, -0.6f, 0.6f);
+    if (gcas) p_cmd = vclampf(-2.5f * j->roll - 0.5f * p, -2.0f, 2.0f);
     float sr = vclampf(QREF / vclampf(j->qbar, 6000.0f, 100000.0f), 0.25f, 2.5f);
     /* NASA table delta-a sign produces negative Cl for positive deflection. */
     j->da_cmd = vclampf(-K_P * sr * (p_cmd - p), -F16_DA_MAX, F16_DA_MAX);
