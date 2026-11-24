@@ -17,6 +17,7 @@ from gpu_env import GpuVecEnv
 from models.entity_attention import sample_actions, evaluate_actions
 from plr import PrioritizedLevelReplay
 from dr_curriculum import DrCurriculum, add_args as add_dr_args
+from telemetry import JsonlLogger, gate_summary, inject_config_defaults
 
 
 class GateNet(nn.Module):
@@ -43,11 +44,11 @@ def load_expert(path, dev):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
-    ap.add_argument("--traffic", required=True)
-    ap.add_argument("--bvr", required=True)
-    ap.add_argument("--wvr", required=True)
-    ap.add_argument("--sead", required=True)
-    ap.add_argument("--cas", required=True)
+    ap.add_argument("--traffic", default=None, help="specialist checkpoint (or specialist_traffic in the --config yaml)")
+    ap.add_argument("--bvr", default=None, help="specialist checkpoint (or specialist_bvr in the --config yaml)")
+    ap.add_argument("--wvr", default=None, help="specialist checkpoint (or specialist_wvr in the --config yaml)")
+    ap.add_argument("--sead", default=None, help="specialist checkpoint (or specialist_sead in the --config yaml)")
+    ap.add_argument("--cas", default=None, help="specialist checkpoint (or specialist_cas in the --config yaml)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--horizon", type=int, default=32)
@@ -58,8 +59,13 @@ def main():
     ap.add_argument("--no-plr", action="store_true")
     add_dr_args(ap)
     ap.add_argument("--log-every", type=int, default=10)
+    ap.add_argument("--log-jsonl", default=None, help="append one JSON line per log interval (gate specialist weights / entropy included)")
+    inject_config_defaults(ap)
     a = ap.parse_args()
     cfg = load_config(a.config); dev = device()
+    for n in ("traffic", "bvr", "wvr", "sead", "cas"):
+        if getattr(a, n) is None: setattr(a, n, cfg.get(f"specialist_{n}"))
+        if getattr(a, n) is None: ap.error(f"no checkpoint for specialist '{n}': pass --{n} or set specialist_{n} in {a.config}")
     torch.manual_seed(int(cfg.get("seed", 0)) + 991)
     N, T = a.envs, a.horizon
     level = int(cfg.get("curriculum_start", 2)); max_level = int(cfg.get("curriculum_max", 10))
@@ -87,6 +93,7 @@ def main():
     val_b = torch.zeros(T, N, device=dev); term_b = torch.zeros(T, N, device=dev)
     done_b = torch.zeros(T, N, device=dev); trunc_b = torch.zeros(T, N, device=dev)
     fobs_b = torch.zeros(T, N, 289, device=dev)
+    tel = JsonlLogger(a.log_jsonl, meta={"tool": "train_gate", "config": a.config, "args": vars(a)}); tel_prev = (0, 0)
     start = time.time(); steps = 0; it = 0; tm = {'rollout': 0.0, 'plr': 0.0, 'update': 0.0}
     while (time.time() - start) / 60 < a.minutes:
         if plr is not None:
@@ -134,7 +141,7 @@ def main():
         gate.train(); flat_obs = obs_b.reshape(T * N, 289); flat_exp = expert_b.reshape(T * N, 5, 45)
         flat_act = act_b.reshape(T * N, 7); flat_lp = logp_b.reshape(-1)
         flat_adv = adv.reshape(-1); flat_ret = ret.reshape(-1)
-        ent_last = torch.zeros((), device=dev)
+        ent_last = torch.zeros((), device=dev); w_last = None
         for _ in range(a.epochs):
             perm = torch.randperm(T * N, device=dev)
             for mb in perm.chunk(n_minibatches):                       # (was chunk(ceil(T*N/n)) = thousands of 4-sample minibatches)
@@ -149,13 +156,19 @@ def main():
                 loss = pg + vf_coef * vl - ent_coef * ent.mean() - 0.001 * gate_ent
                 opt.zero_grad(set_to_none=True); loss.backward()
                 torch.nn.utils.clip_grad_norm_(gate.parameters(), 0.5); opt.step()
-                ent_last = gate_ent.detach()
+                ent_last = gate_ent.detach(); w_last = w.detach(); kl_last = ((ratio - 1) - torch.log(ratio)).mean().detach(); ent_pol = ent.mean().detach()
         torch.cuda.synchronize(); tm['update'] += time.time() - _t0
         steps += N * T; it += 1
         if it % a.log_every == 0 or it == 1:
             wins = env.log(); plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
             print(f"gate it {it:4d} steps {steps/1e6:.2f}M level {level} successes {wins[1]}{plr_txt} "
                   f"gate_entropy {ent_last.item():.3f} elapsed {(time.time()-start)/60:.1f} min | per-iter ms: rollout {tm['rollout']/it*1000:.0f} plr/gae {tm['plr']/it*1000:.0f} update {tm['update']/it*1000:.0f} | {steps/(time.time()-start)/1000:.0f}k steps/s", flush=True)
+            if tel.f is not None:
+                pe, ps = wins[0] - tel_prev[0], wins[1] - tel_prev[1]; tel_prev = (wins[0], wins[1])
+                tel.log(it=it, steps=steps, elapsed_s=time.time() - start, sps=steps / max(time.time() - start, 1e-9), level=level,
+                        dr_scale=drc.scale if drc is not None else None, succ_rate=ps / pe if pe > 0 else None, ent=ent_pol.item(), kl=kl_last.item(),
+                        aux_loss=None, moe_bal_loss=None, lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None,
+                        gate_entropy=ent_last.item(), route_gate=gate_summary(w_last))
             if drc is not None:
                 drc.observe_cumulative(wins[0], wins[1])
                 pre_rate = drc.rate; nd = drc.maybe_advance(it)
@@ -168,6 +181,7 @@ def main():
                 level += 1; env.set_curriculum(level)
     torch.save({"model": gate.state_dict(), "steps": steps, "level": level,
                 "specialists": paths, "plr": plr.state_dict() if plr is not None else None}, out)
+    tel.close()
     print("saved", out, flush=True)
 
 

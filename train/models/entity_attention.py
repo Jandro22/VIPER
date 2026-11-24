@@ -74,6 +74,8 @@ class TokenMoEEntityEncoder(nn.Module):
         self.d, self.ctx, self.n_experts = d, ctx, experts
         self.kcap = None       # optional exact prefix cap; observation slots are sorted valid-first
         self.compact = False   # training updates: exact count-bucketed path (see forward)
+        self.track_stats = False   # telemetry: keep detached routing stats in `last_route_stats` (off = zero overhead)
+        self.last_route_stats = None
         self.token_embed = nn.Linear(SLOT_DIM, d)
         self.token_router = nn.Linear(d, experts)
         self.token_experts = nn.ModuleList(nn.Linear(d, d) for _ in range(experts))
@@ -93,6 +95,9 @@ class TokenMoEEntityEncoder(nn.Module):
         K = slots.shape[1]
         tokens = F.silu(self.token_embed(slots))
         tw = torch.softmax(self.token_router(tokens).float(), dim=-1).to(tokens.dtype)
+        if self.track_stats:
+            with torch.no_grad():
+                twf = tw.float(); self._ent_acc = self._ent_acc + (-(twf * torch.log(twf.clamp_min(1e-9))).sum(-1) * valid.float()).sum()
         # all token experts in ONE batched matmul (no Python loop over experts): [B,K,d] x [E,d,d] -> [B,K,E,d]
         E = self.n_experts
         Wx = torch.cat([ex.weight for ex in self.token_experts]).to(tokens.dtype)            # [E*d, d]
@@ -125,6 +130,7 @@ class TokenMoEEntityEncoder(nn.Module):
 
     def forward(self, head, slots):
         if self.kcap is not None: slots = slots[:, :self.kcap]
+        if self.track_stats: self._ent_acc = head.new_zeros((), dtype=torch.float32)
         if self.compact and head.shape[0] >= 2048:
             # exact count-bucketed path for training updates: slots are sorted valid-first, so a sample with n valid entities only needs its
             # first n slots. Most samples hold <= 3 entities; the few crowded ones get their own (wider) pass. One host sync per call.
@@ -143,6 +149,8 @@ class TokenMoEEntityEncoder(nn.Module):
         denom = nv.clamp_min(1).to(rs.dtype) if torch.is_tensor(nv) else rs.new_tensor(max(nv, 1))
         mean_route = rs / denom
         balance = self.n_experts * mean_route.square().sum() - 1.0
+        if self.track_stats:
+            self.last_route_stats = {"mean": mean_route.detach().float(), "sample_entropy": (self._ent_acc / denom.float()).detach()}
         return ctx, balance.clamp_min(0.0)
 
 
@@ -151,6 +159,8 @@ class SoftMoE(nn.Module):
     def __init__(self, dim, experts=4):
         super().__init__()
         self.dim, self.n_experts = dim, experts
+        self.track_stats = False
+        self.last_route_stats = None
         self.router = nn.Linear(dim, experts)
         self.experts = nn.ModuleList(nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim), nn.SiLU(),
                                                    nn.Linear(dim, dim)) for _ in range(experts))
@@ -170,6 +180,9 @@ class SoftMoE(nn.Module):
         mixed = F.linear((h * w.unsqueeze(-1)).flatten(-2), W2) + torch.matmul(w, b2)           # GEMM 2 contracts experts and features together
         mean_w = w.float().mean(tuple(range(w.ndim - 1)))
         balance = self.n_experts * mean_w.square().sum() - 1.0
+        if self.track_stats:
+            with torch.no_grad():
+                wf = w.float(); self.last_route_stats = {"mean": mean_w.detach(), "sample_entropy": (-(wf * torch.log(wf.clamp_min(1e-9))).sum(-1)).mean()}
         return x + mixed, balance.clamp_min(0.0)
 
 
