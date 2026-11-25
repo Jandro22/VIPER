@@ -60,6 +60,7 @@ def main():
                     "(no aux/balance/policy loss), only the critic + privileged encoder train, so advantages are meaningful before actor gradients turn on")
     ap.add_argument("--critic-mc-pretrain-secs", type=float, default=0.0, help="Monte-Carlo critic pre-training before PPO: the frozen actor plays COMPLETE episodes (80%% DR 1 / 20%% DR 0 envs), exact discounted returns, "
                     "critic + privileged encoder only, for this many seconds (see critic_pretrain.py); logs explained variance before/after")
+    ap.add_argument("--critic-mc-dr0-frac", type=float, default=0.2, help="share of the MC pre-training envs at dr_scale 0")
     ap.add_argument("--critic-mc-envs", type=int, default=1024, help="envs collected for the MC pre-training (80%% at DR 1, 20%% at DR 0)")
     ap.add_argument("--critic-lr-mult", type=float, default=1.0, help="LR multiplier of the critic + privileged encoder (a cold critic needs a larger step than the BC-tuned actor)")
     ap.add_argument("--dr0-frac", type=float, default=0.0, help="share of the training envs held at dr_scale 0 (flat world) while the rest follow the curriculum / config dr_scale")
@@ -138,7 +139,7 @@ def main():
     plasticity_noise = float(c.get("perturb_std", 0.0001))
     lr0 = opt.param_groups[0]["lr"]
     tel = JsonlLogger(a.log_jsonl, meta={"tool": "train_gpu_ppo", "config": a.config, "args": vars(a), "net": net.architecture})
-    aux_last = kl_last = None; ev_first = None; ev_mc_first = None; ev_hist = []
+    aux_last = kl_last = clip_last = None; ev_first = None; ev_mc_first = None; ev_hist = []
     best_key, best_saved = (-1.0, -1.0), False
 
     def save_ckpt(path, extra):
@@ -236,7 +237,7 @@ def main():
     best_rate, cur_rate = 0.0, 0.0
     t_start = time.time(); last = env.log(); hist = []
     if a.critic_mc_pretrain_secs > 0:
-        nd1 = int(0.8 * a.critic_mc_envs)
+        nd1 = a.critic_mc_envs - int(round(a.critic_mc_dr0_frac * a.critic_mc_envs))
         critic_pretrain.pretrain(net, c.get("scenario", "traffic"), level, gamma, sl, se, dev, train_secs=a.critic_mc_pretrain_secs, n_dr1=nd1, n_dr0=a.critic_mc_envs - nd1)
         net.train()
     print(f"GPU PPO: {N} envs x {T} = {N*T:,} steps/iter, net {sum(p.numel() for p in net.parameters())/1e3:.0f}k params, "
@@ -401,6 +402,7 @@ def main():
                         aux_l_ = (net.last_aux_prediction.float() - aux_b[:, mb]).square().mean(); aux_last = aux_l_.detach()
                         loss = loss + aux_coef * aux_l_
                     kl_last = ((ratio - 1) - torch.log(ratio)).mean().detach()
+                    clip_last = ((ratio - 1).abs() > clip).float().mean().detach()
                     if pg_on and net.last_balance_loss is not None:
                         loss = loss + moe_balance_coef * net.last_balance_loss
                 opt.zero_grad(set_to_none=True); loss.backward()
@@ -465,7 +467,7 @@ def main():
                         succ_rate=rate, ent=ent.mean().item(), kl=None if kl_last is None else kl_last.item(),
                         aux_loss=None if aux_last is None else aux_last.item(),
                         moe_bal_loss=None if net.last_balance_loss is None or net.architecture != "token_moe" else float(net.last_balance_loss.detach()),
-                        lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te, eval_rate=ev_rate, explained_var=float(ev_t), explained_var_mc=float(ev_mc_t),
+                        lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te, eval_rate=ev_rate, clipfrac=None if clip_last is None else clip_last.item(), explained_var=float(ev_t), explained_var_mc=float(ev_mc_t),
                         **probe_routing(net, obs_b[0]))
             g_eps, g_rate = (sum(x[0] for x in eval_hist), sum(x[1] for x in eval_hist) / max(1, sum(x[0] for x in eval_hist))) if fe is not None else (te, rate)
             if drc is not None and fe is None and te >= a.min_best_episodes and (drc.scale, rate) > best_key:

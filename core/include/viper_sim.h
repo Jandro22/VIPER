@@ -46,6 +46,9 @@ void viper_weapon_fire(ViperEnv* e, int jet, int weapon);
 #define VIPER_HARM_LOFT_MAX   6000.0f
 #define VIPER_HARM_TERMINAL   1500.0f
 int viper_harm_eligible(const ViperEnv* e, int jet, int s);
+int viper_harm_in_flight(const ViperEnv* e, int team, int s);
+void viper_sead_phase_update(ViperEnv* e, int i);   /* attack / egress latch of a SEAD agent */
+void viper_sead_evade_update(ViperEnv* e, int i);   /* missile-break direction latch of a SEAD agent */
 #define VIPER_LAUNCH_DWELL 0.4f   /* s of continuous weapon selection before a missile leaves the rail (training env; live/human path fires on request) */
 void viper_weapons_step(ViperEnv* e, float dt);      /* missiles, bombs */
 void viper_defenses_step(ViperEnv* e, float dt);      /* SAM state machines, AAA (10 Hz) */

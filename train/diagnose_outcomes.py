@@ -20,26 +20,29 @@ sys.path.insert(0, HERE)
 CRASH = {0: "no crash", 1: "terrain/hull impact", 2: "terrain sink-rate", 3: "terrain lateral", 4: "NaN state", 5: "shot down (missile)", 6: "traffic collision", 7: "friendly collision"}
 
 
-def breakdown(agent, scenario, dr, episodes, seed, n_envs=64, level=None):
+def breakdown(agent, scenario, dr, episodes, seed, n_envs=None, level=None):
+    """FIRST-EPISODE protocol (as eval_matrix): `episodes` envs, each contributes exactly its first finished episode. `agent` must be built for `episodes` envs."""
     from common import ViperVecEnv
     import viper_binding as vb
     from eval_matrix import LEVELS
-    env = ViperVecEnv(n_envs, 1, scenario, LEVELS[scenario] if level is None else level, seed=seed)
+    env = ViperVecEnv(episodes, 1, scenario, LEVELS[scenario] if level is None else level, seed=seed)
     env.reset(); vb.set_dr_scale(env._h, float(dr), 1); agent.reset()
-    out = Counter(); n = 0; agl = []
-    while n < episodes:
+    out = Counter(); agl = []; done = np.zeros(episodes, bool)
+    for _ in range(6000):
         o, r, t, tr = env.step(agent.step_actions(env))
-        d = (t | tr).astype(bool)
-        if d.any():
+        d = (t | tr).astype(bool); fin = d & ~done
+        if fin.any():
             lc = vb.last_crash(env._h)
-            for i in np.nonzero(d)[0]:
-                n += 1
+            for i in np.nonzero(fin)[0]:
                 if tr[i]: out["timeout"] += 1
                 elif r[i] > 0.5: out["WIN"] += 1
                 else:
                     out[CRASH.get(int(lc[i][0]), f"crash#{lc[i][0]}") if int(lc[i][0]) else "lost (no crash flag)"] += 1; agl.append(float(lc[i][2]))
-        agent.done(d)
+        done |= fin; agent.done(d)
+        if done.all(): break
     env.close()
+    n = int(done.sum())
+    if n < episodes: out["unfinished at cap"] += episodes - n; n = episodes
     return out, n, agl
 
 
@@ -60,11 +63,11 @@ def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("checkpoint"); ap.add_argument("--scenario", default="sead"); ap.add_argument("--dr", type=float, nargs="+", default=[1.0])
-    ap.add_argument("--episodes", type=int, default=400); ap.add_argument("--seed", type=int, default=1000); ap.add_argument("--envs", type=int, default=64)
+    ap.add_argument("--episodes", type=int, default=400); ap.add_argument("--seed", type=int, default=1000); ap.add_argument("--envs", type=int, default=64, help="(ignored: one env per episode)")
     ap.add_argument("--level", type=int, default=None)
     a = ap.parse_args(argv)
     from eval_matrix import Agent
-    agent = Baseline(a.checkpoint, a.envs) if a.checkpoint in ("random", "zero") else Agent(a.checkpoint, a.envs)
+    agent = Baseline(a.checkpoint, a.episodes) if a.checkpoint in ("random", "zero") else Agent(a.checkpoint, a.episodes)
     for dr in a.dr:
         out, n, agl = breakdown(agent, a.scenario, dr, a.episodes, a.seed, a.envs, a.level)
         print(f"\n{a.checkpoint} | {a.scenario} | dr_scale {dr:g} | {n} episodes")

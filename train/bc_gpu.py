@@ -50,6 +50,8 @@ def parse_args(argv=None):
     ap.add_argument("--moe", action="store_true", help="token-MoE + Soft-MoE student (the default architecture; flag kept for explicitness)")
     ap.add_argument("--legacy-net", action="store_true", help="legacy DeepSets encoder (no MoE); with --init keeps a legacy checkpoint legacy")
     ap.add_argument("--log-every", type=int, default=10)
+    ap.add_argument("--desync-steps", type=int, default=1200, help="teacher pre-roll with staggered resets before training, so the batch holds every mission phase at once "
+                    "(all envs otherwise start together and a 90 s run sees ingress first, egress later, with the LR decaying) (0 = off)")
     ap.add_argument("--log-jsonl", default=None, help="append one JSON line per log interval (see train/telemetry.py)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
@@ -100,6 +102,19 @@ def main(argv=None):
     teach_b = torch.zeros(H, N, 7, dtype=torch.long, device=dev)
     hs = net.initial_state(N, dev); dp = torch.zeros(N, **f32)
     has_aux = net.aux_head is not None
+    if a.desync_steps > 0:
+        slices = 32; width = N // slices; every = max(1, a.desync_steps // slices); net.eval()
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            for k in range(a.desync_steps):
+                if k % every == 0 and k // every < slices:
+                    env.set_dr_scale_slice((k // every) * width, width, float(rng.uniform(lo, hi)) if hi > lo else lo, reset=True)
+                    hs[(k // every) * width:(k // every + 1) * width] = 0.0; dp[(k // every) * width:(k // every + 1) * width] = 0.0
+                teach = env.teacher_actions()
+                hs = hs * (1 - dp).unsqueeze(-1)
+                _, hs = net.step(env.obs, hs)
+                env.act.copy_(teach); env.step()
+                dp = ((env.term | env.trunc) > 0).float()
+        print(f"  pre-rolled {a.desync_steps} teacher steps with staggered resets (episode phases desynchronised)", flush=True)
     t0 = time.time(); it = 0; frames = 0
     last_log = env.log(); acc_run = ex_run = loss_run = None; hist = []
     while True:

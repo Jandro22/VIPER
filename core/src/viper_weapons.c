@@ -91,7 +91,17 @@ int viper_harm_eligible(const ViperEnv* e, int jet, int s) {
     return sm->alive && sm->emit_age <= VIPER_HARM_MEMORY && off_axis(&e->jets[jet], sm->pos) < VIPER_HARM_OFFAXIS;
 }
 
-/* >= 0: entity code to shoot at; -2: sites are alive but none is eligible (hold fire); -1: no site left (the same trigger then releases bombs).
+/* a HARM of this team is already guiding on site s (it frees up again as soon as that missile detonates, misses or despawns) */
+int viper_harm_in_flight(const ViperEnv* e, int team, int s) {
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* ms = &e->missiles[m];
+        if (ms->active && ms->type == MSL_HARM && ms->team == team && ms->target == ENT_SAM0 + s) return 1;
+    }
+    return 0;
+}
+
+/* >= 0: entity code to shoot at; -2: sites are alive but none is eligible and uncovered (hold fire); -1: no site left (the same trigger then releases bombs).
+   Fire-control deconfliction (HTS/SMS): a site that already has a friendly HARM on the way is never shot again until that missile is gone.
    Only ELIGIBLE sites compete: choosing the nearest site regardless of emission / cone refused launches while another site was a valid target. */
 static int pick_sam(const ViperEnv* e, int jet) {
     const JetState* j = &e->jets[jet];
@@ -103,10 +113,8 @@ static int pick_sam(const ViperEnv* e, int jet) {
         if (!viper_harm_eligible(e, jet, s)) continue;
         float r = v3len(v3sub(e->sams[s].pos, j->rb.pos));
         if (r > 240000.0f) continue;
-        int taken = 0;
-        for (int m = 0; m < VIPER_MAX_MISSILES; m++)        /* spread HARMs across batteries */
-            if (e->missiles[m].active && e->missiles[m].type == MSL_HARM && e->missiles[m].target == ENT_SAM0 + s) { r += 60000.0f; taken = 1; }
-        if (s == pref && !taken) return ENT_SAM0 + s;
+        if (viper_harm_in_flight(e, j->team, s)) continue;  /* hold fire on a covered site */
+        if (s == pref) return ENT_SAM0 + s;
         if (r < br) { br = r; best = ENT_SAM0 + s; }
     }
     return best >= 0 ? best : (any ? -2 : -1);

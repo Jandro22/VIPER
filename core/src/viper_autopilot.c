@@ -128,11 +128,9 @@ static void sead_cruise(AgentState* a, const JetState* j, Vec3 wp, float alt, fl
     c->gear = 0;
 }
 
-/* terrain worlds: attack the nearest live site that has no HARM of ours on the way: ingress at medium altitude nose-on, shoot when it radiates (or just did)
-   inside the cone, turn away inside 14 km and re-attack from 30 km */
-static void sead_attack(ViperEnv* e, int i, ViperCmd* c, int* weapon) {
-    JetState* j = &e->jets[i]; AgentState* a = &e->agent[i];
-    const CommanderIntent* in = &a->intent;
+/* the site the SEAD attack works on: the nearest live one without a HARM of ours on the way (else the nearest) */
+static int sead_site(const ViperEnv* e, int i, int* uncovered) {
+    const JetState* j = &e->jets[i];
     int best = -1, best_free = 0; float bd = 1e12f;
     for (int s = 0; s < VIPER_MAX_SAMS; s++) {
         if (!e->sams[s].alive) continue;
@@ -142,16 +140,64 @@ static void sead_attack(ViperEnv* e, int i, ViperCmd* c, int* weapon) {
         float d = v3len(v3sub(e->sams[s].pos, j->rb.pos));
         if (best < 0 || (!busy && !best_free) || (!busy == best_free && d < bd)) { best = s; best_free = !busy; bd = d; }
     }
+    if (uncovered) *uncovered = best_free;
+    return best;
+}
+
+/* attack / egress latch (turn away inside 14 km, re-attack from 30 km). It is ENVIRONMENT state, updated every decision step for every SEAD agent and shown in the
+   observation (p[34]): while it lived inside the pilot a learner could neither see it nor reconstruct it. */
+void viper_sead_phase_update(ViperEnv* e, int i) {
+    AgentState* a = &e->agent[i]; const JetState* j = &e->jets[i];
+    int s = sead_site(e, i, 0);
+    if (s < 0) { a->cycle = 0; return; }
+    float dx = e->sams[s].pos.x - j->rb.pos.x, dy = e->sams[s].pos.y - j->rb.pos.y, d = sqrtf(dx * dx + dy * dy);
+    if (!a->cycle && d < 14000.0f) a->cycle = 1;
+    else if (a->cycle && d > 30000.0f) a->cycle = 0;
+}
+
+/* missile-break direction latch, same rule as the evasion block below. For SEAD in terrain worlds it is ENVIRONMENT state (updated every step, shown in p[35]):
+   it is chosen once from where the threat first appeared, so a learner that cannot see it averages left and right breaks into wings-level flight and is shot. */
+void viper_sead_evade_update(ViperEnv* e, int i) {
+    AgentState* a = &e->agent[i]; const JetState* j = &e->jets[i];
+    int launch_m = -1, lock_jet = -1;
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* ms = &e->missiles[m];
+        if (e->rwr[i][ENT_MISSILE0 + m] == 3 && ms->active && ms->team != j->team && ms->target == i) { launch_m = m; break; }
+    }
+    if (launch_m < 0)
+        for (int k = 0; k < e->n_jets; k++)
+            if (k != i && e->jets[k].alive && e->jets[k].team != j->team && e->rwr[i][k] == 2) { lock_jet = k; break; }
+    if ((launch_m >= 0 || lock_jet >= 0) && !j->wow && j->gear_pos < 0.5f) {
+        if (a->evade_dir == 0) {
+            Vec3 threat = launch_m >= 0 ? e->missiles[launch_m].pos : e->jets[lock_jet].rb.pos;
+            Vec3 rel = qrot_inv(j->rb.q, v3sub(threat, j->rb.pos));
+            if (fabsf(rel.y) > 25.0f) a->evade_dir = (rel.y > 0.0f) ? -1 : 1;
+            else a->evade_dir = ((i + (launch_m >= 0 ? launch_m : lock_jet)) & 1) ? 1 : -1;
+        }
+    } else a->evade_dir = 0;
+}
+
+/* terrain worlds: ingress at medium altitude nose-on, shoot when the site radiates (or just did) inside the cone, egress while the phase latch is set */
+static void sead_attack(ViperEnv* e, int i, ViperCmd* c, int* weapon) {
+    JetState* j = &e->jets[i]; AgentState* a = &e->agent[i];
+    const CommanderIntent* in = &a->intent;
+    int best_free = 0, best = sead_site(e, i, &best_free);
     if (best < 0) { sead_cruise(a, j, in->wp, in->des_alt, in->des_speed, c); return; }
     const SamState* sm = &e->sams[best];
     float dx = sm->pos.x - j->rb.pos.x, dy = sm->pos.y - j->rb.pos.y, d = sqrtf(dx * dx + dy * dy);
-    if (!a->cycle && d < 14000.0f) a->cycle = 1;
-    else if (a->cycle && d > 30000.0f) a->cycle = 0;
     Vec3 aim = a->cycle ? v3(j->rb.pos.x - dx / (d + 1.0f) * 30000.0f, j->rb.pos.y - dy / (d + 1.0f) * 30000.0f, 0.0f) : sm->pos;
     float alt = vclampf(-sm->pos.z + 4500.0f, 4000.0f, 9000.0f);
     sead_cruise(a, j, aim, alt, 260.0f, c);
     j->target = (int8_t)(ENT_SAM0 + best);
-    if (j->n_harm > 0 && best_free && d < 45000.0f && viper_harm_eligible(e, i, best)) *weapon = WPN_HARM_BOMB;
+    /* trigger: held whenever ANY radiating site is in the cone and in range; the fire control refuses sites already covered by a HARM. A trigger that was squeezed
+       only for the half second before each launch made the fire label too rare to imitate (a cloned pilot fired 5 HARMs in 200 episodes). */
+    if (j->n_harm > 0)
+        for (int s = 0; s < VIPER_MAX_SAMS; s++) {
+            if (!e->sams[s].alive || !viper_harm_eligible(e, i, s)) continue;
+            float sx = e->sams[s].pos.x - j->rb.pos.x, sy = e->sams[s].pos.y - j->rb.pos.y;
+            if (sx * sx + sy * sy < 45000.0f * 45000.0f) *weapon = WPN_HARM_BOMB;
+        }
+    (void)best_free;
 }
 
 static void takeoff_roll(ViperEnv* e, AgentState* a, const JetState* j, ViperCmd* c) {
@@ -407,7 +453,7 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
     if ((launch_m >= 0 || lock_jet >= 0) && !j->wow && j->gear_pos < 0.5f) {
         Vec3 threat_pos = launch_m >= 0 ? e->missiles[launch_m].pos : e->jets[lock_jet].rb.pos;
         Vec3 rel_body = qrot_inv(j->rb.q, v3sub(threat_pos, j->rb.pos));
-        if (a->evade_dir == 0) {
+        if (a->evade_dir == 0) {                           /* SEAD terrain worlds: already set by viper_sead_evade_update() */
             if (fabsf(rel_body.y) > 25.0f) a->evade_dir = (rel_body.y > 0.0f) ? -1 : 1;
             else a->evade_dir = ((i + (launch_m >= 0 ? launch_m : lock_jet)) & 1) ? 1 : -1;
         }

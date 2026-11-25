@@ -184,6 +184,8 @@ static void write_obs(ViperEnv* e, int i, float* o) {
             }
             p[46 + k] = tanhf(cmin / 600.0f);
         }
+        p[34] = a->cycle ? 1.0f : 0.0f;       /* SEAD has no glideslope: mission-computer attack (0) / egress (1) cue (cycle 9) */
+        p[35] = (float)a->evade_dir;          /* ... and no localizer: commanded missile-break direction (-1 / 0 / +1) */
     }
 
     /* commander intent */
@@ -271,6 +273,7 @@ static void write_obs(ViperEnv* e, int i, float* o) {
         f[12] = (cd->kind == EK_ALLY_JET || cd->kind == EK_FRIENDLY_GND) ? 1.0f :
                 (cd->kind == EK_TRAFFIC ? 0.0f : (cd->kind == EK_MISSILE ? (e->missiles[cd->code - ENT_MISSILE0].team == j->team ? 1.0f : -1.0f) : -1.0f));
         f[13] = vclampf(spd / 600.0f, -1, 1);
+        if (cd->kind == EK_SAM) f[13] = viper_harm_in_flight(e, j->team, cd->code - ENT_SAM0) ? 1.0f : 0.0f;   /* a site never moves: the speed slot says 'friendly HARM on the way' */
     }
 }
 
@@ -541,6 +544,7 @@ void viper_env_step(ViperEnv* e) {
                 }
             }
             if (e->scenario_cur == SCEN_TRAFFIC_OPS) viper_atc_update(e, i);
+            if (a->intent.mode == MODE_SEAD && e->dr_eff > 0.0f) { viper_sead_phase_update(e, i); viper_sead_evade_update(e, i); }
         }
         if (a->done) continue;
         all_done = 0;

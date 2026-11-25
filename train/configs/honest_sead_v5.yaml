@@ -1,0 +1,44 @@
+# Cycle 9: PPO from the repaired BC (honest_sead_bc4). v4 diagnosis: no entropy collapse or KL lock, but tiny updates (approx KL <= 1.3e-3 against target_kl 0.02),
+# so lr 4e-5 -> 1e-4 with target_kl as the guard. 70 % DR 1 / 30 % flat, gamma 0.999, no timeout bootstrap.
+#   python train/train_gpu_ppo.py --config train/configs/honest_sead_v5.yaml --init train/checkpoints/honest_sead_bc4.pt --envs 4096 --horizon 32 --minutes 6.5 --dr-start 1.0 --dr-end 1.0 --dr0-frac 0.3 --no-plr --critic-mc-pretrain-secs 60 --critic-mc-envs 2048 --critic-mc-dr0-frac 0.3 --critic-lr-mult 10 --snp-every 0 --eval-every 60 --eval-episodes 512 --out train/checkpoints/honest_sead_ppo_v5.pt --log-jsonl train/logs/honest_sead_ppo_v5.jsonl
+name: honest_sead_v5
+scenario: sead
+seed: 41
+curriculum_start: 2
+curriculum_max: 2
+advance_success: 0.75
+curriculum_min_episodes: 800
+lr: 0.0001
+gamma: 0.999
+gae_lambda: 0.95
+clip: 0.15
+ent_coef: 0.0001
+vf_coef: 0.5
+bc_coef: 0.0
+kl_coef: 0.005
+target_kl: 0.02
+value_symlog: true
+plr: true
+plr_capacity: 8192
+plr_new_fraction: 0.4
+plr_solved_retest: 0.1
+aux_coef: 0.03
+moe_balance_coef: 0.005
+shrink_perturb_every: 250
+shrink_perturb: 0.001
+perturb_std: 0.0001
+cli_epochs: 2
+cli_minibatches: 2
+cli_kl_frac: 1.0
+cli_dr_start: 0.25
+cli_dr_end: 1.0
+cli_dr_step: 0.15
+cli_dr_thresh: 0.68
+cli_dr_window: 512        # = 2 fresh-seed evals of 256 episodes (the curriculum reads the fresh-seed eval, not training rollouts)
+cli_dr_cooldown: 8
+cli_router_lr_mult: 3.0
+cli_router_init_std: 0.05
+cli_expert_noise: 0.06
+critic_warmup_iters: 10
+cli_kl_refresh_iters: 40
+bootstrap_timeouts: false
