@@ -169,6 +169,22 @@ static void write_obs(ViperEnv* e, int i, float* o) {
     p[46] = tanhf(cr / 50.0f);                  /* localizer */
     p[47] = tanhf(glide_error_deg / 3.0f);      /* glideslope error */
     p[48] = tanhf(heading_error / 0.2f);       /* runway heading error */
+    if (a->intent.mode == MODE_SEAD) {
+        /* SEAD has no use for the ILS cues: p[46..48] carry forward terrain clearance instead (cycle 7; SEAD only - the frozen CAS/WVR/BVR policies read these slots, a CAS policy fell from 96.7 to 0 % when they were overwritten). Clearance above the highest of three
+           samples on the ground track at 0.5/1x the probe range (+1.5, +4, +8 km), tanh(clearance / 600 m): +1 = clear, 0 = at terrain height, < 0 = a ridge higher than us. */
+        float gx = j->rb.vel.x, gy = j->rb.vel.y, gsp = sqrtf(gx * gx + gy * gy);
+        float ux = gsp > 20.0f ? gx / gsp : cosf(j->yaw), uy = gsp > 20.0f ? gy / gsp : sinf(j->yaw);
+        static const float PROBE[3] = { 1500.0f, 4000.0f, 8000.0f };
+        for (int k = 0; k < 3; k++) {
+            float cmin = 1e9f;
+            for (int m = 1; m <= 2; m++) {
+                float d = PROBE[k] * (float)m * 0.5f;
+                float c = h - viper_ground_height(&e->world, j->rb.pos.x + ux * d, j->rb.pos.y + uy * d);
+                if (c < cmin) cmin = c;
+            }
+            p[46 + k] = tanhf(cmin / 600.0f);
+        }
+    }
 
     /* commander intent */
     float* q = o + VIPER_OWN_DIM;
@@ -607,11 +623,31 @@ void viper_env_step(ViperEnv* e) {
             r += 0.4f * (phi - a->phi_prev);
             if (enemies_alive == 0) success = 1;
             break; }
-        case SCEN_SEAD:
+        case SCEN_SEAD: {
             phi = combat_potential(e, i);
-            r += 0.2f * (phi - a->phi_prev);
+            /* SAM missiles currently guiding on this jet (bit per missile slot) */
+            uint32_t sam_in = 0u;
+            for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+                const MissileState* ms = &e->missiles[m];
+                if (ms->active && ms->type == MSL_SAM && ms->target == i) sam_in |= 1u << m;
+            }
+            float dphi = phi - a->phi_prev;
+            /* approach shaping must never pay for flying into an active SAM engagement or a hillside: no positive progress credit while a SAM missile is
+               inbound, or while below 300 m AGL and descending (it can still be lost by turning away) */
+            if (dphi > 0.0f && (sam_in != 0u || (j->agl < 300.0f && j->rb.vel.z > 0.5f))) dphi = 0.0f;
+            r += 0.2f * dphi;
+            if (j->alive && !j->wow && j->agl < 250.0f) {                     /* smooth terrain danger zone, stronger when sinking */
+                float sd = 1.0f - j->agl / 250.0f;
+                r -= 0.03f * sd * sd * (1.0f + 2.0f * vclampf(j->rb.vel.z / 50.0f, 0.0f, 1.0f));
+            }
+            /* defeating an inbound SAM missile: a missile that was guiding on us last tick is gone/lost, and we were not hit (bounded: 3 x 0.2 per episode) */
+            if (j->alive && a->health_prev > 0.0f && j->health >= a->health_prev - 1e-6f) {
+                uint32_t gone = a->sam_in_prev & ~sam_in;
+                while (gone && a->sam_def_credits < 3) { r += 0.2f; a->sam_def_credits++; gone &= gone - 1u; }
+            }
+            a->sam_in_prev = sam_in; a->health_prev = j->health;
             if (sams_alive == 0) success = 1;
-            break;
+            } break;
         case SCEN_CAS:
             phi = combat_potential(e, i);
             r += 0.2f * (phi - a->phi_prev);
@@ -636,9 +672,14 @@ void viper_env_step(ViperEnv* e) {
             a->ammo_prev = (int16_t)ammo;
         }
         if (e->scenario_cur != SCEN_TRAFFIC_OPS && j->alive && j->agl < 150.0f && j->V > 80.0f) r -= 0.01f;   /* low-altitude hazard */
-        if (dead) { r -= 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_crash++; }
+        if (dead) {
+            r -= 1.0f;
+            /* controlled flight into terrain is worse than being shot down, so a policy cannot trade timeouts for ground impacts (SEAD) */
+            if (e->scenario_cur == SCEN_SEAD && (j->crash_reason == CRASH_HULL || j->crash_reason == CRASH_SINK || j->crash_reason == CRASH_LATERAL)) r -= 0.4f;
+            e->terminals[i] = 1; a->done = 1; e->log.n_crash++;
+        }
         else if (success) { r += 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_success++; e->episode_success = 1; }
-        e->rewards[i] = vclampf(r, -1.0f, 1.0f);
+        e->rewards[i] = vclampf(r, -1.5f, 1.0f);      /* -1.5: room for the CFIT penalty (-1.4) */
         a->ep_return += e->rewards[i];
         if (!a->done) all_done = 0;
     }

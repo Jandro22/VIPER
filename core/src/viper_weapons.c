@@ -322,7 +322,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             if (v3len(c) < P->fuse) {
                 if (m->type == MSL_HARM) {
                     int s = m->target - ENT_SAM0;
-                    if (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) { e->sams[s].alive = 0; e->ev[m->owner] += 0.5f; }
+                    if (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) { e->sams[s].alive = 0; e->ev[m->owner] += 0.8f; }
                 } else if (m->target < ENT_SAM0) {
                     float dmg = (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) ? 1.0f : 0.4f;
                     viper_jet_damage(e, m->target, dmg, m->type == MSL_SAM ? -1 : m->owner);
@@ -333,7 +333,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
         if (-m->pos.z <= viper_ground_height(&e->world, m->pos.x, m->pos.y)) {
             if (m->type == MSL_HARM && have && v3len(v3sub(tp, m->pos)) < 80.0f && viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) {
                 int s = m->target - ENT_SAM0;
-                if (s >= 0 && s < VIPER_MAX_SAMS && e->sams[s].alive) { e->sams[s].alive = 0; e->ev[m->owner] += 0.5f; }
+                if (s >= 0 && s < VIPER_MAX_SAMS && e->sams[s].alive) { e->sams[s].alive = 0; e->ev[m->owner] += 0.8f; }
             }
             m->active = 0;
         }

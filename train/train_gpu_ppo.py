@@ -21,6 +21,7 @@ from models.entity_attention import sample_actions, evaluate_actions, bc_loss, p
 from plr import PrioritizedLevelReplay
 from telemetry import JsonlLogger, probe_routing, inject_config_defaults
 from fresh_eval import FreshEval
+import critic_pretrain
 
 
 def build_net(init, fast, dev, mlp=False, legacy=False, router_std=0.02, expert_noise=0.03):
@@ -57,6 +58,9 @@ def main():
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
     ap.add_argument("--critic-warmup-iters", type=int, default=None, help="value-only iterations after loading a (BC) checkpoint: the actor, encoder, MoE, GRU and aux head receive NO gradient "
                     "(no aux/balance/policy loss), only the critic + privileged encoder train, so advantages are meaningful before actor gradients turn on")
+    ap.add_argument("--critic-mc-pretrain-secs", type=float, default=0.0, help="Monte-Carlo critic pre-training before PPO: the frozen actor plays COMPLETE episodes (80%% DR 1 / 20%% DR 0 envs), exact discounted returns, "
+                    "critic + privileged encoder only, for this many seconds (see critic_pretrain.py); logs explained variance before/after")
+    ap.add_argument("--critic-mc-envs", type=int, default=1024, help="envs collected for the MC pre-training (80%% at DR 1, 20%% at DR 0)")
     ap.add_argument("--critic-lr-mult", type=float, default=1.0, help="LR multiplier of the critic + privileged encoder (a cold critic needs a larger step than the BC-tuned actor)")
     ap.add_argument("--snp-every", type=int, default=None, help="shrink-and-perturb period in iterations (0 = off); default: config shrink_perturb_every")
     ap.add_argument("--no-plr", action="store_true", help="disable prioritized randomized episode replay (no replay at all: every episode is a fresh seed)")
@@ -229,6 +233,10 @@ def main():
     steps, it = 0, 0
     best_rate, cur_rate = 0.0, 0.0
     t_start = time.time(); last = env.log(); hist = []
+    if a.critic_mc_pretrain_secs > 0:
+        nd1 = int(0.8 * a.critic_mc_envs)
+        critic_pretrain.pretrain(net, c.get("scenario", "traffic"), level, gamma, sl, se, dev, train_secs=a.critic_mc_pretrain_secs, n_dr1=nd1, n_dr0=a.critic_mc_envs - nd1)
+        net.train()
     print(f"GPU PPO: {N} envs x {T} = {N*T:,} steps/iter, net {sum(p.numel() for p in net.parameters())/1e3:.0f}k params, "
           f"scenario={c.get('scenario')} level={level}", flush=True)
 

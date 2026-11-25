@@ -208,6 +208,9 @@ typedef struct {
     int8_t  evade_dir;         /* stable bank direction while responding to a radar/missile threat */
     uint8_t radar_toggle_prev;
     uint8_t dr_steer;          /* scripted pilot: randomised episode -> faster heading capture and aligned weapon release */
+    uint8_t sam_def_credits;   /* SEAD reward: inbound-SAM-missile defeats already paid this episode (capped) */
+    uint32_t sam_in_prev;      /* SEAD reward: bitmask of SAM missiles that targeted this jet on the previous tick */
+    float   health_prev;       /* SEAD reward: jet health on the previous tick (a defeated missile must not have hurt us) */
 } AgentState;
 
 typedef struct {

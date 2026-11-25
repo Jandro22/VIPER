@@ -78,6 +78,20 @@ void viper_flcs_update(JetState* j, const ViperCmd* c, const ViperWorld* w, floa
         float need = 1.4f * vz * vz / (2.0f * 5.0f * VIPER_G0) + 0.6f * vz + 80.0f;
         if (j->agl < need) gcas = 1;
     }
+    /* Terrain look-ahead (cycle 7): the check above only sees the nadir AGL and the jet's own sink rate, so a level jet closing on a rising ridge face
+       was never protected. Sample the terrain along the velocity vector (1.5 / 3 / 5 s): a rise of dh over tau seconds is an extra closure dh/tau, and the
+       same pull-out formula is applied to the clearance that is left. On flat terrain rise == 0 and this reduces exactly to the legacy test. */
+    if (!gcas && !j->wow && j->gear_pos < 0.5f && j->agl < 2600.0f && w->hm_n >= 2) {
+        float h0 = viper_ground_height(w, j->rb.pos.x, j->rb.pos.y);
+        for (int k = 0; k < 3 && !gcas; k++) {
+            float tau = (k == 0) ? 1.5f : (k == 1 ? 3.0f : 5.0f);
+            float rise = viper_ground_height(w, j->rb.pos.x + j->rb.vel.x * tau, j->rb.pos.y + j->rb.vel.y * tau) - h0;
+            if (rise <= 0.0f) continue;
+            float vn = fmaxf(j->rb.vel.z, 0.0f) + rise / tau;                       /* closure rate on the terrain, m/s */
+            float need_r = 1.4f * vn * vn / (2.0f * 5.0f * VIPER_G0) + 0.6f * vn + 80.0f;
+            if (j->agl - rise < need_r) gcas = 1;
+        }
+    }
     if (ground != j->flcs_ground_mode) {            /* bumpless transfer */
         j->flcs_integ = -j->de_cmd;
         j->flcs_ground_mode = (uint8_t)ground;
