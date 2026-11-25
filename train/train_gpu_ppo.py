@@ -403,7 +403,10 @@ def main():
             w_, d_, n_ = fe.run(lambda n: net.initial_state(n, dev), _ev_act, lambda h, dn: h * (1 - dn), level, drc.scale if drc is not None else 1.0, a.eval_steps)
             net.last_balance_loss, net.last_aux_prediction = _bal, _aux
             eval_hist.append((n_, w_)); eval_hist = eval_hist[-2:]; ev_rate = w_ / n_
-            if drc is not None: drc.observe(n_, w_)
+            if drc is not None:
+                drc.observe(n_, w_)
+                if drc.episodes >= a.min_best_episodes and (drc.scale, drc.rate) > best_key:       # BEFORE maybe_advance() clears the window
+                    best_key = (drc.scale, drc.rate); save_ckpt(out, {"best": {"dr_scale": drc.scale, "rate": drc.rate, "it": it, "gate": "fresh-seed eval"}}); best_saved = True
             print(f"  [fresh-seed eval] {w_}/{n_} wins ({ev_rate:.1%}, {d_} finished, lvl {level}{f', dr {drc.scale:.2f}' if drc is not None else ''}) {time.time() - _t:.1f}s", flush=True)
         if it % 10 == 0 or it == 1:
             cur = env.log(); dE, dS = cur[0] - last[0], cur[1] - last[1]; last = cur
@@ -432,9 +435,8 @@ def main():
                         lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te, eval_rate=ev_rate,
                         **probe_routing(net, obs_b[0]))
             g_eps, g_rate = (sum(x[0] for x in eval_hist), sum(x[1] for x in eval_hist) / max(1, sum(x[0] for x in eval_hist))) if fe is not None else (te, rate)
-            if drc is not None and ((fe is not None and drc.episodes >= a.min_best_episodes) or (fe is None and te >= a.min_best_episodes)) and (drc.scale, drc.rate if fe is not None else rate) > best_key:
-                best_rate_key = drc.rate if fe is not None else rate
-                best_key = (drc.scale, best_rate_key); save_ckpt(out, {"best": {"dr_scale": drc.scale, "rate": best_rate_key, "it": it, "gate": "fresh-seed eval" if fe is not None else "training rollouts"}}); best_saved = True
+            if drc is not None and fe is None and te >= a.min_best_episodes and (drc.scale, rate) > best_key:
+                best_key = (drc.scale, rate); save_ckpt(out, {"best": {"dr_scale": drc.scale, "rate": rate, "it": it, "gate": "training rollouts"}}); best_saved = True
             if g_eps >= min(min_eps, 512 if fe is not None else min_eps) and g_rate >= up and level < max_level:
                 level += 1; env.set_curriculum(level); hist = []; eval_hist = []; best_rate = 0.0; print(f"  >>> curriculum -> level {level}", flush=True)
     final_path = os.path.splitext(out)[0] + "_final.pt"

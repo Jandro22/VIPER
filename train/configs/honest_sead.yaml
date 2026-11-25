@@ -1,0 +1,45 @@
+# Cycle 5: PPO fine-tune of the behaviour-cloned SEAD Soft-MoE under the honest rules. Strong KL anchor (0.15) + 100-iteration critic warm-up (the BC checkpoint has an untrained critic), low LR.
+#   python train/train_gpu_ppo.py --config train/configs/honest_sead.yaml --init train/checkpoints/honest_sead_bc.pt --minutes 6 --dr-start 0.5 --dr-end 1.0 --dr-step 0.25 --dr-thresh 0.6 --eval-every 40 --plr-replay-prob 0.35 --kl-refresh-iters 60
+name: honest_sead
+scenario: sead
+seed: 41
+curriculum_start: 2
+curriculum_max: 2
+advance_success: 0.75
+curriculum_min_episodes: 800
+lr: 0.00002
+gamma: 0.995
+gae_lambda: 0.95
+clip: 0.15
+ent_coef: 0.0001
+vf_coef: 0.5
+bc_coef: 0.0
+kl_coef: 0.15
+target_kl: 0.02
+critic_warmup_iters: 100
+value_symlog: true
+plr: true
+plr_capacity: 8192
+plr_new_fraction: 0.4
+plr_solved_retest: 0.1
+aux_coef: 0.03
+moe_balance_coef: 0.005
+shrink_perturb_every: 250
+shrink_perturb: 0.001
+perturb_std: 0.0001
+cli_envs: 8192
+cli_horizon: 16
+cli_epochs: 2
+cli_minibatches: 2
+cli_kl_frac: 1.0
+cli_dr_start: 0.25
+cli_dr_end: 1.0
+cli_dr_step: 0.15
+cli_dr_thresh: 0.68
+cli_dr_window: 512        # = 2 fresh-seed evals of 256 episodes (the curriculum reads the fresh-seed eval, not training rollouts)
+cli_dr_cooldown: 8
+cli_kl_refresh_iters: 100
+cli_kl_refresh_iters: 60
+cli_router_lr_mult: 3.0
+cli_router_init_std: 0.05
+cli_expert_noise: 0.06

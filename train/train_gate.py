@@ -187,7 +187,10 @@ def main():
             gate.eval()
             w_, d_, n_ = fe.run(lambda n: [e_.initial_state(n, dev) for e_ in experts], _ev_act, _ev_reset, level, drc.scale if drc is not None else 1.0, a.eval_steps)
             ev_rate = w_ / n_
-            if drc is not None: drc.observe(n_, w_)
+            if drc is not None:
+                drc.observe(n_, w_)
+                if drc.episodes >= 500 and (drc.scale, drc.rate) > best_key:
+                    best_key = (drc.scale, drc.rate); save_gate(out, {"best": {"dr_scale": drc.scale, "rate": drc.rate, "it": it, "gate": "fresh-seed eval"}}); best_saved = True
             print(f"  [fresh-seed eval] {w_}/{n_} wins ({ev_rate:.1%}, {d_} finished, lvl {level}) {time.time() - _t:.1f}s", flush=True)
         if it % a.log_every == 0 or it == 1:
             wins = env.log(); plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
@@ -207,8 +210,8 @@ def main():
                     if plr is not None: plr.decay_for_new_dr()
                     print(f"  >>> dr_scale -> {nd:.2f} (rolling success {pre_rate:.1%})", flush=True)
             total = max(1, wins[0]); rate = wins[1] / total
-            if drc is not None and drc.episodes >= 500 and (drc.scale, drc.rate) > best_key:
-                best_key = (drc.scale, drc.rate); save_gate(out, {"best": {"dr_scale": drc.scale, "rate": drc.rate, "it": it}}); best_saved = True
+            if drc is not None and fe is None and drc.episodes >= 500 and (drc.scale, drc.rate) > best_key:
+                best_key = (drc.scale, drc.rate); save_gate(out, {"best": {"dr_scale": drc.scale, "rate": drc.rate, "it": it, "gate": "training rollouts"}}); best_saved = True
             if total >= int(cfg.get("curriculum_min_episodes", 400)) and rate >= float(cfg.get("advance_success", 0.7)) and level < max_level:
                 level += 1; env.set_curriculum(level)
     final_path = os.path.splitext(out)[0] + "_final.pt"

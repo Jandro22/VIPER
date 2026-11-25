@@ -5,6 +5,7 @@ Checkpoint kinds (auto-detected):
   *.bin                     one C99 net (export_c99.py) - evaluated through the C99 router with the same net in all five slots
                             (note: the router keeps one GRU state per specialist slot, so state is not carried across a specialist switch)
   random | zero             policy-independent floors (uniform-random / all-zero actions)
+  scripted                  the built-in autopilot teacher
   <dir>                     C99 router directory (traffic/bvr/wvr/sead/cas .bin, optional gate.vgt)
 Protocol: one env per episode, each scores only its first finished episode (no short-episode bias).
 usage: python train/eval_matrix.py CKPT [--dr 0 0.5 1] [--modes traffic bvr wvr sead cas mixed] [--seeds 3] [--episodes 120]
@@ -23,6 +24,7 @@ for extra in (os.environ.get("VIPER_BINDINGS"), os.path.join(ROOT, "bindings", "
     if extra and os.path.isdir(extra): sys.path.insert(0, extra)
 sys.path.insert(0, HERE)
 
+USE_BF16 = True                                     # policy inference precision for .pt checkpoints (set False for fp32)
 LEVELS = {"traffic": 3, "bvr": 2, "wvr": 2, "sead": 2, "cas": 2, "mixed": 3}
 SPEC = ["traffic", "bvr", "wvr", "sead", "cas"]
 
@@ -35,7 +37,9 @@ class Agent:
         import viper_binding as vb
         self.vb, self.torch, self.n = vb, torch, n_envs
         self.kind, self.tmp = None, None
-        if path in ("random", "zero"):                    # policy-independent floors: uniform-random / all-zero actions
+        if path == "scripted":                            # the built-in autopilot teacher (what BC imitates)
+            self.kind = "baseline"; self.mode = "scripted"; self.rng = None
+        elif path in ("random", "zero"):                  # policy-independent floors: uniform-random / all-zero actions
             self.kind, self.mode, self.rng = "baseline", path, np.random.default_rng(0)
         elif os.path.isdir(path):
             self.kind, self.dir = "router", path
@@ -60,6 +64,7 @@ class Agent:
     def step_actions(self, env):
         if self.kind == "baseline":
             n = env.observations.shape[0]
+            if self.mode == "scripted": return np.asarray(env.teacher_actions(), dtype=np.int32)
             if self.mode == "zero": return np.zeros((n, 7), np.int32)
             return np.stack([self.rng.integers(0, b, n) for b in (11, 11, 7, 5, 2, 5, 4)], 1).astype(np.int32)
         if self.kind == "router":
@@ -68,7 +73,7 @@ class Agent:
         from models.entity_attention import sample_actions
         torch = self.torch
         obs = torch.from_numpy(env.observations).to(self.dev)
-        with torch.no_grad(), torch.autocast(device_type=self.dev.type, dtype=torch.bfloat16, enabled=self.dev.type == "cuda"):
+        with torch.no_grad(), torch.autocast(device_type=self.dev.type, dtype=torch.bfloat16, enabled=USE_BF16 and self.dev.type == "cuda"):
             lg, self.h = self.net.step(obs, self.h)
         return sample_actions(lg, True)[0].cpu().numpy().astype(np.int32)
 

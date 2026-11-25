@@ -57,7 +57,8 @@ static void randomize_weather(ViperEnv* e) {
     float dir = viper_rndf(e, -3.14159265f, 3.14159265f);
     float speed = dr * viper_rndf(e, 0.0f, 18.0f);
     e->world.wind_ned = v3(speed * cosf(dir), speed * sinf(dir), 0.0f);
-    e->world.wind_shear_ned = v3(dr * viper_rndf(e, -8.0f, 8.0f), dr * viper_rndf(e, -8.0f, 8.0f), 0.0f);
+    { float sy = viper_rndf(e, -8.0f, 8.0f), sx = viper_rndf(e, -8.0f, 8.0f);   /* explicit order: y drawn first (historical MSVC order) */
+      e->world.wind_shear_ned = v3(dr * sx, dr * sy, 0.0f); }
     e->world.preset.density_mult = 1.0f + dr * (viper_rndf(e, 0.88f, 1.12f) - 1.0f);
 }
 
@@ -140,7 +141,8 @@ static void gen_traffic_ops(ViperEnv* e) {
         e->world.wind_ned = v3(-cosf(e->runway.heading) * headwind - sinf(e->runway.heading) * crosswind,
                                -sinf(e->runway.heading) * headwind + cosf(e->runway.heading) * crosswind, 0.0f);
         if (e->curriculum_level >= 4)
-            e->world.wind_shear_ned = v3(e->dr_eff * viper_rndf(e, -4.0f, 4.0f), e->dr_eff * viper_rndf(e, -4.0f, 4.0f), 0.0f);
+            { float sy = viper_rndf(e, -4.0f, 4.0f), sx = viper_rndf(e, -4.0f, 4.0f);
+              e->world.wind_shear_ned = v3(e->dr_eff * sx, e->dr_eff * sy, 0.0f); }
         e->world.preset.density_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.9f, 1.1f) - 1.0f);
     }
     e->n_jets = e->n_agents;
@@ -217,7 +219,8 @@ static void gen_sead(ViperEnv* e) {
     e->n_jets = (uint8_t)n;
     int max_sams = 1 + e->curriculum_level / 2; if (max_sams > VIPER_MAX_SAMS) max_sams = VIPER_MAX_SAMS;
     int ns = 1 + (int)(viper_rnd(e) % (uint32_t)max_sams);
-    Vec3 c = v3(viper_rndf(e, 26000.0f, 48000.0f), viper_rndf(e, -14000, 14000), 0);
+    float c_y = viper_rndf(e, -14000, 14000), c_x = viper_rndf(e, 26000.0f, 48000.0f);
+    Vec3 c = v3(c_x, c_y, 0);
     for (int s = 0; s < ns; s++) {
         SamState* sm = &e->sams[s];
         memset(sm, 0, sizeof(*sm));
@@ -323,7 +326,8 @@ static void gen_sead_legacy(ViperEnv* e) {
     for (int s = 0; s < ns; s++) {
         SamState* sm = &e->sams[s];
         memset(sm, 0, sizeof(*sm));
-        sm->pos = v3(c.x + viper_rndf(e, -5000, 5000), c.y + viper_rndf(e, -8000, 8000), -(e->world.ground_elev + 5.0f));
+        float sam_y = viper_rndf(e, -8000, 8000), sam_x = viper_rndf(e, -5000, 5000);
+        sm->pos = v3(c.x + sam_x, c.y + sam_y, -(e->world.ground_elev + 5.0f));
         sm->alive = 1; sm->missiles = 6; sm->state = (viper_rnd(e) & 1) ? SAM_SEARCH : SAM_RADAR_OFF; sm->timer = viper_rndf(e, 0, 8);
         sm->target = -1;
     }
@@ -351,7 +355,8 @@ static void gen_cas_legacy(ViperEnv* e) {
         e->ground[g].type = GU_HOSTILE_ARMOR; e->ground[g].alive = 1;
     }
     for (int k = 0; k < 2; k++, g++) {
-        e->ground[g].pos = v3(c.x + viper_rndf(e, -250, 250), c.y + viper_rndf(e, -250, 250), c.z);
+        float gy_ = viper_rndf(e, -250, 250), gx_ = viper_rndf(e, -250, 250);
+        e->ground[g].pos = v3(c.x + gx_, c.y + gy_, c.z);
         e->ground[g].type = GU_HOSTILE_AAA; e->ground[g].alive = 1;
     }
     e->armor_total = 6;

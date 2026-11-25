@@ -107,6 +107,34 @@ VEXPORT void viper_cuda_env_bind_host(void* host_envs, int n, int na, float* obs
     }
 }
 
+
+// ---- debug: discrete event summary, identical code on host and device (CPU/GPU divergence forensics) ----
+#define DBG_N 32
+__host__ __device__ static void dbg_summary(const ViperEnv* e, float* o) {
+    for (int k = 0; k < DBG_N; k++) o[k] = 0.0f;
+    int na = 0, nh = 0, ns = 0, nm = 0;
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* ms = &e->missiles[m];
+        if (!ms->active) continue;
+        if (ms->type == MSL_SAM) ns++; else if (ms->type == MSL_HARM) nh++; else if (ms->type == MSL_AMRAAM) na++; else nm++;
+    }
+    o[0] = (float)ns; o[1] = (float)nh; o[2] = (float)na; o[3] = (float)nm;
+    for (int s = 0; s < 3 && s < VIPER_MAX_SAMS; s++) { const SamState* sm = &e->sams[s]; o[4 + s * 4] = (float)sm->alive; o[5 + s * 4] = (float)sm->state; o[6 + s * 4] = (float)sm->missiles; o[7 + s * 4] = (float)sm->target; }
+    o[16] = e->jets[0].health; o[17] = (float)e->jets[0].alive; o[18] = (float)e->jets[0].n_harm; o[19] = e->jets[0].wpn_cd; o[20] = e->jets[0].sel_t; o[21] = (float)e->jets[0].radar_on; o[22] = (float)e->tick;
+    o[23] = v3len(v3sub(e->jets[0].rb.pos, e->sams[0].pos)); o[24] = v3len(v3sub(e->jets[0].rb.pos, e->sams[1].pos)); o[25] = e->jets[0].agl;
+    o[26] = e->sams[0].dwell; o[27] = e->sams[1].dwell; o[28] = e->sams[0].blink_left; o[29] = e->sams[0].timer; o[30] = e->sams[0].blink_off; o[31] = e->sams[0].range_mult;
+}
+__global__ void k_dbg(const ViperEnv* envs, int n, float* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dbg_summary(&envs[i], out + (size_t)i * DBG_N);
+}
+VEXPORT int viper_cuda_env_debug(void* envs, int n, void* out, void* stream) {
+    k_dbg<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((const ViperEnv*)envs, n, (float*)out); return (int)cudaGetLastError();
+}
+VEXPORT void viper_cuda_env_debug_host(void* host_envs, int n, float* out) {
+    for (int i = 0; i < n; i++) dbg_summary(&((ViperEnv*)host_envs)[i], out + (size_t)i * DBG_N);
+}
+
 // ---- auxiliary device hooks for the trainer ----
 __global__ void k_priv(ViperEnv* envs, int n, int na, float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;

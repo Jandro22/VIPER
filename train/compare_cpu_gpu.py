@@ -13,6 +13,9 @@ from common import ViperNet, device
 from models.entity_attention import sample_actions
 
 
+BF16 = True
+
+
 def gpu_stats(net, scenario, level, dr, envs=1024, max_steps=4000, seed=777):
     """first-episode protocol: every env contributes exactly its FIRST finished episode (no bias towards short episodes)"""
     import ctypes
@@ -20,7 +23,7 @@ def gpu_stats(net, scenario, level, dr, envs=1024, max_steps=4000, seed=777):
     dev = device(); env = GpuVecEnv(envs, scenario, level, seed=seed); env.set_dr_scale(dr, reset=True)
     h = net.initial_state(envs, dev); done = torch.zeros(envs, dtype=torch.bool, device=dev); win = torch.zeros_like(done); crash = torch.zeros_like(done)
     for _ in range(max_steps):
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16): lg, h = net.step(env.obs, h)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=BF16): lg, h = net.step(env.obs, h)
         env.act.copy_(sample_actions(lg, True)[0].int()); env.step()
         _lib().viper_cuda_env_log(env.envs.data_ptr(), env.n, env._log.data_ptr(), ctypes.c_void_p(env.stream))
         fin = (env._log[:, 0] >= 1) & ~done
@@ -49,14 +52,19 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("checkpoint"); ap.add_argument("--scenario", default="sead"); ap.add_argument("--level", type=int, default=2)
     ap.add_argument("--dr", type=float, nargs="+", default=[0.0, 0.5, 1.0]); ap.add_argument("--tol", type=float, default=0.05)
+    ap.add_argument("--fp32", action="store_true", help="run the policy in fp32 on both backends instead of bf16 autocast")
+    ap.add_argument("--envs", type=int, default=1024)
     a = ap.parse_args(); dev = device()
+    global BF16
+    if a.fp32:
+        import eval_matrix as _em; _em.USE_BF16 = False; BF16 = False
     sd = torch.load(a.checkpoint, map_location=dev, weights_only=False); sd = sd["model"] if "model" in sd else sd
     net = ViperNet.from_state_dict(sd).to(dev); net.load_state_dict(sd); net.eval()
     bad = 0
     print(f"{os.path.basename(a.checkpoint)} | {a.scenario} L{a.level} | greedy")
     print(f"{'dr':>5s} | {'backend':7s} {'eps':>6s} {'win':>7s} {'crash/shot':>10s} {'timeout':>8s} | spread(win)")
     for dr in a.dr:
-        c = cpu_stats(a.checkpoint, a.scenario, a.level, dr); g = gpu_stats(net, a.scenario, a.level, dr)
+        c = cpu_stats(a.checkpoint, a.scenario, a.level, dr, a.envs); g = gpu_stats(net, a.scenario, a.level, dr, a.envs)
         d = abs(c["win"] - g["win"]); bad += d > a.tol
         for name, r in (("cpu", c), ("gpu", g)):
             print(f"{dr:5.2f} | {name:7s} {r['episodes']:6d} {r['win']:7.1%} {r['crash/shot']:10.1%} {r['timeout']:8.1%} | {d:.1%}" if name == "gpu" else
