@@ -79,23 +79,37 @@ static int nearest_enemy_jet(const ViperEnv* e, int jet, float maxr, float max_o
     return best;
 }
 
+static float off_axis(const JetState* j, Vec3 p) {
+    Vec3 d = v3sub(p, j->rb.pos); float r = v3len(d);
+    if (r < 1.0f) return 0.0f;
+    return acosf(vclampf(v3dot(d, qrot(j->rb.q, v3(1, 0, 0))) / r, -1.0f, 1.0f));
+}
+
+/* A HARM can be committed against a site that is radiating now or did so within the last VIPER_HARM_MEMORY seconds, inside the launch cone. */
+int viper_harm_eligible(const ViperEnv* e, int jet, int s) {
+    const SamState* sm = &e->sams[s];
+    return sm->alive && sm->emit_age <= VIPER_HARM_MEMORY && off_axis(&e->jets[jet], sm->pos) < VIPER_HARM_OFFAXIS;
+}
+
+/* >= 0: entity code to shoot at; -2: sites are alive but none is eligible (hold fire); -1: no site left (the same trigger then releases bombs).
+   Only ELIGIBLE sites compete: choosing the nearest site regardless of emission / cone refused launches while another site was a valid target. */
 static int pick_sam(const ViperEnv* e, int jet) {
     const JetState* j = &e->jets[jet];
-    if (j->target >= ENT_SAM0 && j->target < ENT_GROUND0 && e->sams[j->target - ENT_SAM0].alive) {
-        int taken = 0;
-        for (int m = 0; m < VIPER_MAX_MISSILES; m++)
-            if (e->missiles[m].active && e->missiles[m].type == MSL_HARM && e->missiles[m].target == j->target) taken = 1;
-        if (!taken) return j->target;
-    }
-    int best = -1; float br = 240000.0f;
+    int pref = (j->target >= ENT_SAM0 && j->target < ENT_GROUND0) ? j->target - ENT_SAM0 : -1;
+    int best = -1, any = 0; float br = 1e12f;
     for (int s = 0; s < VIPER_MAX_SAMS; s++) {
         if (!e->sams[s].alive) continue;
+        any = 1;
+        if (!viper_harm_eligible(e, jet, s)) continue;
         float r = v3len(v3sub(e->sams[s].pos, j->rb.pos));
+        if (r > 240000.0f) continue;
+        int taken = 0;
         for (int m = 0; m < VIPER_MAX_MISSILES; m++)        /* spread HARMs across batteries */
-            if (e->missiles[m].active && e->missiles[m].type == MSL_HARM && e->missiles[m].target == ENT_SAM0 + s) r += 60000.0f;
+            if (e->missiles[m].active && e->missiles[m].type == MSL_HARM && e->missiles[m].target == ENT_SAM0 + s) { r += 60000.0f; taken = 1; }
+        if (s == pref && !taken) return ENT_SAM0 + s;
         if (r < br) { br = r; best = ENT_SAM0 + s; }
     }
-    return best;
+    return best >= 0 ? best : (any ? -2 : -1);
 }
 
 static void gun_burst(ViperEnv* e, int jet) {
@@ -125,16 +139,9 @@ static void gun_burst(ViperEnv* e, int jet) {
    previous launch, so button-mashing cannot dump the whole rack in the first second at whatever happens to be in front. */
 #define OFFAXIS_AMRAAM 0.785f   /* 45 deg */
 #define OFFAXIS_AIM9X  0.520f   /* 30 deg */
-#define OFFAXIS_HARM   0.785f   /* 45 deg */
 #define CD_AMRAAM 2.0f
 #define CD_AIM9X  1.5f
 #define CD_HARM   2.5f
-
-static float off_axis(const JetState* j, Vec3 p) {
-    Vec3 d = v3sub(p, j->rb.pos); float r = v3len(d);
-    if (r < 1.0f) return 0.0f;
-    return acosf(vclampf(v3dot(d, qrot(j->rb.q, v3(1, 0, 0))) / r, -1.0f, 1.0f));
-}
 
 void viper_weapon_fire(ViperEnv* e, int jet, int weapon) {
     JetState* j = &e->jets[jet];
@@ -159,11 +166,11 @@ void viper_weapon_fire(ViperEnv* e, int jet, int weapon) {
     } break;
     case WPN_HARM_BOMB: {
         int s = (j->n_harm > 0) ? pick_sam(e, jet) : -1;
+        if (s == -2) break;                                   /* sites alive but silent / outside the cone: hold fire */
         if (s >= 0) {
-            /* HARM homes on an emitting radar: the battery must be tracked (radar on) and inside the launch cone */
-            if (j->wpn_cd > 0.0f || !(((e->trk_own[jet] | e->trk_team[j->team & 1]) >> s) & 1) ||
-                off_axis(j, e->sams[s - ENT_SAM0].pos) >= OFFAXIS_HARM) break;
+            if (j->wpn_cd > 0.0f) break;
             j->n_harm--; j->wpn_cd = CD_HARM; spawn_missile(e, jet, MSL_HARM, s, e->sams[s - ENT_SAM0].pos);
+            if (!e->sams[s - ENT_SAM0].harm_credit) { e->sams[s - ENT_SAM0].harm_credit = 1; e->ev[jet] += 0.15f; }
         } else if (j->n_bomb > 0) {
             j->n_bomb--; j->n_stores = (uint8_t)(j->n_stores > 0 ? j->n_stores - 1 : 0);
             j->stores_kg -= 230.0f; if (j->stores_kg < 0) j->stores_kg = 0;
@@ -256,8 +263,8 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             int seeker_track = m->type == MSL_SAM && m->age > 1.2f && off_axis >= cosf(P->fov) &&
                                viper_los_clear(&e->world, m->pos, tp);
             if (m->type == MSL_SAM && !command_track && !seeker_track) { m->target = ENT_NONE; have = 0; }
-            else if (!command_track && m->age > 1.2f && r > 1.0f && v3dot(R, dir) / r < cosf(P->fov)) {
-                m->target = ENT_NONE; have = 0;
+            else if (!command_track && !(m->type == MSL_HARM && e->world.hm_n >= 2) && m->age > 1.2f && r > 1.0f && v3dot(R, dir) / r < cosf(P->fov)) {
+                m->target = ENT_NONE; have = 0;             /* (a lofting HARM flies GPS/INS to the site: no seeker cone while it climbs) */
             }
             /* chaff / flare decoys */
             if (have && m->type != MSL_HARM && m->target < ENT_SAM0 && r < 4000.0f && !m->rolled &&
@@ -267,7 +274,14 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             }
         }
         if (have && m->age > 0.4f) {
-            Vec3 R = v3sub(tp, m->pos); float r = v3len(R) + 1e-3f;
+            /* HARM loft (terrain worlds): steer at a point above the site whose height shrinks with the remaining ground range, so the missile arcs over
+               ridges and dives onto the target; a straight proportional-navigation line hit terrain on ~77 % of shots, on average 15 km short. */
+            Vec3 tg = tp;
+            if (m->type == MSL_HARM && e->world.hm_n >= 2) {
+                float hx = tp.x - m->pos.x, hy = tp.y - m->pos.y;
+                tg.z -= vclampf((sqrtf(hx * hx + hy * hy) - VIPER_HARM_TERMINAL) * VIPER_HARM_LOFT_SLOPE, 0.0f, VIPER_HARM_LOFT_MAX);
+            }
+            Vec3 R = v3sub(tg, m->pos); float r = v3len(R) + 1e-3f;
             Vec3 vhat = v3scale(m->vel, 1.0f / (spd + 1e-3f));
             Vec3 l = v3scale(R, 1.0f / r), vr = v3sub(tv, m->vel);
             Vec3 Om = v3scale(v3cross(R, vr), 1.0f / (r * r));
@@ -322,7 +336,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             if (v3len(c) < P->fuse) {
                 if (m->type == MSL_HARM) {
                     int s = m->target - ENT_SAM0;
-                    if (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) { e->sams[s].alive = 0; e->ev[m->owner] += 0.8f; }
+                    if (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) { e->sams[s].alive = 0; e->ev[m->owner] += 1.0f; }
                 } else if (m->target < ENT_SAM0) {
                     float dmg = (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) ? 1.0f : 0.4f;
                     viper_jet_damage(e, m->target, dmg, m->type == MSL_SAM ? -1 : m->owner);
@@ -333,7 +347,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
         if (-m->pos.z <= viper_ground_height(&e->world, m->pos.x, m->pos.y)) {
             if (m->type == MSL_HARM && have && v3len(v3sub(tp, m->pos)) < 80.0f && viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) {
                 int s = m->target - ENT_SAM0;
-                if (s >= 0 && s < VIPER_MAX_SAMS && e->sams[s].alive) { e->sams[s].alive = 0; e->ev[m->owner] += 0.8f; }
+                if (s >= 0 && s < VIPER_MAX_SAMS && e->sams[s].alive) { e->sams[s].alive = 0; e->ev[m->owner] += 1.0f; }
             }
             m->active = 0;
         }
@@ -345,6 +359,7 @@ void viper_defenses_step(ViperEnv* e, float dt) {
         SamState* sm = &e->sams[s];
         if (!sm->alive) continue;
         if (sm->cool > 0.0f) sm->cool -= dt;
+        sm->emit_age = sm->state != SAM_RADAR_OFF ? 0.0f : sm->emit_age + dt;      /* emitter memory for HARM launches */
         /* defensive shutdown when a HARM is inbound */
         int harm = 0;
         for (int m = 0; m < VIPER_MAX_MISSILES; m++) {

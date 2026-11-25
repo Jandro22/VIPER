@@ -62,6 +62,7 @@ def main():
                     "critic + privileged encoder only, for this many seconds (see critic_pretrain.py); logs explained variance before/after")
     ap.add_argument("--critic-mc-envs", type=int, default=1024, help="envs collected for the MC pre-training (80%% at DR 1, 20%% at DR 0)")
     ap.add_argument("--critic-lr-mult", type=float, default=1.0, help="LR multiplier of the critic + privileged encoder (a cold critic needs a larger step than the BC-tuned actor)")
+    ap.add_argument("--dr0-frac", type=float, default=0.0, help="share of the training envs held at dr_scale 0 (flat world) while the rest follow the curriculum / config dr_scale")
     ap.add_argument("--snp-every", type=int, default=None, help="shrink-and-perturb period in iterations (0 = off); default: config shrink_perturb_every")
     ap.add_argument("--no-plr", action="store_true", help="disable prioritized randomized episode replay (no replay at all: every episode is a fresh seed)")
     ap.add_argument("--plr-replay-prob", type=float, default=0.5, help="cap on the share of episodes that replay a stored seed (>= 1 - this are always fresh unseen seeds)")
@@ -89,7 +90,7 @@ def main():
     fe = FreshEval(c.get("scenario", "traffic"), a.eval_episodes, seed=int(c.get("seed", 0)) + 424242) if eval_every > 0 else None
     eval_hist = []; ev_rate = None
     if drc is not None:
-        env.set_dr_scale(drc.scale, reset=True); print(f"dr_scale curriculum: {drc.scale:.2f} -> {drc.end:.2f} step {drc.step} (advance at >{drc.thresh:.0%} over {drc.window} episodes)", flush=True)
+        env.set_dr_scale(drc.scale, reset=True); env.set_dr_scale_slice(0, int(a.dr0_frac * N), 0.0, reset=True); print(f"dr_scale curriculum: {drc.scale:.2f} -> {drc.end:.2f} step {drc.step} (advance at >{drc.thresh:.0%} over {drc.window} episodes)", flush=True)
     if a.ai_hz == 5: env.set_substeps(20)
     use_plr = bool(c.get("plr", True)) and not a.no_plr
     plr = PrioritizedLevelReplay(int(c.get("plr_capacity", 8192)), max(float(c.get("plr_new_fraction", 0.4)), 1.0 - a.plr_replay_prob),
@@ -115,6 +116,7 @@ def main():
     opt = torch.optim.Adam(groups, lr=base_lr, eps=1e-5, fused=True, capturable=bool(a.update_graph))
     ug = {"graph": None}
     gamma, lam = float(c.get("gamma", 0.995)), float(c.get("gae_lambda", 0.95))
+    boot = 1.0 if c.get("bootstrap_timeouts", True) else 0.0     # 0: a timeout is a real end of mission (its penalty is not diluted by V(final state))
     # value normalisation: the critic head predicts symlog(return); GAE runs on the decoded (real-unit) values, so a larger gamma
     # (0.997+) with long, sparse-reward episodes does not blow up the value gradients
     vsym = bool(c.get("value_symlog", False))
@@ -298,7 +300,7 @@ def main():
         adv = torch.zeros(T, N, device=dev); last_a = torch.zeros(N, device=dev)
         for t in reversed(range(T)):
             nxt = nv if t == T - 1 else val_b[t + 1]
-            nxt = torch.where(trunc_b[t] > 0, trunc_val[t], nxt)
+            nxt = torch.where(trunc_b[t] > 0, trunc_val[t] * boot, nxt)
             delta = rew_b[t] + gamma * nxt * (1 - term_b[t]) - val_b[t]
             last_a = delta + gamma * lam * (1 - done_b[t]) * last_a
             adv[t] = last_a
@@ -447,7 +449,7 @@ def main():
                 if fe is None: drc.observe(dE, dS)          # with a fresh-seed eval the curriculum never reads PLR-biased training rollouts
                 pre_rate = drc.rate; nd = drc.maybe_advance(it)
                 if nd is not None:
-                    env.set_dr_scale(nd); best_rate = 0.0          # new frontier: the KL-anchor "best rate" restarts (harder DR worlds have lower raw win rates)
+                    env.set_dr_scale(nd); env.set_dr_scale_slice(0, int(a.dr0_frac * N), 0.0); best_rate = 0.0          # new frontier: the KL-anchor "best rate" restarts (harder DR worlds have lower raw win rates)
                     if plr is not None: plr.decay_for_new_dr()
                     print(f"  >>> dr_scale -> {nd:.2f} (rolling success {pre_rate:.1%}); PLR priorities of older seeds decayed", flush=True)
             torch.cuda.synchronize(); _t = time.time()

@@ -215,6 +215,7 @@ static void write_obs(ViperEnv* e, int i, float* o) {
         if (!viper_entity(e, c, j->team, &ep, &ev, &rcs, &kind)) continue;
         int vis = (int)((seen >> c) & 1);
         if (kind == EK_ALLY_JET) vis = 1;
+        if (kind == EK_SAM && j->team == 0) vis = 1;   /* pre-briefed / HTS site coordinates: a silent or masked site stays on the display (its RWR flag reads 0) */
         if (kind == EK_MISSILE && e->rwr[i][c] == 3) vis = 1;
         if (kind == EK_MISSILE && e->missiles[c - ENT_MISSILE0].team == j->team) vis = 1;
         if (kind == EK_FRIENDLY_GND && !vis) vis = (v3len(v3sub(ep, j->rb.pos)) < 12000.0f);
@@ -643,9 +644,10 @@ void viper_env_step(ViperEnv* e) {
             /* defeating an inbound SAM missile: a missile that was guiding on us last tick is gone/lost, and we were not hit (bounded: 3 x 0.2 per episode) */
             if (j->alive && a->health_prev > 0.0f && j->health >= a->health_prev - 1e-6f) {
                 uint32_t gone = a->sam_in_prev & ~sam_in;
-                while (gone && a->sam_def_credits < 3) { r += 0.2f; a->sam_def_credits++; gone &= gone - 1u; }
+                while (gone && a->sam_def_credits < 2) { r += 0.05f; a->sam_def_credits++; gone &= gone - 1u; }
             }
             a->sam_in_prev = sam_in; a->health_prev = j->health;
+            if (j->alive) r -= 0.0002f;                                       /* urgency: loitering costs on top of the global time penalty */
             if (sams_alive == 0) success = 1;
             } break;
         case SCEN_CAS:
@@ -678,8 +680,11 @@ void viper_env_step(ViperEnv* e) {
             if (e->scenario_cur == SCEN_SEAD && (j->crash_reason == CRASH_HULL || j->crash_reason == CRASH_SINK || j->crash_reason == CRASH_LATERAL)) r -= 0.4f;
             e->terminals[i] = 1; a->done = 1; e->log.n_crash++;
         }
-        else if (success) { r += 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_success++; e->episode_success = 1; }
-        e->rewards[i] = vclampf(r, -1.5f, 1.0f);      /* -1.5: room for the CFIT penalty (-1.4) */
+        else if (success) { r += e->scenario_cur == SCEN_SEAD ? 1.2f : 1.0f; e->terminals[i] = 1; a->done = 1; e->log.n_success++; e->episode_success = 1; }
+        /* mission timeout with sites still standing is a failed mission, not a free draw */
+        if (truncate && !a->done && e->scenario_cur == SCEN_SEAD && j->alive && sams_alive > 0) r -= 0.75f;
+        /* -1.5: room for the CFIT penalty (-1.4); SEAD +2.5: a SAM kill (+1.0) and the mission win (+1.2) land on the same tick */
+        e->rewards[i] = vclampf(r, -1.5f, e->scenario_cur == SCEN_SEAD ? 2.5f : 1.0f);
         a->ep_return += e->rewards[i];
         if (!a->done) all_done = 0;
     }

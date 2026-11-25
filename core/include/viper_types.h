@@ -172,6 +172,8 @@ enum { SAM_RADAR_OFF = 0, SAM_SEARCH, SAM_TRACK, SAM_LAUNCH };
 typedef struct {
     Vec3 pos; float timer, dwell, cool, blink_left, blink_on, blink_off;
     float range_mult, pk_mult; int8_t target; uint8_t state, alive, missiles;
+    float emit_age;               /* s since the radar last radiated (0 while emitting): HARM launch memory */
+    uint8_t harm_credit;          /* reward bookkeeping: the first HARM launched at this site has been paid */
 } SamState;
 
 enum { GU_HOSTILE_ARMOR = 0, GU_HOSTILE_AAA, GU_FRIENDLY_TROOPS };

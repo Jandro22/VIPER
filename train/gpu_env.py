@@ -134,6 +134,14 @@ class GpuVecEnv:
         episode is a full-DR episode unless it is reset - evaluations and training starts must pass reset=True."""
         self._chk(_lib().viper_cuda_env_set_dr_scale(self.envs.data_ptr(), self.n, float(x), 1 if reset else 0, ctypes.c_void_p(self.stream)))
 
+    def set_dr_scale_slice(self, start, count, x, reset=False):
+        """dr_scale for envs [start, start + count) only: lets one batch mix e.g. 80 % full-DR and 20 % flat worlds."""
+        if count <= 0: return
+        assert 0 <= start and start + count <= self.n
+        ptr = self.envs.data_ptr() + int(start) * self.envs.shape[1]
+        obs_ok = _lib().viper_cuda_env_set_dr_scale(ptr, int(count), float(x), 1 if reset else 0, ctypes.c_void_p(self.stream))
+        self._chk(obs_ok)
+
     def set_substeps(self, sub):
         """physics ticks per decision: 10 = 10 Hz AI (default), 20 = 5 Hz AI."""
         self._chk(_lib().viper_cuda_env_set_substeps(self.envs.data_ptr(), self.n, int(sub), ctypes.c_void_p(self.stream)))

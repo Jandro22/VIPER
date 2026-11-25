@@ -114,6 +114,46 @@ static void cruise(AgentState* a, const JetState* j, Vec3 wp, float alt, float s
     c->gear = 0;
 }
 
+/* flight-path-angle hold: unlike cruise() it can push over, so a missile break does not turn into a zoom to 15-20 km */
+static void sead_cruise(AgentState* a, const JetState* j, Vec3 wp, float alt, float spd, ViperCmd* c) {
+    float h = -j->rb.pos.z, vh = -j->rb.vel.z;
+    float he = wrap_pi(atan2f(wp.y - j->rb.pos.y, wp.x - j->rb.pos.x) - j->yaw);
+    float bank = vclampf(1.4f * he, -55.0f * DEG2RAD, 55.0f * DEG2RAD);
+    c->roll = vclampf(2.0f * (bank - j->roll) - 0.7f * j->rb.omega.x, -1.0f, 1.0f);
+    float gam = atan2f(vh, fmaxf(j->gs, 50.0f)), want = vclampf((alt - h) * 0.00012f, -0.25f, 0.22f);
+    float cr = fmaxf(cosf(j->roll), 0.4f);
+    c->pitch = vclampf(cosf(gam) / cr + 7.0f * (want - gam), 0.1f, 4.0f);
+    if (j->agl < 250.0f && vh < 0.0f) c->pitch = fmaxf(c->pitch, 3.5f);
+    speed_throttle(a, j, spd, c);
+    c->gear = 0;
+}
+
+/* terrain worlds: attack the nearest live site that has no HARM of ours on the way: ingress at medium altitude nose-on, shoot when it radiates (or just did)
+   inside the cone, turn away inside 14 km and re-attack from 30 km */
+static void sead_attack(ViperEnv* e, int i, ViperCmd* c, int* weapon) {
+    JetState* j = &e->jets[i]; AgentState* a = &e->agent[i];
+    const CommanderIntent* in = &a->intent;
+    int best = -1, best_free = 0; float bd = 1e12f;
+    for (int s = 0; s < VIPER_MAX_SAMS; s++) {
+        if (!e->sams[s].alive) continue;
+        int busy = 0;
+        for (int m = 0; m < VIPER_MAX_MISSILES; m++)
+            if (e->missiles[m].active && e->missiles[m].type == MSL_HARM && e->missiles[m].owner == i && e->missiles[m].target == ENT_SAM0 + s) busy = 1;
+        float d = v3len(v3sub(e->sams[s].pos, j->rb.pos));
+        if (best < 0 || (!busy && !best_free) || (!busy == best_free && d < bd)) { best = s; best_free = !busy; bd = d; }
+    }
+    if (best < 0) { sead_cruise(a, j, in->wp, in->des_alt, in->des_speed, c); return; }
+    const SamState* sm = &e->sams[best];
+    float dx = sm->pos.x - j->rb.pos.x, dy = sm->pos.y - j->rb.pos.y, d = sqrtf(dx * dx + dy * dy);
+    if (!a->cycle && d < 14000.0f) a->cycle = 1;
+    else if (a->cycle && d > 30000.0f) a->cycle = 0;
+    Vec3 aim = a->cycle ? v3(j->rb.pos.x - dx / (d + 1.0f) * 30000.0f, j->rb.pos.y - dy / (d + 1.0f) * 30000.0f, 0.0f) : sm->pos;
+    float alt = vclampf(-sm->pos.z + 4500.0f, 4000.0f, 9000.0f);
+    sead_cruise(a, j, aim, alt, 260.0f, c);
+    j->target = (int8_t)(ENT_SAM0 + best);
+    if (j->n_harm > 0 && best_free && d < 45000.0f && viper_harm_eligible(e, i, best)) *weapon = WPN_HARM_BOMB;
+}
+
 static void takeoff_roll(ViperEnv* e, AgentState* a, const JetState* j, ViperCmd* c) {
     float al, cr, hh; viper_runway_frame(&e->runway, j->rb.pos, &al, &cr, &hh);
     float psi = wrap_pi(j->yaw - e->runway.heading);
@@ -314,6 +354,7 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
         if (j->radar_on == 0) j->radar_on = 1;
     } break;
     case MODE_SEAD: {
+        if (e->dr_eff > 0.0f) { sead_attack(e, i, c, weapon); break; }
         cruise(a, j, in->wp, in->des_alt, in->des_speed, c);
         float d = sqrtf((in->wp.x - j->rb.pos.x) * (in->wp.x - j->rb.pos.x) + (in->wp.y - j->rb.pos.y) * (in->wp.y - j->rb.pos.y));
         if (d < 50000.0f && j->n_harm > 0 && !harm_in_flight(e, i)) *weapon = WPN_HARM_BOMB;
@@ -373,7 +414,7 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
         float bank = (e->scenario_cur == SCEN_WVR ? (launch_m >= 0 ? 100.0f : 65.0f) : (launch_m >= 0 ? 80.0f : 38.0f)) * DEG2RAD * (float)a->evade_dir;
         c->roll = vclampf(2.5f * (bank - j->roll) - 0.8f * j->rb.omega.x, -1.0f, 1.0f);
         c->pitch = (launch_m >= 0) ? (j->V < 200.0f ? 4.0f : 6.0f) : 3.0f;
-        if (launch_m >= 0 && e->scenario_cur == SCEN_BVR) {
+        if (launch_m >= 0 && (e->scenario_cur == SCEN_BVR || (e->scenario_cur == SCEN_SEAD && e->dr_eff > 0.0f))) {
             /* beam/notch: bank first, then pull just enough to hold altitude (a 55 deg pull climbed ~4 km and wasted the break) */
             float cr = fmaxf(cosf(j->roll), 0.17f);
             c->pitch = (fabsf(j->roll) > 50.0f * DEG2RAD) ? vclampf(1.1f / cr - 12.0f * fmaxf(j->pitch, 0.0f), 0.3f, 6.5f) : 1.0f;

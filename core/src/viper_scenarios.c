@@ -234,7 +234,7 @@ static void gen_sead(ViperEnv* e) {
             sm->range_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.72f, 1.28f) - 1.0f); sm->pk_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.7f, 1.2f) - 1.0f);
             if (viper_rndf(e, 0.0f, 1.0f) >= e->dr_eff) sm->blink_off = 0.0f;
         } else { sm->range_mult = sm->pk_mult = 1.0f; }
-        sm->target = -1;
+        sm->target = -1; sm->emit_age = sm->state == SAM_RADAR_OFF ? 1000.0f : 0.0f;
     }
     e->sams_total = (uint16_t)ns;
     for (int i = 0; i < n; i++) {
@@ -243,6 +243,9 @@ static void gen_sead(ViperEnv* e) {
         if (e->dr_eff > 0.0f && viper_rndf(e, 0.0f, 1.0f) < 0.4f) { alt = viper_rndf(e, 400.0f, 1800.0f); spd = viper_rndf(e, 200.0f, 300.0f); }   /* low valley ingress: ridge lines can mask the SAM radars */
         spawn_air(e, i, x, y, alt, atan2f(c.y - y, c.x - x) + viper_rndf(e, -0.7f, 0.7f), spd, 0, 2, 2, 3, 0);
         randomize_combat_aircraft(e, &e->jets[i], 0, SCEN_SEAD);
+        /* every episode must be solvable: at least one HARM per site plus one spare (the random loadout left 24 % of DR episodes with fewer HARMs than
+           sites, 12 % with none at all). The loadout draws are kept, so the generated worlds are otherwise unchanged. */
+        if (e->jets[i].n_harm < ns + 1) e->jets[i].n_harm = (int16_t)(ns + 1);
         agent_intent(e, i, MODE_SEAD, v3(c.x, c.y, -ground_msl(e, c.x, c.y)),
                      alt + ground_msl(e, x, y), spd, 1);
     }
@@ -329,7 +332,7 @@ static void gen_sead_legacy(ViperEnv* e) {
         float sam_y = viper_rndf(e, -8000, 8000), sam_x = viper_rndf(e, -5000, 5000);
         sm->pos = v3(c.x + sam_x, c.y + sam_y, -(e->world.ground_elev + 5.0f));
         sm->alive = 1; sm->missiles = 6; sm->state = (viper_rnd(e) & 1) ? SAM_SEARCH : SAM_RADAR_OFF; sm->timer = viper_rndf(e, 0, 8);
-        sm->target = -1;
+        sm->target = -1; sm->emit_age = sm->state == SAM_RADAR_OFF ? 1000.0f : 0.0f;
     }
     e->sams_total = (uint16_t)ns;
     for (int i = 0; i < n; i++) {
