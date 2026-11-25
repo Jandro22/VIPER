@@ -13,7 +13,7 @@ clip: 0.15
 ent_coef: 0.0003
 vf_coef: 0.5
 bc_coef: 0.0
-kl_coef: 0.05
+kl_coef: 0.02
 target_kl: 0.02
 critic_warmup_iters: 30
 value_symlog: true
@@ -31,10 +31,14 @@ cli_horizon: 16
 cli_epochs: 2
 cli_minibatches: 2
 cli_kl_frac: 1.0
-cli_dr_start: 0.0
+cli_dr_start: 0.15
 cli_dr_end: 1.0
 cli_dr_step: 0.15
-cli_dr_thresh: 0.62
-cli_dr_window: 1500
-cli_dr_cooldown: 12
+cli_dr_thresh: 0.60
+cli_dr_window: 1200
+cli_dr_cooldown: 8
 cli_kl_refresh_iters: 100
+cli_kl_refresh_iters: 60
+cli_router_lr_mult: 3.0
+cli_router_init_std: 0.05
+cli_expert_noise: 0.06

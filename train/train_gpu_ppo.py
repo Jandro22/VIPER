@@ -22,13 +22,13 @@ from plr import PrioritizedLevelReplay
 from telemetry import JsonlLogger, probe_routing, inject_config_defaults
 
 
-def build_net(init, fast, dev, mlp=False, legacy=False):
+def build_net(init, fast, dev, mlp=False, legacy=False, router_std=0.02, expert_noise=0.03):
     if init:
         ck = torch.load(init, map_location=dev, weights_only=False)
         sd = ck["model"] if "model" in ck else ck
         if legacy:                                   # keep a legacy DeepSets checkpoint as legacy (no MoE upgrade)
             net = ViperNet.from_state_dict(sd).to(dev); net.load_state_dict(sd); return net
-        return ViperNet.upgrade_from_state_dict(sd).to(dev)
+        return ViperNet.upgrade_from_state_dict(sd, router_std, expert_noise).to(dev)
     return (ViperNet.mlp() if mlp else ViperNet.fast() if fast else ViperNet()).to(dev)
 
 
@@ -56,6 +56,10 @@ def main():
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
     ap.add_argument("--critic-warmup-iters", type=int, default=None)
     ap.add_argument("--no-plr", action="store_true", help="disable prioritized randomized episode replay")
+    ap.add_argument("--router-lr-mult", type=float, default=1.0, help="LR multiplier for the token/task router weights (3 = unchain MoE specialisation)")
+    ap.add_argument("--router-init-std", type=float, default=0.02, help="std of the router init when a legacy checkpoint is upgraded to Soft-MoE")
+    ap.add_argument("--expert-noise", type=float, default=0.03, help="relative perturbation of the cloned token experts on upgrade (symmetry breaking)")
+    ap.add_argument("--min-best-episodes", type=int, default=500, help="episodes in the rolling window before a (dr_scale, rate) best checkpoint may be saved")
     ap.add_argument("--log-jsonl", default=None, help="append one JSON line per log interval (routing/expert diagnostics included; see telemetry.py)")
     inject_config_defaults(ap)
     a = ap.parse_args()
@@ -78,14 +82,18 @@ def main():
     if plr is not None and a.init:
         prior_ck = torch.load(a.init, map_location="cpu", weights_only=False)
         if prior_ck.get("plr") is not None: plr.load_state_dict(prior_ck["plr"])
-    net = build_net(a.init, a.fast_net, dev, a.mlp_net, a.legacy_net)
+    net = build_net(a.init, a.fast_net, dev, a.mlp_net, a.legacy_net, a.router_init_std, a.expert_noise)
     H = net.hidden
     kl_coef = float(c.get("kl_coef", 0.0))
     anchor = None
     if kl_coef > 0:
         anchor = ViperNet.from_state_dict(net.state_dict()).to(dev); anchor.load_state_dict(net.state_dict()); anchor.eval()
         for p_ in anchor.parameters(): p_.requires_grad_(False)
-    opt = torch.optim.Adam(net.parameters(), lr=float(c.get("lr", 1e-4)), eps=1e-5, fused=True, capturable=bool(a.update_graph))
+    base_lr = float(c.get("lr", 1e-4))
+    r_params = [p_ for n_, p_ in net.named_parameters() if "router" in n_]
+    o_params = [p_ for n_, p_ in net.named_parameters() if "router" not in n_]
+    groups = [{"params": o_params, "lr": base_lr, "lr_mult": 1.0}] + ([{"params": r_params, "lr": base_lr * a.router_lr_mult, "lr_mult": a.router_lr_mult}] if r_params else [])
+    opt = torch.optim.Adam(groups, lr=base_lr, eps=1e-5, fused=True, capturable=bool(a.update_graph))
     ug = {"graph": None}
     gamma, lam = float(c.get("gamma", 0.995)), float(c.get("gae_lambda", 0.95))
     # value normalisation: the critic head predicts symlog(return); GAE runs on the decoded (real-unit) values, so a larger gamma
@@ -110,6 +118,11 @@ def main():
     lr0 = opt.param_groups[0]["lr"]
     tel = JsonlLogger(a.log_jsonl, meta={"tool": "train_gpu_ppo", "config": a.config, "args": vars(a), "net": net.architecture})
     aux_last = kl_last = None
+    best_key, best_saved = (-1.0, -1.0), False
+
+    def save_ckpt(path, extra):
+        torch.save({"model": net.state_dict(), "steps": steps, "level": level, "plr": plr.state_dict() if plr is not None else None,
+                    "dr_curriculum": drc.state_dict() if drc is not None else None, **extra}, path)
     use_teacher = bc0 > 0
     league = a.league or bool(c.get("league", False))
     nc, nh = int(0.5 * N), int(0.3 * N)
@@ -271,7 +284,7 @@ def main():
 
         t_u = time.time(); net.train()
         if total < 1e9:
-            for g in opt.param_groups: g["lr"] = lr0 * max(0.1, 1 - steps / total)
+            for g in opt.param_groups: g["lr"] = lr0 * g.get("lr_mult", 1.0) * max(0.1, 1 - steps / total)
         pg_on = it >= warm
         bc_coef = max(bc_floor if bc0 > 0 else 0.0, bc0 * max(0.0, 1 - it / max(1, bc_iters)))
         stop = False
@@ -381,7 +394,7 @@ def main():
                 drc.observe(dE, dS)
                 pre_rate = drc.rate; nd = drc.maybe_advance(it)
                 if nd is not None:
-                    env.set_dr_scale(nd)
+                    env.set_dr_scale(nd); best_rate = 0.0          # new frontier: the KL-anchor "best rate" restarts (harder DR worlds have lower raw win rates)
                     if plr is not None: plr.decay_for_new_dr()
                     print(f"  >>> dr_scale -> {nd:.2f} (rolling success {pre_rate:.1%}); PLR priorities of older seeds decayed", flush=True)
             torch.cuda.synchronize(); _t = time.time()
@@ -399,13 +412,15 @@ def main():
                         moe_bal_loss=None if net.last_balance_loss is None or net.architecture != "token_moe" else float(net.last_balance_loss.detach()),
                         lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te,
                         **probe_routing(net, obs_b[0]))
+            if drc is not None and te >= a.min_best_episodes and (drc.scale, rate) > best_key:
+                best_key = (drc.scale, rate); save_ckpt(out, {"best": {"dr_scale": drc.scale, "rate": rate, "it": it, "episodes": te}}); best_saved = True
             if te >= min_eps and rate >= up and level < max_level:
-                level += 1; env.set_curriculum(level); hist = []; print(f"  >>> curriculum -> level {level}", flush=True)
-    torch.save({"model": net.state_dict(), "steps": steps, "level": level,
-                "plr": plr.state_dict() if plr is not None else None,
-                "dr_curriculum": drc.state_dict() if drc is not None else None}, out)
+                level += 1; env.set_curriculum(level); hist = []; best_rate = 0.0; print(f"  >>> curriculum -> level {level}", flush=True)
+    final_path = os.path.splitext(out)[0] + "_final.pt"
+    save_ckpt(final_path, {"final": True})
+    if not best_saved: save_ckpt(out, {"final": True})             # no curriculum / never enough episodes: --out is the final policy (unchanged behaviour)
     tel.close()
-    print("saved", out, f"{steps:,} steps in {(time.time()-t_start)/60:.1f} min", flush=True)
+    print("saved", out, f"(best by (dr_scale, rate): {best_key[0]:.2f}, {best_key[1]:.1%})" if best_saved else "(final)", "and", final_path, f"{steps:,} steps in {(time.time()-t_start)/60:.1f} min", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
-# SEAD level 2, Soft-MoE + PLR + auxiliary belief with progressive DR.
+# Cycle 3 Exp 3A: SEAD level 2 mountain-DR climb (0.25 -> 1.0) from unified_gpu_v6 with a moving KL anchor and 3x router LR.
+#   python train/train_gpu_ppo.py --config train/configs/dr_sead_softmoe.yaml --init train/checkpoints/unified_gpu_v6.pt --minutes 5 --out train/checkpoints/exp3a_sead_dr.pt --log-jsonl train/logs/exp3a_sead_dr.jsonl
 name: dr_sead_softmoe
 scenario: sead
-seed: 21
+seed: 41
 curriculum_start: 2
 curriculum_max: 2
 advance_success: 0.75
@@ -13,7 +14,7 @@ clip: 0.15
 ent_coef: 0.0003
 vf_coef: 0.5
 bc_coef: 0.0
-kl_coef: 0.05
+kl_coef: 0.02
 target_kl: 0.02
 critic_warmup_iters: 30
 value_symlog: true
@@ -31,10 +32,14 @@ cli_horizon: 16
 cli_epochs: 2
 cli_minibatches: 2
 cli_kl_frac: 1.0
-cli_dr_start: 0.0
+cli_dr_start: 0.25
 cli_dr_end: 1.0
 cli_dr_step: 0.15
-cli_dr_thresh: 0.72
-cli_dr_window: 1500
-cli_dr_cooldown: 12
+cli_dr_thresh: 0.68
+cli_dr_window: 1200
+cli_dr_cooldown: 8
 cli_kl_refresh_iters: 100
+cli_kl_refresh_iters: 60
+cli_router_lr_mult: 3.0
+cli_router_init_std: 0.05
+cli_expert_noise: 0.06

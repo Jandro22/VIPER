@@ -133,26 +133,26 @@ def consumed(src_name):
 ppo_keys, ppo_flags = consumed("train_gpu_ppo.py"); gate_keys, gate_flags = consumed("train_gate.py")
 dr_flags = set(re.findall(r'add_argument\("--([a-z0-9-]+)"', open(os.path.join(HERE, "dr_curriculum.py"), encoding="utf-8").read()))
 ppo_flags |= dr_flags; gate_flags |= dr_flags
-for fname, keys, flags in (("dr_gate_mixed.yaml", gate_keys, gate_flags), ("dr_softmoe_mixed.yaml", ppo_keys, ppo_flags), ("dr_bvr_softmoe.yaml", ppo_keys, ppo_flags)):
+for fname, keys, flags in (("dr_gate_mixed.yaml", gate_keys, gate_flags), ("dr_softmoe_mixed.yaml", ppo_keys, ppo_flags), ("dr_bvr_softmoe.yaml", ppo_keys, ppo_flags), ("dr_sead_softmoe.yaml", ppo_keys, ppo_flags)):
     cfg = tl.read_flat_yaml(os.path.join(cfg_dir, fname))
     unknown = [k for k in cfg if not (k.startswith("specialist_") or (k.startswith("cli_") and k[4:].replace("_", "-") in flags) or k in keys or k == "name")]
     check(f"{fname}: every key is consumed by the trainer (no typos)", not unknown, f"(unknown {unknown})")
     g = lambda k, dflt=None: cfg.get(k, dflt)
-    ok = (cfg.get("cli_dr_start") == 0.0 and cfg.get("cli_dr_end") == 1.0 and cfg.get("cli_dr_step", 0) > 0 and 0 < cfg.get("cli_dr_thresh", 0) < 1
-          and 0 < g("gamma", 0.99) < 1 and 0 < g("clip", 0.2) <= 0.2 and g("lr", 1e-4) <= 1e-4 and cfg.get("cli_epochs", 1) >= 1 and cfg.get("scenario") in ("mixed", "bvr"))
+    ok = (0.0 <= cfg.get("cli_dr_start", -1) <= 0.25 and cfg.get("cli_dr_end") == 1.0 and cfg.get("cli_dr_step", 0) > 0 and 0 < cfg.get("cli_dr_thresh", 0) < 1
+          and 0 < g("gamma", 0.99) < 1 and 0 < g("clip", 0.2) <= 0.2 and g("lr", 1e-4) <= 1e-4 and cfg.get("cli_epochs", 1) >= 1 and cfg.get("scenario") in ("mixed", "bvr", "sead"))
     check(f"{fname}: value ranges are sane / conservative", ok)
 sm, bv, gt = (tl.read_flat_yaml(os.path.join(cfg_dir, f)) for f in ("dr_softmoe_mixed.yaml", "dr_bvr_softmoe.yaml", "dr_gate_mixed.yaml"))
-check("dr_softmoe_mixed: 8192 x 16, 2 epochs, kl-frac 1.0, PLR + aux", (sm["cli_envs"], sm["cli_horizon"], sm["cli_epochs"], sm["cli_kl_frac"], sm["plr"], sm["aux_coef"] > 0) == (8192, 16, 2, 1.0, True, True))
+check("dr_softmoe_mixed: 8192 x 16, 2 epochs, kl-frac 1.0, PLR + aux", (sm["cli_envs"], sm["cli_horizon"], sm["cli_epochs"], sm["cli_kl_frac"], sm["plr"], sm["aux_coef"] > 0) == (8192, 16, 2, 1.0, True, True) and sm["kl_coef"] == 0.02 and sm["cli_kl_refresh_iters"] == 60)
 check("dr_bvr_softmoe: gamma 0.997 + symlog value + PLR + aux, scenario bvr", (bv["gamma"], bv["value_symlog"], bv["plr"], bv["aux_coef"] > 0, bv["scenario"]) == (0.997, True, True, True, "bvr"))
 check("dr_gate_mixed: five specialists, thresh 0.65, step 0.1", all(f"specialist_{n}" in gt for n in ("traffic", "bvr", "wvr", "sead", "cas")) and gt["cli_dr_thresh"] == 0.65 and gt["cli_dr_step"] == 0.1)
 # config defaults are applied, explicit flags win, typos are errors
 import argparse
 ap = argparse.ArgumentParser(); ap.add_argument("--config"); ap.add_argument("--envs", type=int, default=1); ap.add_argument("--horizon", type=int, default=2)
-ap.add_argument("--epochs", type=int); ap.add_argument("--minibatches", type=int)
+ap.add_argument("--kl-refresh-iters", type=int, default=0); ap.add_argument("--router-lr-mult", type=float); ap.add_argument("--router-init-std", type=float); ap.add_argument("--expert-noise", type=float); ap.add_argument("--epochs", type=int); ap.add_argument("--minibatches", type=int)
 import dr_curriculum; dr_curriculum.add_args(ap); ap.add_argument("--kl-frac", type=float, default=0.25)
 applied = tl.inject_config_defaults(ap, ["--config", os.path.join(cfg_dir, "dr_softmoe_mixed.yaml"), "--horizon", "7"])
 ns = ap.parse_args(["--config", os.path.join(cfg_dir, "dr_softmoe_mixed.yaml"), "--horizon", "7"])
-check("config injects defaults, CLI overrides them", ns.envs == 8192 and ns.horizon == 7 and ns.kl_frac == 1.0 and ns.dr_start == 0.0 and ns.dr_thresh == 0.65 and "envs" in applied)
+check("config injects defaults, CLI overrides them", ns.envs == 8192 and ns.horizon == 7 and ns.kl_frac == 1.0 and ns.dr_start == 0.15 and ns.dr_thresh == 0.60 and "envs" in applied)
 with tempfile.TemporaryDirectory() as d:
     bad = os.path.join(d, "bad.yaml"); open(bad, "w").write("cli_envss: 4\n")
     ap2 = argparse.ArgumentParser(); ap2.add_argument("--config"); ap2.add_argument("--envs", type=int)

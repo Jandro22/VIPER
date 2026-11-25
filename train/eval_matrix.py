@@ -4,6 +4,7 @@ Checkpoint kinds (auto-detected):
   *.pt                      PyTorch ViperNet checkpoint (legacy DeepSets or Soft-MoE), run with torch
   *.bin                     one C99 net (export_c99.py) - evaluated through the C99 router with the same net in all five slots
                             (note: the router keeps one GRU state per specialist slot, so state is not carried across a specialist switch)
+  random | zero             policy-independent floors (uniform-random / all-zero actions)
   <dir>                     C99 router directory (traffic/bvr/wvr/sead/cas .bin, optional gate.vgt)
 usage: python train/eval_matrix.py CKPT [--dr 0 0.5 1] [--modes traffic bvr wvr sead cas mixed] [--seeds 3] [--episodes 120]
 Needs the built Python extension (viper_binding) - searched in bindings/puffer, then $VIPER_BINDINGS."""
@@ -33,7 +34,9 @@ class Agent:
         import viper_binding as vb
         self.vb, self.torch, self.n = vb, torch, n_envs
         self.kind, self.tmp = None, None
-        if os.path.isdir(path):
+        if path in ("random", "zero"):                    # policy-independent floors: uniform-random / all-zero actions
+            self.kind, self.mode, self.rng = "baseline", path, np.random.default_rng(0)
+        elif os.path.isdir(path):
             self.kind, self.dir = "router", path
         elif path.endswith(".bin"):
             self.kind, self.tmp = "router", tempfile.mkdtemp(prefix="evm_router_")
@@ -46,6 +49,7 @@ class Agent:
         self.reset()
 
     def reset(self):
+        if self.kind == "baseline": return
         if self.kind == "router":
             self.router = self.vb.router_load(self.dir, self.n)
             self.act = np.zeros((self.n, 7), np.int32); self.used = np.zeros(self.n, np.uint8)
@@ -53,6 +57,10 @@ class Agent:
             self.h = self.net.initial_state(self.n, self.dev)
 
     def step_actions(self, env):
+        if self.kind == "baseline":
+            n = env.observations.shape[0]
+            if self.mode == "zero": return np.zeros((n, 7), np.int32)
+            return np.stack([self.rng.integers(0, b, n) for b in (11, 11, 7, 5, 2, 5, 4)], 1).astype(np.int32)
         if self.kind == "router":
             self.vb.router_step(env._h, self.router, self.act, self.used)
             return self.act

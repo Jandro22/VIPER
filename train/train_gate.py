@@ -94,6 +94,11 @@ def main():
     done_b = torch.zeros(T, N, device=dev); trunc_b = torch.zeros(T, N, device=dev)
     fobs_b = torch.zeros(T, N, 289, device=dev)
     tel = JsonlLogger(a.log_jsonl, meta={"tool": "train_gate", "config": a.config, "args": vars(a)}); tel_prev = (0, 0)
+    best_key, best_saved = (-1.0, -1.0), False
+
+    def save_gate(path, extra):
+        torch.save({"model": gate.state_dict(), "steps": steps, "level": level, "specialists": paths,
+                    "plr": plr.state_dict() if plr is not None else None, **extra}, path)
     start = time.time(); steps = 0; it = 0; tm = {'rollout': 0.0, 'plr': 0.0, 'update': 0.0}
     while (time.time() - start) / 60 < a.minutes:
         if plr is not None:
@@ -177,10 +182,13 @@ def main():
                     if plr is not None: plr.decay_for_new_dr()
                     print(f"  >>> dr_scale -> {nd:.2f} (rolling success {pre_rate:.1%})", flush=True)
             total = max(1, wins[0]); rate = wins[1] / total
+            if drc is not None and drc.episodes >= 500 and (drc.scale, drc.rate) > best_key:
+                best_key = (drc.scale, drc.rate); save_gate(out, {"best": {"dr_scale": drc.scale, "rate": drc.rate, "it": it}}); best_saved = True
             if total >= int(cfg.get("curriculum_min_episodes", 400)) and rate >= float(cfg.get("advance_success", 0.7)) and level < max_level:
                 level += 1; env.set_curriculum(level)
-    torch.save({"model": gate.state_dict(), "steps": steps, "level": level,
-                "specialists": paths, "plr": plr.state_dict() if plr is not None else None}, out)
+    final_path = os.path.splitext(out)[0] + "_final.pt"
+    save_gate(final_path, {"final": True})
+    if not best_saved: save_gate(out, {"final": True})
     tel.close()
     print("saved", out, flush=True)
 
