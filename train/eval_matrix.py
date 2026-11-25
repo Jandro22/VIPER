@@ -95,7 +95,9 @@ def main():
     ap.add_argument("--episodes", type=int, default=120, help="episodes per (mode, dr, seed) cell")
     ap.add_argument("--envs", type=int, default=64)
     ap.add_argument("--seed-base", type=int, default=1000)
+    ap.add_argument("--mixed-level", type=int, default=None, help="override the mixed scenario level for this evaluation")
     a = ap.parse_args()
+    if a.mixed_level is not None: LEVELS["mixed"] = a.mixed_level
     agent = Agent(a.checkpoint, a.envs)
     t0 = time.time(); table = {}
     for dr in a.dr:

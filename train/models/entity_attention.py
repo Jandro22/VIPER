@@ -275,9 +275,10 @@ class ViperNet(nn.Module):
         dst["enc.gate.weight"] = sd["enc.gate.weight"]
         dst["enc.gate.bias"] = sd["enc.gate.bias"]
         for i in range(4):
-            dst[f"enc.token_experts.{i}.weight"] = sd["enc.mlp.2.weight"]
-            dst[f"enc.token_experts.{i}.bias"] = sd["enc.mlp.2.bias"]
-        dst["enc.token_router.weight"].zero_(); dst["enc.token_router.bias"].zero_()
+            w = sd["enc.mlp.2.weight"]
+            dst[f"enc.token_experts.{i}.weight"] = w + torch.randn_like(w) * (0.03 * w.std())
+            dst[f"enc.token_experts.{i}.bias"] = sd["enc.mlp.2.bias"].clone()
+        dst["enc.token_router.weight"].normal_(0.0, 0.02); dst["enc.token_router.bias"].zero_()
         for name in ("self_q", "self_k", "self_v", "self_out"):
             dst[f"enc.{name}.weight"].zero_()
             if f"enc.{name}.bias" in dst: dst[f"enc.{name}.bias"].zero_()
@@ -290,9 +291,9 @@ class ViperNet(nn.Module):
         if old.use_gru:
             for name in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
                 dst[f"gru_seq.{name}_l0"] = sd[f"gru.{name}"].clone()
-        dst["task_moe.router.weight"].zero_(); dst["task_moe.router.bias"].zero_()
+        dst["task_moe.router.weight"].normal_(0.0, 0.02); dst["task_moe.router.bias"].zero_()
         for i in range(4):
-            dst[f"task_moe.experts.{i}.3.weight"].zero_()
+            dst[f"task_moe.experts.{i}.3.weight"].normal_(0.0, 0.0005)
             dst[f"task_moe.experts.{i}.3.bias"].zero_()
         net.load_state_dict(dst)
         return net

@@ -301,8 +301,16 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
     } break;
     case MODE_ENGAGE_AIR: case MODE_ESCORT: {
         float r; int t = nearest_tracked_enemy(e, i, &r);
-        if (t >= 0) { j->target = (int8_t)t; pursue(e, i, &e->jets[t], c, weapon); }
-        else cruise(a, j, in->wp, in->des_alt, in->des_speed, c);
+        if (t >= 0) {
+            j->target = (int8_t)t;
+            /* Keep the last observed contact position for radar reacquisition.
+               These agent scratch fields are unused in airborne combat. */
+            if (e->scenario_cur == SCEN_BVR) { a->ap_i = e->jets[t].rb.pos.x; a->hold_timer = e->jets[t].rb.pos.y; a->cycle = 1; }
+            pursue(e, i, &e->jets[t], c, weapon);
+        } else {
+            Vec3 search = (e->scenario_cur == SCEN_BVR && a->cycle) ? v3(a->ap_i, a->hold_timer, in->wp.z) : in->wp;
+            cruise(a, j, search, in->des_alt, in->des_speed, c);
+        }
         if (j->radar_on == 0) j->radar_on = 1;
     } break;
     case MODE_SEAD: {
@@ -362,31 +370,28 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
             if (fabsf(rel_body.y) > 25.0f) a->evade_dir = (rel_body.y > 0.0f) ? -1 : 1;
             else a->evade_dir = ((i + (launch_m >= 0 ? launch_m : lock_jet)) & 1) ? 1 : -1;
         }
-        float bank = (launch_m >= 0 ? 100.0f : 65.0f) * DEG2RAD * (float)a->evade_dir;
+        float bank = (e->scenario_cur == SCEN_WVR ? (launch_m >= 0 ? 100.0f : 65.0f) : (launch_m >= 0 ? 55.0f : 38.0f)) * DEG2RAD * (float)a->evade_dir;
         c->roll = vclampf(2.5f * (bank - j->roll) - 0.8f * j->rb.omega.x, -1.0f, 1.0f);
         c->pitch = (launch_m >= 0) ? (j->V < 200.0f ? 4.0f : 6.0f) : 3.0f;
         c->throttle = 1.0f; c->ab = 1.0f; c->gear = 0; c->speedbrake = 0.0f;
     } else {
         a->evade_dir = 0;
     }
-    /* Combat turns need bank before load: otherwise lift points upward and
-       turns become a zoom climb. Low terrain recovery takes precedence. */
-    int combat = in->mode == MODE_ENGAGE_AIR || in->mode == MODE_ESCORT ||
-                 in->mode == MODE_SEAD || launch_m >= 0 || lock_jet >= 0;
     int terrain_recovery = j->agl < 600.0f && (j->pitch < -0.1f || j->agl < 300.0f);
     if (!j->wow && j->gear_pos < 0.5f) {
-        if (terrain_recovery) {
+        if (e->scenario_cur == SCEN_WVR && terrain_recovery) {
             c->pitch = fmaxf(c->pitch, 4.0f);
             c->roll = vclampf(-2.0f * j->roll, -1.0f, 1.0f);
-        } else {
-            if (combat && fabsf(j->roll) < 65.0f * DEG2RAD) c->pitch = fminf(c->pitch, 1.5f);
+        } else if (!terrain_recovery && (e->scenario_cur == SCEN_WVR || j->agl > 600.0f)) {
+            if (e->scenario_cur == SCEN_WVR && fabsf(j->roll) < 65.0f * DEG2RAD)
+                c->pitch = fminf(c->pitch, 1.5f);
             if (j->pitch > 22.0f * DEG2RAD) {
-                /* Unload decisively: 1 G alone can hold an existing climb. */
                 c->pitch = fminf(c->pitch, 0.3f);
-                if (j->pitch > 35.0f * DEG2RAD)
+                if (e->scenario_cur != SCEN_WVR || j->pitch > 35.0f * DEG2RAD)
                     c->roll = vclampf(-2.0f * j->roll, -1.0f, 1.0f);
             }
-            if (combat && j->V < 195.0f && j->agl > 600.0f) c->pitch = fminf(c->pitch, 1.0f);
+            if (e->scenario_cur == SCEN_WVR && j->V < 195.0f && j->agl > 600.0f)
+                c->pitch = fminf(c->pitch, 1.0f);
         }
     }
     /* Dispense chaff when the RWR reports an active missile launch. */

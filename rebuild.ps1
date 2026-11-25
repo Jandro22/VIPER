@@ -5,6 +5,8 @@ cmd /c ".\build.bat"
 if ($LASTEXITCODE -ne 0) { throw "C build failed" }
 & (Join-Path $PSScriptRoot "build\test_weapons.exe")
 if ($LASTEXITCODE -ne 0) { throw "SAM weapons regression test failed" }
+& (Join-Path $PSScriptRoot "build\test_bvr_recommit.exe")
+if ($LASTEXITCODE -ne 0) { throw "BVR recommit regression test failed" }
 $ext = Join-Path $PSScriptRoot "bindings\puffer"
 Get-ChildItem $ext -Filter "viper_binding*.pyd" | Remove-Item -Force
 Remove-Item -Recurse -Force (Join-Path $ext "build") -ErrorAction SilentlyContinue
