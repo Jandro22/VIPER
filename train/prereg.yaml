@@ -1,0 +1,63 @@
+# Pre-registration of the ablation ladder (design doc rev. C, sections 9.3 and 10).  Committed BEFORE any training run.
+# Changing a gate after a run has started invalidates that rung.  Read by train/eval_matrix.py (--prereg).
+#
+# Protocol: 5 training seeds on gating rungs (3 exploratory); evaluation = first episode of each of n >= 500 fixed seeds per
+# cell, shared by every arm (common random numbers); Wilson 95 % interval per cell; t-interval over training seeds for the arm
+# mean.  A gate passes only if the point estimate meets the target AND the lower 95 % bound of the paired difference against
+# the stated baseline is > 0.  One primary metric per rung; non-regression conditions are ANDed.  No OR-gates.
+protocol_gating_seeds: 5
+protocol_exploratory_seeds: 3
+protocol_eval_episodes: 500
+protocol_eval_seed_base: 5000011
+protocol_levels: traffic=3 bvr=2 wvr=2 sead=2 cas=2 mixed=3
+protocol_decision: greedy
+
+# Rung 0: v1 (commit 1752d82), no BC, no hold-fire variant, same seeds and env steps, in this harness.
+rung0_code: 1752d82
+rung0_primary: sead_dr1_win
+rung0_target: reproduce-cycle9-within-ci
+rung0_reports: noise-floor traffic_dr1_win bvr_dr0_win wvr_dr0_win cas_dr1_win
+
+# Rung 1a: legacy encoder + legacy observation + mask bits + FPEC v2 actions, 10 Hz, no teacher.
+rung1a_config: train/configs/v2_rung1a.yaml
+rung1a_baseline: rung0
+rung1a_primary: sead_dr1_win >= 0.78
+rung1a_primary_margin: paired_diff_vs_baseline_lower95 > 0 and diff >= 0.10
+rung1a_nonregression: traffic_dr1_win >= baseline - 0.02
+rung1a_secondary_report: bvr_dr1_win wvr_dr1_win
+rung1a_note: reward is the unified reward of section 8.3; the Sprint 1 random-masked floor on SEAD (~0.55-0.60) is reported next to the result
+
+# Rung 1b: + FCC observation, executive state, hard masks, 10 Hz; script prior allowed (script-from-obs gate passed).
+rung1b_config: train/configs/v2_rung1b.yaml
+rung1b_baseline: rung0
+rung1b_primary: sead_dr1_win >= 0.83
+rung1b_and_cas: cas_dr1_win >= 0.50
+rung1b_and_bvr: bvr_dr0_win >= 0.30
+rung1b_and_waste: illegal_fire_waste_rate == 0
+rung1b_nonregression: every other single-task cell >= rung1a - 0.02
+
+# Rung 1c: 5 vs 10 Hz with sticky / smoothed commands; WVR closure sensitivity.
+rung1c_primary: wvr_dr1_win + bvr_dr1_win   # choose the rate with the larger sum
+rung1c_report: wvr_closure_sensitivity dither_daz_flips_per_s env_ms infer_ms
+
+# Rung 1d (conditional): commit head, only if 1c shows dither.
+rung1d_trigger: dither_daz_flips_per_s > 0.5
+rung1d_primary: dither_daz_flips_per_s decreases with paired upper95 < 0
+rung1d_nonregression: primary task success >= rung1c - 0.02
+
+# Rung 2: typed entity attention (+ optional self-attention) + AR pointer + WVR residual + width sweep + mixed arenas.
+rung2_config: train/configs/v2_rung2.yaml
+rung2_primary: mean(sead_dr1_win, mixed_dr1_win) >= rung1b + 0.05
+rung2_and_probe: specialisation probe passes (each head top type >= 0.40 mass, >= 2 distinct top types) and knock-out drops the claimed type
+rung2_nonregression: no single-task cell below rung1b - 0.02
+rung2_width_sweep: 0.5 1.0 2.0
+
+# Rung 3: GRU belief + auxiliary losses (already in rung 2's network: evaluated by ablating the auxiliary loss).
+rung3_primary: belief_prediction_mse decreases vs no-aux arm
+rung3_report: mask_recovery_behaviour
+
+# Rung 4: sensor noise / gimbal / latency / FCC error + PFSP league + exploiters + frozen Elo anchors.
+rung4_config: train/configs/v2_rung4.yaml
+rung4_primary: elo_vs_frozen_anchors monotone non-decreasing over checkpoints
+rung4_and_holdout: held-out exploiter (never in the training pool) win rate against the final agent < 0.5
+rung4_nonregression: no per-task regression > 0.02 at any checkpoint
