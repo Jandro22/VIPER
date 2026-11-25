@@ -1,15 +1,20 @@
-"""gpu_env.py - GpuVecEnv: N full ViperEnv instances living in VRAM (bindings/cuda/viper_cuda_env.dll).
-All buffers (obs, actions, rewards, terminals, truncations, final obs/priv, privileged, teacher actions) are torch CUDA
-tensors; nothing crosses PCIe inside a training step."""
+"""gpu_env.py - GpuVecEnv: N full ViperEnv instances living in VRAM (bindings/cuda/viper_cuda_env.dll), v2 interface.
+
+All buffers (obs, masks, actions, rewards, terminals, truncations, final obs/mask/priv, privileged, aux, teacher actions) are
+torch CUDA tensors; nothing crosses PCIe inside a training step.  obs_mode "v2" gives the entity observation; "legacy" gives the
+289 v1 floats followed by the mask bits (Ablation 1a)."""
 import ctypes
 import os
+import sys
 
 import numpy as np
 import torch
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OBS_DIM, PRIV_DIM, AUX_DIM, NB = 289, 16, 6, 7
-SCENARIOS = {"traffic": 0, "bvr": 1, "wvr": 2, "sead": 3, "cas": 4, "mixed": 5, "a2a": 6, "sead_cas": 7}
+sys.path.insert(0, os.path.join(ROOT, "train"))
+from iface import (OBS_DIM, LEGACY_OBS_DIM, MASK_DIM, NB, PRIV_DIM, AUX_DIM, N_METRICS, SCENARIOS, SCHEMA_HASH)  # noqa: E402
+
+DBG_DIM = 40
 _dll = None
 
 
@@ -17,82 +22,129 @@ def _lib():
     global _dll
     if _dll is None:
         d = ctypes.CDLL(os.path.join(ROOT, "bindings", "cuda", "viper_cuda_env.dll"))
-        d.viper_cuda_env_init_host.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        d.viper_cuda_env_bind.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 7
-        d.viper_cuda_env_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-        d.viper_cuda_env_privileged.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_auxiliary.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_episode_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_set_episode_samples.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_teacher.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_set_curriculum.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-        d.viper_cuda_terrain_query.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_set_dr_scale.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_void_p]
-        d.viper_cuda_env_set_substeps.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-        d.viper_cuda_env_log.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_red_obs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_red_act.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_red_cfg.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        assert d.viper_cuda_env_setup() == 0
+        P, I, U, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_float
+        sig = {
+            "viper_cuda_env_setup": [ctypes.c_char_p], "viper_cuda_env_init_host": [P, I, U, I, I],
+            "viper_cuda_env_bind": [P, I] + [P] * 10, "viper_cuda_env_bind_host": [P, I] + [P] * 9,
+            "viper_cuda_env_step": [P, I, P], "viper_cuda_env_step_host": [P, I], "viper_cuda_env_write_obs": [P, I, P],
+            "viper_cuda_env_privileged": [P, I, P, P], "viper_cuda_env_auxiliary": [P, I, P, P], "viper_cuda_env_metrics": [P, I, P, P],
+            "viper_cuda_env_episode_info": [P, I, P, P, P], "viper_cuda_env_set_episode_samples": [P, I, P, P, P],
+            "viper_cuda_env_teacher": [P, I, P, P], "viper_cuda_env_set_curriculum": [P, I, I, P],
+            "viper_cuda_env_set_dr_scale": [P, I, F, I, P], "viper_cuda_env_set_substeps": [P, I, I, P], "viper_cuda_env_log": [P, I, P, P],
+            "viper_cuda_env_config": [P, I, I, I, I, I, I, F, F, P], "viper_cuda_env_noise": [P, I, F, F, F, F, F, I, P],
+            "viper_cuda_env_red_obs": [P, I, P, P, P], "viper_cuda_env_red_act": [P, I, P, P], "viper_cuda_env_red_cfg": [P, I, P, P, P],
+            "viper_cuda_env_debug": [P, I, P, P], "viper_cuda_env_debug_host": [P, I, P],
+            "viper_cuda_terrain_query": [I, F, F, F, I, P, P, P],
+        }
+        for name, args in sig.items():
+            getattr(d, name).argtypes = args
+        d.viper_cuda_env_schema.restype = ctypes.c_uint
+        rc = d.viper_cuda_env_setup(os.path.join(ROOT, "core", "data", "dlz_lut.bin").encode())
+        if rc != 0:
+            raise RuntimeError(f"viper_cuda_env_setup failed ({rc}): -2 = DLZ table missing (tools/build_dlz.ps1)")
+        if d.viper_cuda_env_schema() != SCHEMA_HASH:
+            raise RuntimeError(f"SCHEMA MISMATCH: dll {d.viper_cuda_env_schema():08x} python {SCHEMA_HASH:08x} - rebuild bindings/cuda/build_env.ps1")
         _dll = d
     return _dll
 
 
 class GpuVecEnv:
-    def __init__(self, num_envs=4096, scenario="traffic", curriculum=0, seed=1):
+    def __init__(self, num_envs=4096, scenario="traffic", curriculum=0, seed=1, obs_mode="v2", hz=5, frame=1, mixed_frac=0.0):
+        """mixed_frac > 0: that share of the envs runs the mixed-threat arena instead of `scenario`."""
         d = _lib()
         self.n, self.num_agents = num_envs, 1
         self.scenario_name = scenario
+        self.obs_mode = obs_mode
+        self.obs_dim = LEGACY_OBS_DIM if obs_mode == "legacy" else OBS_DIM
         sz = d.viper_cuda_env_sizeof()
         host = np.zeros((num_envs, sz), dtype=np.uint8)
-        d.viper_cuda_env_init_host(host.ctypes.data, num_envs, seed, 1, SCENARIOS[scenario], curriculum)
+        n_mix = int(round(mixed_frac * num_envs))
+        n_main = num_envs - n_mix
+        d.viper_cuda_env_init_host(host.ctypes.data, n_main, seed, SCENARIOS[scenario], curriculum)
+        if n_mix:
+            d.viper_cuda_env_init_host(host.ctypes.data + n_main * sz, n_mix, seed + 1000003, SCENARIOS["mixed"], curriculum)
+        self.n_mixed = n_mix
         dev = "cuda"
         self.envs = torch.from_numpy(host).to(dev)
-        self.obs = torch.zeros(num_envs, OBS_DIM, device=dev)
-        self.act = torch.zeros(num_envs, NB, dtype=torch.int32, device=dev)
-        self.rew = torch.zeros(num_envs, device=dev)
-        self.term = torch.zeros(num_envs, dtype=torch.uint8, device=dev)
-        self.trunc = torch.zeros(num_envs, dtype=torch.uint8, device=dev)
-        self.fobs = torch.zeros(num_envs, OBS_DIM, device=dev)
-        self.fpriv = torch.zeros(num_envs, PRIV_DIM, device=dev)
-        self.priv = torch.zeros(num_envs, PRIV_DIM, device=dev)
-        self.aux = torch.zeros(num_envs, AUX_DIM, device=dev)
-        self.teach = torch.zeros(num_envs, NB, dtype=torch.int32, device=dev)
-        self._log = torch.zeros(num_envs, 4, dtype=torch.int32, device=dev)
-        self._episode_info = torch.zeros(num_envs, 4, dtype=torch.int32, device=dev)
-        self._episode_return = torch.zeros(num_envs, dtype=torch.float32, device=dev)
-        self._sample_seed = torch.zeros(num_envs, dtype=torch.int32, device=dev)
-        self._sample_level = torch.zeros(num_envs, dtype=torch.int32, device=dev)
-        self._chk(d.viper_cuda_env_bind(self.envs.data_ptr(), num_envs, 1, self.obs.data_ptr(), self.act.data_ptr(),
-                                        self.rew.data_ptr(), self.term.data_ptr(), self.trunc.data_ptr(),
-                                        self.fobs.data_ptr(), self.fpriv.data_ptr(), None))
+        del host
+        n = num_envs
+        self.obs_full = torch.zeros(n, OBS_DIM, device=dev)
+        self.mask = torch.zeros(n, MASK_DIM, dtype=torch.uint8, device=dev)
+        self.act = torch.zeros(n, NB, dtype=torch.int32, device=dev)
+        self.rew = torch.zeros(n, device=dev)
+        self.term = torch.zeros(n, dtype=torch.uint8, device=dev)
+        self.trunc = torch.zeros(n, dtype=torch.uint8, device=dev)
+        self.fobs_full = torch.zeros(n, OBS_DIM, device=dev)
+        self.fmask = torch.zeros(n, MASK_DIM, dtype=torch.uint8, device=dev)
+        self.fpriv = torch.zeros(n, PRIV_DIM, device=dev)
+        self.priv = torch.zeros(n, PRIV_DIM, device=dev)
+        self.aux = torch.zeros(n, AUX_DIM, device=dev)
+        self.teach = torch.zeros(n, NB, dtype=torch.int32, device=dev)
+        self._metrics = torch.zeros(n, N_METRICS, device=dev)
+        self._log = torch.zeros(n, 4, dtype=torch.int32, device=dev)
+        self._episode_info = torch.zeros(n, 4, dtype=torch.int32, device=dev)
+        self._episode_return = torch.zeros(n, dtype=torch.float32, device=dev)
+        self._sample_seed = torch.zeros(n, dtype=torch.int32, device=dev)
+        self._sample_level = torch.zeros(n, dtype=torch.int32, device=dev)
+        self._dbg = torch.zeros(n, DBG_DIM, device=dev)
+        self.obs = self.obs_full[:, :self.obs_dim]
+        self.fobs = self.fobs_full[:, :self.obs_dim]
+        self._chk(d.viper_cuda_env_bind(self.envs.data_ptr(), n, self.obs_full.data_ptr(), self.mask.data_ptr(), self.act.data_ptr(),
+                                        self.rew.data_ptr(), self.term.data_ptr(), self.trunc.data_ptr(), self.fobs_full.data_ptr(),
+                                        self.fmask.data_ptr(), self.fpriv.data_ptr(), None))
+        self.hz = hz
+        self.set_substeps(10 if hz == 10 else 20)
+        self.configure(frame=frame, obs_mode=obs_mode)
 
     @property
     def stream(self):
         # resolved at call time so CUDA-graph capture streams are honoured
-        return torch.cuda.current_stream().cuda_stream
+        return ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
 
     @staticmethod
     def _chk(e):
         if e != 0:
             raise RuntimeError(f"CUDA error {e}")
 
+    def _ptr(self):
+        return self.envs.data_ptr()
+
+    def configure(self, frame=1, obs_mode=None, commit=False, radar=False, crank=False, smooth_tau=0.0, reward_tau=40.0):
+        mode = self.obs_mode if obs_mode is None else obs_mode
+        self._chk(_lib().viper_cuda_env_config(self._ptr(), self.n, int(frame), 1 if mode == "legacy" else 0, int(commit), int(radar),
+                                               int(crank), float(smooth_tau), float(reward_tau), self.stream))
+        self.write_obs()
+
+    def set_noise(self, wind=0.0, mass=0.0, pos_per_km=0.0, vel=0.0, gimbal_drop=0.0, latency=0):
+        self._chk(_lib().viper_cuda_env_noise(self._ptr(), self.n, wind, mass, pos_per_km, vel, gimbal_drop, int(latency), self.stream))
+
+    def write_obs(self):
+        self._chk(_lib().viper_cuda_env_write_obs(self._ptr(), self.n, self.stream))
+
     def step(self):
-        """actions must already be in self.act (int32 [N,7])."""
-        self._chk(_lib().viper_cuda_env_step(self.envs.data_ptr(), self.n, ctypes.c_void_p(self.stream)))
+        """actions must already be in self.act (int32 [N, 11])."""
+        self._chk(_lib().viper_cuda_env_step(self._ptr(), self.n, self.stream))
 
     def privileged(self):
-        self._chk(_lib().viper_cuda_env_privileged(self.envs.data_ptr(), self.n, 1, self.priv.data_ptr(), ctypes.c_void_p(self.stream)))
+        self._chk(_lib().viper_cuda_env_privileged(self._ptr(), self.n, self.priv.data_ptr(), self.stream))
         return self.priv
 
     def auxiliary(self):
-        self._chk(_lib().viper_cuda_env_auxiliary(self.envs.data_ptr(), self.n, 1, self.aux.data_ptr(), ctypes.c_void_p(self.stream)))
+        self._chk(_lib().viper_cuda_env_auxiliary(self._ptr(), self.n, self.aux.data_ptr(), self.stream))
         return self.aux
+
+    def metrics(self):
+        """[N, 16] metrics of each env's last finished episode (iface.METRIC_NAMES)."""
+        self._chk(_lib().viper_cuda_env_metrics(self._ptr(), self.n, self._metrics.data_ptr(), self.stream))
+        return self._metrics
+
+    def debug(self):
+        self._chk(_lib().viper_cuda_env_debug(self._ptr(), self.n, self._dbg.data_ptr(), self.stream))
+        return self._dbg
 
     def episode_info(self):
         """Per-env completed episode count and latest deterministic replay seed/result."""
-        self._chk(_lib().viper_cuda_env_episode_info(self.envs.data_ptr(), self.n, self._episode_info.data_ptr(),
-                                                       self._episode_return.data_ptr(), ctypes.c_void_p(self.stream)))
+        self._chk(_lib().viper_cuda_env_episode_info(self._ptr(), self.n, self._episode_info.data_ptr(), self._episode_return.data_ptr(), self.stream))
         return self._episode_info.cpu().numpy(), self._episode_return.cpu().numpy()
 
     def set_episode_samples(self, seeds, levels):
@@ -101,63 +153,66 @@ class GpuVecEnv:
         level_np = np.asarray(levels, dtype=np.int32)
         if seed_np.shape != (self.n,) or level_np.shape != (self.n,):
             raise ValueError("episode sample arrays must have shape [num_envs]")
-        self._sample_seed.copy_(torch.from_numpy(seed_np), non_blocking=True)
-        self._sample_level.copy_(torch.from_numpy(level_np), non_blocking=True)
-        self._chk(_lib().viper_cuda_env_set_episode_samples(self.envs.data_ptr(), self.n, self._sample_seed.data_ptr(),
-                                                             self._sample_level.data_ptr(), ctypes.c_void_p(self.stream)))
+        self._sample_seed.copy_(torch.from_numpy(seed_np.copy()), non_blocking=True)
+        self._sample_level.copy_(torch.from_numpy(level_np.copy()), non_blocking=True)
+        self._chk(_lib().viper_cuda_env_set_episode_samples(self._ptr(), self.n, self._sample_seed.data_ptr(), self._sample_level.data_ptr(), self.stream))
 
     def teacher_actions(self):
-        self._chk(_lib().viper_cuda_env_teacher(self.envs.data_ptr(), self.n, 1, self.teach.data_ptr(), ctypes.c_void_p(self.stream)))
+        """Scripted tactician on the current observation + mask (obs_mode v2: script-from-obs)."""
+        self._chk(_lib().viper_cuda_env_teacher(self._ptr(), self.n, self.teach.data_ptr(), self.stream))
         return self.teach
 
     def red_obs(self):
         if not hasattr(self, "_red_obs"):
             self._red_obs = torch.zeros(self.n, 4, OBS_DIM, device="cuda")
+            self._red_mask = torch.zeros(self.n, 4, MASK_DIM, dtype=torch.uint8, device="cuda")
             self._red_act = torch.zeros(self.n, 4, NB, dtype=torch.int32, device="cuda")
-        self._chk(_lib().viper_cuda_env_red_obs(self.envs.data_ptr(), self.n, self._red_obs.data_ptr(), ctypes.c_void_p(self.stream)))
-        return self._red_obs
+        self._chk(_lib().viper_cuda_env_red_obs(self._ptr(), self.n, self._red_obs.data_ptr(), self._red_mask.data_ptr(), self.stream))
+        return self._red_obs, self._red_mask
 
     def set_red_actions(self, act):
         self._red_act.copy_(act)
-        self._chk(_lib().viper_cuda_env_red_act(self.envs.data_ptr(), self.n, self._red_act.data_ptr(), ctypes.c_void_p(self.stream)))
+        self._chk(_lib().viper_cuda_env_red_act(self._ptr(), self.n, self._red_act.data_ptr(), self.stream))
 
     def configure_red(self, external, profile):
         ext = external.to(torch.uint8).contiguous(); prof = profile.to(torch.uint8).contiguous()
-        self._chk(_lib().viper_cuda_env_red_cfg(self.envs.data_ptr(), self.n, ext.data_ptr(), prof.data_ptr(), ctypes.c_void_p(self.stream)))
+        self._chk(_lib().viper_cuda_env_red_cfg(self._ptr(), self.n, ext.data_ptr(), prof.data_ptr(), self.stream))
 
     def set_curriculum(self, level):
-        self._chk(_lib().viper_cuda_env_set_curriculum(self.envs.data_ptr(), self.n, int(level), ctypes.c_void_p(self.stream)))
+        self._chk(_lib().viper_cuda_env_set_curriculum(self._ptr(), self.n, int(level), self.stream))
 
     def set_dr_scale(self, x, reset=False):
-        """continuous domain-randomisation scale (0 = exact flat legacy world, 1 = full DR). By default it takes effect from each env's NEXT episode;
-        reset=True restarts every env now (as the CPU binding's set_dr_scale(reset=1) does). Envs are constructed at dr_scale 1, so a fresh env's FIRST
-        episode is a full-DR episode unless it is reset - evaluations and training starts must pass reset=True."""
-        self._chk(_lib().viper_cuda_env_set_dr_scale(self.envs.data_ptr(), self.n, float(x), 1 if reset else 0, ctypes.c_void_p(self.stream)))
+        """continuous domain-randomisation scale (0 = flat world, 1 = full DR); takes effect from each env's next episode,
+        or immediately with reset=True (evaluations and training starts must pass reset=True)."""
+        self._chk(_lib().viper_cuda_env_set_dr_scale(self._ptr(), self.n, float(x), 1 if reset else 0, self.stream))
 
     def set_dr_scale_slice(self, start, count, x, reset=False):
-        """dr_scale for envs [start, start + count) only: lets one batch mix e.g. 80 % full-DR and 20 % flat worlds."""
-        if count <= 0: return
+        if count <= 0:
+            return
         assert 0 <= start and start + count <= self.n
-        ptr = self.envs.data_ptr() + int(start) * self.envs.shape[1]
-        obs_ok = _lib().viper_cuda_env_set_dr_scale(ptr, int(count), float(x), 1 if reset else 0, ctypes.c_void_p(self.stream))
-        self._chk(obs_ok)
+        ptr = self._ptr() + int(start) * self.envs.shape[1]
+        self._chk(_lib().viper_cuda_env_set_dr_scale(ptr, int(count), float(x), 1 if reset else 0, self.stream))
 
     def set_substeps(self, sub):
-        """physics ticks per decision: 10 = 10 Hz AI (default), 20 = 5 Hz AI."""
-        self._chk(_lib().viper_cuda_env_set_substeps(self.envs.data_ptr(), self.n, int(sub), ctypes.c_void_p(self.stream)))
+        """physics ticks per brain decision: 20 = 5 Hz (default), 10 = 10 Hz."""
+        self._chk(_lib().viper_cuda_env_set_substeps(self._ptr(), self.n, int(sub), self.stream))
+
+    def log_tensor(self):
+        self._chk(_lib().viper_cuda_env_log(self._ptr(), self.n, self._log.data_ptr(), self.stream))
+        return self._log
 
     def log(self):
         """(episodes, successes, crashes) summed over envs."""
-        self._chk(_lib().viper_cuda_env_log(self.envs.data_ptr(), self.n, self._log.data_ptr(), ctypes.c_void_p(self.stream)))
-        s = self._log.sum(0).cpu().numpy()
+        s = self.log_tensor().sum(0).cpu().numpy()
         return int(s[0]), int(s[1]), int(s[2])
 
 
 def terrain_query(slot, x0, y0, scale, q):
     """GPU terrain height + terrain-masked LOS for q [n,8] float32 rows (ax,ay,az,bx,by,bz,hx,hy) -> out [n,2] (height, clear)."""
     q = q.contiguous().cuda(); out = torch.zeros(q.shape[0], 2, device="cuda")
-    _lib()
-    e = _dll.viper_cuda_terrain_query(int(slot), float(x0), float(y0), float(scale), q.shape[0], q.data_ptr(), out.data_ptr(), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
-    if e != 0: raise RuntimeError(f"CUDA error {e}")
+    e = _lib().viper_cuda_terrain_query(int(slot), float(x0), float(y0), float(scale), q.shape[0], q.data_ptr(), out.data_ptr(),
+                                        ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    if e != 0:
+        raise RuntimeError(f"CUDA error {e}")
     torch.cuda.synchronize()
     return out.cpu().numpy()

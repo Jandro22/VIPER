@@ -1,23 +1,16 @@
-/* binding.c - zero-copy CPython bridge from numpy/shared-memory buffers to libviper.
+/* binding.c - zero-copy CPython bridge from numpy buffers to libviper (v2 interface).
  *
- * The caller (PufferLib vecenv, or viper_puffer.py) allocates the shared contiguous buffers once:
- *   obs  float32 [n_envs*n_agents, OBS_DIM]     actions int32 [n_envs*n_agents, 7]
- *   rew  float32 [n_envs*n_agents]              term/trunc uint8 [n_envs*n_agents]
- * Each ViperEnv gets pointers into a slice of those buffers; nothing is copied. step() releases the GIL
- * and fans env slices out to a persistent worker pool. viper_env_step() itself does the buffer hygiene
- * (memset of rewards/terminals/truncations, full overwrite of the observation rows) and auto-reset.
- *
- * NOTE: written against the CPython C API directly; it mirrors the PufferLib vecenv contract
- * (init/reset/step/log/close) but was NOT compiled against pufferlib's own env_binding.h. */
+ * The caller (viper_puffer.py) allocates the shared contiguous buffers once:
+ *   obs  float32 [n, OBS_DIM]    mask uint8 [n, MASK_DIM]    actions int32 [n, 11]    rew float32 [n]
+ *   term / trunc uint8 [n]       final_obs, final_mask, final_priv for truncation bootstrap          (n = n_envs * n_agents)
+ * Each ViperEnv gets pointers into its slice; step() releases the GIL and fans env slices out to a persistent worker pool. */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <stdlib.h>
 #include <string.h>
 #include "viper_env.h"
 #include "viper_math.h"
-#include "viper_lookahead.h"
-#include "viper_nn.h"
-#include "viper_router.h"
+#include "viper_dlz_lut.h"
 #include "viper_acmi.h"
 #include "viper_sim.h"
 
@@ -55,7 +48,7 @@ typedef struct Pool Pool;
 typedef struct {
     int n_envs, n_agents, n_threads;
     ViperEnv* envs;                 /* calloc'd once at create time (never during step) */
-    Py_buffer b_obs, b_act, b_rew, b_term, b_trunc, b_final_obs, b_final_priv;
+    Py_buffer b_obs, b_mask, b_act, b_rew, b_term, b_trunc, b_final_obs, b_final_mask, b_final_priv;
     Pool* pool;
     ViperAcmi acmi; int acmi_env; uint32_t acmi_last;
 } Vec;
@@ -156,6 +149,8 @@ static void vec_free(Vec* v) {
     if (v->b_trunc.obj) PyBuffer_Release(&v->b_trunc);
     if (v->b_final_obs.obj) PyBuffer_Release(&v->b_final_obs);
     if (v->b_final_priv.obj) PyBuffer_Release(&v->b_final_priv);
+    if (v->b_mask.obj) PyBuffer_Release(&v->b_mask);
+    if (v->b_final_mask.obj) PyBuffer_Release(&v->b_final_mask);
     free(v);
 }
 static void capsule_destructor(PyObject* cap) { vec_free((Vec*)PyCapsule_GetPointer(cap, "viper.vec")); }
@@ -171,42 +166,40 @@ static int check_buf(Py_buffer* b, const char* name, Py_ssize_t need_bytes, int 
     return 1;
 }
 
-/* create(n_envs, n_agents, scenario, curriculum, seed, obs, actions, rewards, terminals, truncations,
- *        final_obs, final_privileged, n_threads) */
+/* create(n_envs, n_agents, scenario, curriculum, seed, obs, mask, actions, rewards, terminals, truncations,
+ *        final_obs, final_mask, final_privileged, n_threads) */
 static PyObject* py_create(PyObject* self, PyObject* args) {
     int n_envs, n_agents, scenario, curriculum, n_threads; unsigned int seed;
-    PyObject *o_obs, *o_act, *o_rew, *o_term, *o_trunc, *o_final_obs, *o_final_priv;
-    if (!PyArg_ParseTuple(args, "iiiiIOOOOOOOi", &n_envs, &n_agents, &scenario, &curriculum, &seed,
-                          &o_obs, &o_act, &o_rew, &o_term, &o_trunc, &o_final_obs, &o_final_priv, &n_threads)) return 0;
+    PyObject* o[9];
+    if (!PyArg_ParseTuple(args, "iiiiIOOOOOOOOOi", &n_envs, &n_agents, &scenario, &curriculum, &seed,
+                          &o[0], &o[1], &o[2], &o[3], &o[4], &o[5], &o[6], &o[7], &o[8], &n_threads)) return 0;
     if (n_envs < 1 || n_agents < 1 || n_agents > 4) { PyErr_SetString(PyExc_ValueError, "bad n_envs/n_agents"); return 0; }
+    if (!viper_dlz_loaded()) { PyErr_SetString(PyExc_RuntimeError, "load_dlz() must succeed before create()"); return 0; }
     Vec* v = (Vec*)calloc(1, sizeof(Vec));
     v->n_envs = n_envs; v->n_agents = n_agents; v->n_threads = n_threads;
     size_t na = (size_t)n_envs * (size_t)n_agents;
-    if (PyObject_GetBuffer(o_obs, &v->b_obs, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
-        PyObject_GetBuffer(o_act, &v->b_act, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
-        PyObject_GetBuffer(o_rew, &v->b_rew, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
-        PyObject_GetBuffer(o_term, &v->b_term, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
-        PyObject_GetBuffer(o_trunc, &v->b_trunc, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
-        PyObject_GetBuffer(o_final_obs, &v->b_final_obs, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0 ||
-        PyObject_GetBuffer(o_final_priv, &v->b_final_priv, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) { vec_free(v); return 0; }
-    if (!check_buf(&v->b_obs, "observations", (Py_ssize_t)(na * VIPER_OBS_DIM * sizeof(float)), 1) ||
-        !check_buf(&v->b_final_obs, "final observations", (Py_ssize_t)(na * VIPER_OBS_DIM * sizeof(float)), 1) ||
-        !check_buf(&v->b_final_priv, "final privileged state", (Py_ssize_t)(na * VIPER_PRIV_DIM * sizeof(float)), 1) ||
-        !check_buf(&v->b_act, "actions", (Py_ssize_t)(na * VIPER_ACT_BRANCHES * sizeof(int32_t)), 1) ||
-        !check_buf(&v->b_rew, "rewards", (Py_ssize_t)(na * sizeof(float)), 1) ||
-        !check_buf(&v->b_term, "terminals", (Py_ssize_t)na, 1) ||
-        !check_buf(&v->b_trunc, "truncations", (Py_ssize_t)na, 1)) { vec_free(v); return 0; }
+    Py_buffer* bufs[9] = { &v->b_obs, &v->b_mask, &v->b_act, &v->b_rew, &v->b_term, &v->b_trunc, &v->b_final_obs, &v->b_final_mask, &v->b_final_priv };
+    const char* names[9] = { "observations", "masks", "actions", "rewards", "terminals", "truncations", "final observations", "final masks", "final privileged state" };
+    const size_t bytes[9] = { na * VIPER_OBS_DIM * sizeof(float), na * VIPER_MASK_DIM, na * VIPER_ACT_BRANCHES * sizeof(int32_t), na * sizeof(float), na, na,
+                              na * VIPER_OBS_DIM * sizeof(float), na * VIPER_MASK_DIM, na * VIPER_PRIV_DIM * sizeof(float) };
+    for (int k = 0; k < 9; k++) {
+        if (PyObject_GetBuffer(o[k], bufs[k], PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) { vec_free(v); return 0; }
+        if (!check_buf(bufs[k], names[k], (Py_ssize_t)bytes[k], 1)) { vec_free(v); return 0; }
+    }
     v->envs = (ViperEnv*)calloc((size_t)n_envs, sizeof(ViperEnv));
     if (!v->envs) { vec_free(v); return PyErr_NoMemory(); }
     for (int i = 0; i < n_envs; i++) {
         ViperEnv* e = &v->envs[i];
-        e->observations = (float*)v->b_obs.buf + (size_t)i * n_agents * VIPER_OBS_DIM;
-        e->final_observations = (float*)v->b_final_obs.buf + (size_t)i * n_agents * VIPER_OBS_DIM;
-        e->final_privileged = (float*)v->b_final_priv.buf + (size_t)i * n_agents * VIPER_PRIV_DIM;
-        e->actions = (int32_t*)v->b_act.buf + (size_t)i * n_agents * VIPER_ACT_BRANCHES;
-        e->rewards = (float*)v->b_rew.buf + (size_t)i * n_agents;
-        e->terminals = (unsigned char*)v->b_term.buf + (size_t)i * n_agents;
-        e->truncations = (unsigned char*)v->b_trunc.buf + (size_t)i * n_agents;
+        size_t at = (size_t)i * n_agents;
+        e->observations = (float*)v->b_obs.buf + at * VIPER_OBS_DIM;
+        e->masks = (unsigned char*)v->b_mask.buf + at * VIPER_MASK_DIM;
+        e->final_observations = (float*)v->b_final_obs.buf + at * VIPER_OBS_DIM;
+        e->final_masks = (unsigned char*)v->b_final_mask.buf + at * VIPER_MASK_DIM;
+        e->final_privileged = (float*)v->b_final_priv.buf + at * VIPER_PRIV_DIM;
+        e->actions = (int32_t*)v->b_act.buf + at * VIPER_ACT_BRANCHES;
+        e->rewards = (float*)v->b_rew.buf + at;
+        e->terminals = (unsigned char*)v->b_term.buf + at;
+        e->truncations = (unsigned char*)v->b_trunc.buf + at;
         viper_env_init(e, seed * 2654435761u + (unsigned)i * 40503u + 1u, n_agents, scenario, curriculum);   /* staggers tick */
         viper_env_write_obs(e);
     }
@@ -369,30 +362,29 @@ static PyObject* py_set_red_envs(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-/* red_obs(handle, out float32[n_envs,4,OBS_DIM], valid uint8[n_envs,4]) */
+/* red_obs(handle, obs float32[n_envs,4,OBS_DIM], mask uint8[n_envs,4,MASK_DIM], valid uint8[n_envs,4]) */
 static PyObject* py_red_obs(PyObject* self, PyObject* args) {
-    PyObject *cap, *out, *valid; if (!PyArg_ParseTuple(args, "OOO", &cap, &out, &valid)) return 0;
-    Vec* v = get_vec(cap); if (!v) return 0;
-    Py_buffer bo, bv;
-    if (PyObject_GetBuffer(out, &bo, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) return 0;
-    if (PyObject_GetBuffer(valid, &bv, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) { PyBuffer_Release(&bo); return 0; }
-    if ((size_t)bo.len != (size_t)v->n_envs * 4 * VIPER_OBS_DIM * sizeof(float) || (size_t)bv.len != (size_t)v->n_envs * 4) {
-        PyBuffer_Release(&bo); PyBuffer_Release(&bv); PyErr_SetString(PyExc_ValueError, "bad red buffer size"); return 0; }
+    PyObject* cap; Py_buffer bo, bm, bv;
+    if (!PyArg_ParseTuple(args, "Ow*w*w*", &cap, &bo, &bm, &bv)) return 0;
+    Vec* v = get_vec(cap);
+    if (!v || (size_t)bo.len != (size_t)v->n_envs * 4 * VIPER_OBS_DIM * sizeof(float) || (size_t)bm.len != (size_t)v->n_envs * 4 * VIPER_MASK_DIM || (size_t)bv.len != (size_t)v->n_envs * 4) {
+        PyBuffer_Release(&bo); PyBuffer_Release(&bm); PyBuffer_Release(&bv); PyErr_SetString(PyExc_ValueError, "bad red buffer size"); return 0; }
     for (int i = 0; i < v->n_envs; i++) {
         ViperEnv* e = &v->envs[i];
         for (int k = 0; k < 4; k++) {
             int j = e->n_agents + k;
             float* o = (float*)bo.buf + ((size_t)i * 4 + k) * VIPER_OBS_DIM;
+            unsigned char* m = (unsigned char*)bm.buf + ((size_t)i * 4 + k) * VIPER_MASK_DIM;
             unsigned char* vl = (unsigned char*)bv.buf + (size_t)i * 4 + k;
-            if (j < e->n_jets && e->jets[j].team == 1) { viper_env_write_obs_agent(e, j, o); *vl = e->jets[j].alive; }
-            else { memset(o, 0, VIPER_OBS_DIM * sizeof(float)); *vl = 0; }
+            if (j < e->n_jets && e->jets[j].team == 1) { viper_env_write_obs_agent(e, j, 0, o, m); *vl = e->jets[j].alive; }
+            else { memset(o, 0, VIPER_OBS_DIM * sizeof(float)); memset(m, 0, VIPER_MASK_DIM); *vl = 0; }
         }
     }
-    PyBuffer_Release(&bo); PyBuffer_Release(&bv);
+    PyBuffer_Release(&bo); PyBuffer_Release(&bm); PyBuffer_Release(&bv);
     Py_RETURN_NONE;
 }
 
-/* set_red_actions(handle, act int32[n_envs,4,7]) */
+/* set_red_actions(handle, act int32[n_envs,4,11]) */
 static PyObject* py_set_red_actions(PyObject* self, PyObject* args) {
     PyObject *cap, *act; if (!PyArg_ParseTuple(args, "OO", &cap, &act)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -420,67 +412,11 @@ static PyObject* py_last_crash(PyObject* self, PyObject* args) {
 
 static PyObject* py_build_id(PyObject* self, PyObject* args) { return PyUnicode_FromString(__DATE__ " " __TIME__); }
 
-static PyObject* py_agent_debug(PyObject* self, PyObject* args) {
-    PyObject* cap; int idx; if (!PyArg_ParseTuple(args, "Oi", &cap, &idx)) return 0;
-    Vec* v = get_vec(cap); if (!v) return 0;
-    ViperEnv* e = &v->envs[idx];
-    int rmax = 0, nm = 0;
-    for (int c = 0; c < 64; c++) if (e->rwr[0][c] > rmax) rmax = e->rwr[0][c];
-    for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (e->missiles[m].active) nm++;
-    return Py_BuildValue("(iiiiiif)", e->agent[0].intent.mode, e->agent[0].evade_dir, rmax, nm, e->n_jets, e->jets[0].target, e->jets[0].health);
-}
-
-
-static PyObject* py_lookahead(PyObject* self, PyObject* args) {
-    PyObject* cap; int idx, agent, horizon, hold; PyObject* nncap = Py_None; Py_buffer hb; hb.buf = 0;
-    if (!PyArg_ParseTuple(args, "Oiiii|Oy*", &cap, &idx, &agent, &horizon, &hold, &nncap, &hb)) return 0;
-    Vec* v = get_vec(cap); if (!v) return 0;
-    float sc[VIPER_LA_N]; int32_t a[VIPER_ACT_BRANCHES];
-    const ViperNN* nn = (nncap && nncap != Py_None) ? (const ViperNN*)PyCapsule_GetPointer(nncap, "viper.nn") : 0;
-    int best = viper_lookahead_nn(&v->envs[idx], agent, horizon, hold, nn, hb.buf ? (const float*)hb.buf : 0, sc, a);
-    if (hb.buf) PyBuffer_Release(&hb);
-    PyObject* l = PyList_New(VIPER_LA_N);
-    for (int k = 0; k < VIPER_LA_N; k++) PyList_SET_ITEM(l, k, PyFloat_FromDouble(sc[k]));
-    return Py_BuildValue("(iN)", best, l);
-}
-static PyObject* py_nn_load(PyObject* self, PyObject* args) {
-    const char* path; if (!PyArg_ParseTuple(args, "s", &path)) return 0;
-    ViperNN* nn = viper_nn_load(path); if (!nn) { PyErr_SetString(PyExc_IOError, "viper_nn_load failed"); return 0; }
-    return PyCapsule_New(nn, "viper.nn", 0);
-}
-static PyObject* py_la_action(PyObject* self, PyObject* args) {
-    int k, s, hold; if (!PyArg_ParseTuple(args, "iii", &k, &s, &hold)) return 0;
-    int32_t a[VIPER_ACT_BRANCHES]; int r = viper_lookahead_cand_action(k, s, hold, a);
-    if (r < 0) Py_RETURN_NONE;
-    PyObject* l = PyList_New(VIPER_ACT_BRANCHES);
-    for (int i = 0; i < VIPER_ACT_BRANCHES; i++) PyList_SET_ITEM(l, i, PyLong_FromLong(a[i]));
-    return l;
-}
-
 static PyObject* py_set_substeps(PyObject* self, PyObject* args) {
     PyObject* cap; int n; if (!PyArg_ParseTuple(args, "Oi", &cap, &n)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
     for (int i = 0; i < v->n_envs; i++) v->envs[i].substeps = (uint8_t)n;
     Py_RETURN_NONE;
-}
-
-
-static void router_destructor(PyObject* cap) { viper_router_free((ViperRouter*)PyCapsule_GetPointer(cap, "viper.router")); }
-static PyObject* py_router_load(PyObject* self, PyObject* args) {
-    const char* dir; int n; if (!PyArg_ParseTuple(args, "si", &dir, &n)) return 0;
-    ViperRouter* r = viper_router_load(dir, n); if (!r) { PyErr_SetString(PyExc_IOError, "viper_router_load failed"); return 0; }
-    return PyCapsule_New(r, "viper.router", router_destructor);
-}
-/* router_step(handle, router, act_out int32[n,7], used_out uint8[n]) : agent 0 of every env, slot = env index */
-static PyObject* py_router_step(PyObject* self, PyObject* args) {
-    PyObject *cap, *rc; Py_buffer ab, ub; if (!PyArg_ParseTuple(args, "OOw*w*", &cap, &rc, &ab, &ub)) return 0;
-    Vec* v = get_vec(cap); ViperRouter* r = (ViperRouter*)PyCapsule_GetPointer(rc, "viper.router");
-    if (!v || !r) { PyBuffer_Release(&ab); PyBuffer_Release(&ub); return 0; }
-    for (int i = 0; i < v->n_envs; i++) {
-        int used = viper_router_step(r, i, &v->envs[i], 0, v->envs[i].observations, (int32_t*)ab.buf + (size_t)i * VIPER_ACT_BRANCHES);
-        ((unsigned char*)ub.buf)[i] = (unsigned char)used;
-    }
-    PyBuffer_Release(&ab); PyBuffer_Release(&ub); Py_RETURN_NONE;
 }
 
 
@@ -515,6 +451,63 @@ static PyObject* py_terrain_query(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+/* load_dlz(path) -> bool */
+static PyObject* py_load_dlz(PyObject* self, PyObject* args) {
+    const char* path; if (!PyArg_ParseTuple(args, "s", &path)) return 0;
+    if (viper_dlz_load(path)) Py_RETURN_TRUE;
+    Py_RETURN_FALSE;
+}
+
+/* set_config(handle, frame, obs_mode, commit_head, radar_head, crank_refs, smooth_tau, reward_tau) : applies immediately */
+static PyObject* py_set_config(PyObject* self, PyObject* args) {
+    PyObject* cap; int frame, mode, commit, radar, crank; double st, rt;
+    if (!PyArg_ParseTuple(args, "Oiiiiidd", &cap, &frame, &mode, &commit, &radar, &crank, &st, &rt)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) {
+        ViperEnv* e = &v->envs[i];
+        e->frame_cfg = (uint8_t)frame; e->obs_mode = (uint8_t)mode; e->commit_head = (uint8_t)commit; e->radar_head = (uint8_t)radar;
+        e->crank_refs = (uint8_t)crank; e->smooth_tau = (float)st; e->reward_gamma_tau = (float)rt;
+        viper_env_write_obs(e);
+    }
+    Py_RETURN_NONE;
+}
+
+/* set_noise(handle, wind, mass, pos_per_km, vel, gimbal_drop, latency): sensor / track error hooks (zero until Ablation 4) */
+static PyObject* py_set_noise(PyObject* self, PyObject* args) {
+    PyObject* cap; double w, m, p, vn, g; int lat;
+    if (!PyArg_ParseTuple(args, "Odddddi", &cap, &w, &m, &p, &vn, &g, &lat)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) {
+        FccNoise* n = &v->envs[i].noise;
+        n->wind_err = (float)w; n->mass_err = (float)m; n->pos_per_km = (float)p; n->vel_noise = (float)vn; n->gimbal_drop = (float)g; n->latency = (uint8_t)lat;
+    }
+    Py_RETURN_NONE;
+}
+
+/* metrics(handle, out float32[n_envs, METRICS]) : episode metrics of each env's last finished episode */
+static PyObject* py_metrics(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b; if (!PyArg_ParseTuple(args, "Ow*", &cap, &b)) return 0;
+    Vec* v = get_vec(cap);
+    if (!v || (size_t)b.len != (size_t)v->n_envs * VIPER_METRICS * sizeof(float)) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "bad metrics buffer size"); return 0; }
+    for (int i = 0; i < v->n_envs; i++) viper_env_metrics(&v->envs[i], (float*)b.buf + (size_t)i * VIPER_METRICS);
+    PyBuffer_Release(&b);
+    Py_RETURN_NONE;
+}
+
+/* set_episodes(handle, seeds uint32[n], level) : give each env a seed and restart it now (common-random-number evaluation) */
+static PyObject* py_set_episodes(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b; int level; if (!PyArg_ParseTuple(args, "Oy*i", &cap, &b, &level)) return 0;
+    Vec* v = get_vec(cap);
+    if (!v || (size_t)b.len != (size_t)v->n_envs * 4) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "bad seed buffer size"); return 0; }
+    for (int i = 0; i < v->n_envs; i++) {
+        ViperEnv* e = &v->envs[i];
+        e->next_episode_seed = ((const uint32_t*)b.buf)[i]; e->next_episode_level = (uint8_t)level;
+        viper_env_reset(e); viper_env_write_obs(e);
+    }
+    PyBuffer_Release(&b);
+    Py_RETURN_NONE;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -541,13 +534,12 @@ static PyMethodDef methods[] = {
     { "set_red_actions", py_set_red_actions, METH_VARARGS, "set_red_actions(handle,act)" },
     { "last_crash", py_last_crash, METH_VARARGS, "last_crash(handle)" },
     { "build_id", py_build_id, METH_NOARGS, "compile timestamp of this binary" },
-    { "agent_debug", py_agent_debug, METH_VARARGS, "agent_debug(handle, env)" },
-    { "lookahead", py_lookahead, METH_VARARGS, "lookahead(handle, env, agent, horizon, hold) -> (best, scores)" },
-    { "nn_load", py_nn_load, METH_VARARGS, "nn_load(path) -> capsule" },
-    { "la_action", py_la_action, METH_VARARGS, "la_action(k, step, hold) -> action list or None" },
+    { "load_dlz", py_load_dlz, METH_VARARGS, "load_dlz(path) -> bool" },
+    { "set_config", py_set_config, METH_VARARGS, "set_config(handle, frame, obs_mode, commit, radar, crank, smooth_tau, reward_tau)" },
+    { "set_noise", py_set_noise, METH_VARARGS, "set_noise(handle, wind, mass, pos_per_km, vel, gimbal_drop, latency)" },
+    { "metrics", py_metrics, METH_VARARGS, "metrics(handle, out)" },
+    { "set_episodes", py_set_episodes, METH_VARARGS, "set_episodes(handle, seeds, level)" },
     { "set_substeps", py_set_substeps, METH_VARARGS, "set_substeps(handle, n): 10 = 10 Hz decisions, 20 = 5 Hz" },
-    { "router_load", py_router_load, METH_VARARGS, "router_load(dir, n_slots) -> capsule" },
-    { "router_step", py_router_step, METH_VARARGS, "router_step(handle, router, act_out, used_out)" },
     { "set_dr_scale", py_set_dr_scale, METH_VARARGS, "set_dr_scale(handle, x, reset=0)" },
     { "terrain_query", py_terrain_query, METH_VARARGS, "terrain_query(slot, x0, y0, scale, q, out)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
@@ -561,10 +553,23 @@ PyMODINIT_FUNC PyInit_viper_binding(void) {
     PyObject* m = PyModule_Create(&mod);
     if (!m) return 0;
     PyModule_AddIntConstant(m, "OBS_DIM", VIPER_OBS_DIM);
+    PyModule_AddIntConstant(m, "OWN_DIM", V2_OWN_DIM);
+    PyModule_AddIntConstant(m, "ENT_DIM", V2_ENT_DIM);
+    PyModule_AddIntConstant(m, "LEGACY_BASE_DIM", VL_BASE_DIM);
+    PyModule_AddIntConstant(m, "LEGACY_OBS_DIM", VL_OBS_DIM);
+    PyModule_AddIntConstant(m, "MASK_DIM", VIPER_MASK_DIM);
     PyModule_AddIntConstant(m, "PRIV_DIM", VIPER_PRIV_DIM);
+    PyModule_AddIntConstant(m, "AUX_DIM", VIPER_AUX_DIM);
+    PyModule_AddIntConstant(m, "METRICS", VIPER_METRICS);
     PyModule_AddIntConstant(m, "ACT_BRANCHES", VIPER_ACT_BRANCHES);
-    PyObject* bins = PyList_New(VIPER_ACT_BRANCHES);
-    for (int i = 0; i < VIPER_ACT_BRANCHES; i++) PyList_SET_ITEM(bins, i, PyLong_FromLong(VIPER_BRANCH_BINS[i]));
-    PyModule_AddObject(m, "ACT_BINS", bins);
+    PyModule_AddIntConstant(m, "E_TYPE", E_TYPE);
+    PyModule_AddObject(m, "SCHEMA_HASH", PyLong_FromUnsignedLong(viper_schema_hash()));
+    {
+        static const int BINS[VIPER_ACT_BRANCHES] = { VIPER_N_TGT, VIPER_N_WPN, VIPER_N_REF, VIPER_N_DAZ, VIPER_N_DEL, VIPER_N_GFRAC, VIPER_N_SPEED,
+                                                      VIPER_N_FLOOR, VIPER_N_CM, VIPER_N_RADAR, VIPER_N_COMMIT };
+        PyObject* bins = PyList_New(VIPER_ACT_BRANCHES);
+        for (int i = 0; i < VIPER_ACT_BRANCHES; i++) PyList_SET_ITEM(bins, i, PyLong_FromLong(BINS[i]));
+        PyModule_AddObject(m, "ACT_BINS", bins);
+    }
     return m;
 }

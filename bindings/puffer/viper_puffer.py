@@ -1,80 +1,68 @@
-"""viper_puffer.py - Python side of the zero-copy libviper binding.
+"""viper_puffer.py - Python side of the zero-copy libviper binding (v2 interface).
 
-ViperVecEnv  : self-contained vectorised env over the C extension (numpy only). One call steps all envs
-               on a persistent C thread pool with the GIL released. Supports split batches for async
-               double-buffering (step_range / recv-send style).
-ViperPufferEnv: thin pufferlib.PufferEnv-style adapter (defined only if pufferlib is importable).
-               NOT verified against a real PufferLib install - pufferlib could not be built in the dev
-               environment (Windows, Python 3.14) - treat as a starting point.
+ViperVecEnv : vectorised env over the C extension (numpy only).  One call steps all envs on a persistent C thread pool with
+              the GIL released.  Observations are VIPER_OBS_DIM floats (legacy mode uses the first LEGACY_OBS_DIM), masks are
+              uint8 [MASK_DIM], actions int32 [11].
 """
 import os
 import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, HERE)
 import viper_binding as vb  # noqa: E402
 
+if not vb.load_dlz(os.path.join(ROOT, "core", "data", "dlz_lut.bin")):
+    raise RuntimeError("core/data/dlz_lut.bin missing or stale: run tools/build_dlz.ps1")
+
 BUILD_ID = vb.build_id()
-OBS_DIM = vb.OBS_DIM
-ACT_BINS = list(vb.ACT_BINS)           # [11, 11, 7, 5, 2, 5, 4]
+OBS_DIM, OWN_DIM, ENT_DIM = vb.OBS_DIM, vb.OWN_DIM, vb.ENT_DIM
+LEGACY_BASE_DIM, LEGACY_OBS_DIM = vb.LEGACY_BASE_DIM, vb.LEGACY_OBS_DIM
+MASK_DIM, PRIV_DIM, AUX_DIM, N_METRICS = vb.MASK_DIM, vb.PRIV_DIM, vb.AUX_DIM, vb.METRICS
+ACT_BINS = list(vb.ACT_BINS)
 N_BRANCH = vb.ACT_BRANCHES
-PRIV_DIM = vb.PRIV_DIM
-
+SCHEMA_HASH = vb.SCHEMA_HASH
 SCENARIOS = {"traffic": 0, "bvr": 1, "wvr": 2, "sead": 3, "cas": 4, "mixed": 5, "a2a": 6, "sead_cas": 7}
-
-# commander-intent mission modes (mirror MODE_* in viper_types.h)
-MODES = ["TAKEOFF_TRANSIT", "LAND", "ESCORT", "ENGAGE_AIR", "SEAD", "CAS", "RTB"]
+METRIC_NAMES = ("success", "survived", "crash_reason", "gcas", "shots", "waste", "dup_harm", "fallback", "aam_kills", "msl_in",
+                "msl_defeated", "sam_time", "ccip_err", "min_agl", "first_shot", "fuel_end")
 
 
 class ViperVecEnv:
-    """num_envs independent ViperEnv instances, each with `num_agents` RL-controlled jets."""
-
     def __init__(self, num_envs=64, num_agents=1, scenario="mixed", curriculum=0, seed=0, num_threads=None):
-        self.num_envs = int(num_envs)
-        self.num_agents = int(num_agents)
+        self.num_envs, self.num_agents = int(num_envs), int(num_agents)
         self.total_agents = self.num_envs * self.num_agents
         if isinstance(scenario, str):
             scenario = SCENARIOS[scenario]
         if num_threads is None:
             num_threads = min(os.cpu_count() or 1, max(1, self.num_envs // 4))
         n = self.total_agents
-        # contiguous buffers allocated ONCE; C writes into them in place
         self.observations = np.zeros((n, OBS_DIM), dtype=np.float32)
+        self.masks = np.zeros((n, MASK_DIM), dtype=np.uint8)
         self.final_observations = np.zeros((n, OBS_DIM), dtype=np.float32)
+        self.final_masks = np.zeros((n, MASK_DIM), dtype=np.uint8)
         self.final_privileged = np.zeros((n, PRIV_DIM), dtype=np.float32)
         self.actions = np.zeros((n, N_BRANCH), dtype=np.int32)
         self.rewards = np.zeros(n, dtype=np.float32)
         self.terminals = np.zeros(n, dtype=np.uint8)
         self.truncations = np.zeros(n, dtype=np.uint8)
         self._h = vb.create(self.num_envs, self.num_agents, int(scenario), int(curriculum), int(seed) & 0xFFFFFFFF,
-                            self.observations, self.actions, self.rewards, self.terminals, self.truncations,
-                            self.final_observations, self.final_privileged,
-                            int(num_threads))
-        self.single_observation_shape = (OBS_DIM,)
-        self.single_action_nvec = np.array(ACT_BINS, dtype=np.int64)
+                            self.observations, self.masks, self.actions, self.rewards, self.terminals, self.truncations,
+                            self.final_observations, self.final_masks, self.final_privileged, int(num_threads))
 
     def reset(self):
         vb.reset(self._h)
         return self.observations
 
     def step(self, actions=None):
-        """Synchronous step of every env. `actions` int array [total_agents, 7] (copied into the shared buffer)."""
         if actions is not None:
             np.copyto(self.actions, actions, casting="unsafe")
         vb.step(self._h)
         return self.observations, self.rewards, self.terminals, self.truncations
 
-    def step_range(self, env_start, env_count):
-        """Step a contiguous slice of envs (use two halves from two threads for CPU/GPU double-buffering)."""
-        vb.step(self._h, int(env_start), int(env_count))
-
-    def agent_slice(self, env_start, env_count):
-        a, b = env_start * self.num_agents, (env_start + env_count) * self.num_agents
-        return slice(a, b)
-
     def teacher_actions(self):
-        """Scripted-autopilot actions for every agent (behavioural cloning data)."""
+        """Scripted-tactician actions for every agent (observation + masks only)."""
         out = np.empty_like(self.actions)
         vb.autopilot_actions(self._h, out)
         return out
@@ -83,6 +71,29 @@ class ViperVecEnv:
         out = np.zeros((self.total_agents, PRIV_DIM), dtype=np.float32)
         vb.privileged(self._h, out)
         return out
+
+    def metrics(self):
+        out = np.zeros((self.num_envs, N_METRICS), dtype=np.float32)
+        vb.metrics(self._h, out)
+        return out
+
+    def set_dr_scale(self, x, reset=False):
+        vb.set_dr_scale(self._h, float(x), 1 if reset else 0)
+
+    def set_episodes(self, seeds, level):
+        vb.set_episodes(self._h, np.ascontiguousarray(seeds, dtype=np.uint32), int(level))
+
+    def set_config(self, frame=1, obs_mode=0, commit=False, radar=False, crank=False, smooth_tau=0.0, reward_tau=40.0):
+        vb.set_config(self._h, int(frame), int(obs_mode), int(commit), int(radar), int(crank), float(smooth_tau), float(reward_tau))
+
+    def set_noise(self, wind=0.0, mass=0.0, pos_per_km=0.0, vel=0.0, gimbal_drop=0.0, latency=0):
+        vb.set_noise(self._h, float(wind), float(mass), float(pos_per_km), float(vel), float(gimbal_drop), int(latency))
+
+    def set_substeps(self, sub):
+        vb.set_substeps(self._h, int(sub))
+
+    def set_curriculum(self, level):
+        vb.set_curriculum(self._h, int(level))
 
     def log(self):
         return vb.log(self._h)
@@ -95,19 +106,17 @@ class ViperVecEnv:
         vb.set_red_envs(self._h, np.ascontiguousarray(mask, dtype=np.uint8), np.ascontiguousarray(profiles, dtype=np.uint8))
 
     def red_obs(self):
-        out = np.zeros((self.num_envs, 4, OBS_DIM), dtype=np.float32)
+        obs = np.zeros((self.num_envs, 4, OBS_DIM), dtype=np.float32)
+        mask = np.zeros((self.num_envs, 4, MASK_DIM), dtype=np.uint8)
         valid = np.zeros((self.num_envs, 4), dtype=np.uint8)
-        vb.red_obs(self._h, out, valid)
-        return out, valid
+        vb.red_obs(self._h, obs, mask, valid)
+        return obs, mask, valid
 
     def set_red_actions(self, act):
         vb.set_red_actions(self._h, np.ascontiguousarray(act, dtype=np.int32))
 
     def scenario_of(self):
         return np.array(vb.scenario_of(self._h))
-
-    def set_curriculum(self, level):
-        vb.set_curriculum(self._h, int(level))
 
     def acmi_start(self, env_idx, path, title="VIPER"):
         vb.acmi_start(self._h, int(env_idx), str(path), title)
@@ -122,37 +131,3 @@ class ViperVecEnv:
         if self._h is not None:
             vb.close(self._h)
             self._h = None
-
-
-try:  # pragma: no cover - optional dependency
-    import gymnasium
-    import pufferlib
-
-    class ViperPufferEnv(pufferlib.PufferEnv):
-        """Single-env PufferEnv (multi-agent). Vectorise with pufferlib.vector for CPU parallelism, or use
-        ViperVecEnv directly for the fully-C-threaded path."""
-
-        def __init__(self, num_agents=1, scenario="mixed", curriculum=0, seed=0, buf=None):
-            self.single_observation_space = gymnasium.spaces.Box(-1.0, 1.0, (OBS_DIM,), dtype=np.float32)
-            self.single_action_space = gymnasium.spaces.MultiDiscrete(ACT_BINS)
-            self.num_agents = num_agents
-            super().__init__(buf)
-            self._core = ViperVecEnv(1, num_agents, scenario, curriculum, seed, num_threads=1)
-            # alias PufferLib's buffers over ours is not possible after allocation; copy per step (small)
-
-        def reset(self, seed=None):
-            self.observations[:] = self._core.reset()
-            return self.observations, []
-
-        def step(self, actions):
-            o, r, t, tr = self._core.step(actions)
-            self.observations[:] = o
-            self.rewards[:] = r
-            self.terminals[:] = t.astype(bool)
-            self.truncations[:] = tr.astype(bool)
-            return self.observations, self.rewards, self.terminals, self.truncations, []
-
-        def close(self):
-            self._core.close()
-except Exception:  # pufferlib/gymnasium not installed
-    ViperPufferEnv = None

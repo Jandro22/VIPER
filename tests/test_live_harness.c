@@ -7,7 +7,9 @@
 #include <math.h>
 #include "viper_live.h"
 #include "viper_sim.h"
+#include "viper_math.h"
 #include "viper_acmi.h"
+#include "viper_dlz_lut.h"
 #ifdef _WIN32
 #include <windows.h>
 static double now_s(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart / (double)f.QuadPart; }
@@ -22,6 +24,7 @@ int main(int argc, char** argv) {
     int scenario = argc > 1 ? atoi(argv[1]) : SCEN_MIXED;
     float secs = argc > 2 ? (float)atof(argv[2]) : 120.0f;
     int arcade = argc > 3 ? atoi(argv[3]) : 0;
+    if (!viper_dlz_load("core/data/dlz_lut.bin")) { printf("DLZ table missing\n"); return 2; }
     viper_live_init(&E, 4242u, 2, scenario, 4, arcade);
     ViperAcmi A; int rec = viper_acmi_open(&A, "live_harness.acmi", "VIPER live harness", 36.2, -115.0);
     viper_set_player(&E, 0, 0, 0, 0);
@@ -31,11 +34,18 @@ int main(int argc, char** argv) {
     while (t < secs) {
         rs = rs * 1664525u + 1013904223u;
         float dt = 1.0f / 60.0f + ((rs >> 16) % 8) * 0.001f;          /* jittery 50-60 fps */
-        /* "player" input: ask the scripted pilot what to do, feed it through the player ABI */
+        /* "player" input: a raw-stick altitude hold with periodic weapon / countermeasure presses through the player ABI */
         static ViperCmd pc; int w = 0, c = 0;
         if (E.tick != last_tick && E.jets[0].alive) {
-            last_tick = E.tick;                   /* the scripted pilot is a 10 Hz controller */
-            viper_autopilot_cmd(&E, 0, &pc, &w, &c);
+            const JetState* pj = &E.jets[0];
+            last_tick = E.tick;
+            viper_cmd_neutral(&pc);
+            if (pj->wow) { pc.gear = 1; pc.throttle = 1.0f; pc.ab = 1.0f; pc.pitch = pj->V > 72.0f ? 0.12f : 0.0f; }
+            else if (pj->gear_pos > 0.5f) { pc.gear = pj->agl < 60.0f; pc.throttle = 1.0f; pc.pitch = 0.20f; }
+            else { pc.pitch = 1.0f + 0.002f * (3000.0f + pj->rb.pos.z) + 0.02f * pj->rb.vel.z; pc.pitch = vclampf(pc.pitch, 0.0f, 4.0f);
+                   pc.roll = -1.5f * (pj->roll - 0.25f); pc.throttle = pj->V < 240.0f ? 1.0f : 0.6f; }
+            if (E.tick % 97 == 0) w = VWPN_AAM;
+            if (E.tick % 131 == 0) c = 1;
             viper_set_player(&E, 0, &pc, w, c);
         } else viper_set_player(&E, 0, &pc, 0, 0);
         if (w) fired++;

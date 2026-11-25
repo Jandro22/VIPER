@@ -22,12 +22,11 @@
 #define VIPER_MAX_TRAFFIC  8
 #define VIPER_TERRAIN_N    65
 #define VIPER_TERRAIN_POOL 64      /* shared read-only terrain pool: slot 0 flat, 1..63 mountain/valley maps */
-#define VIPER_AUX_DIM      6
 
 /* ---- timing ---- */
-#define VIPER_PHYS_DT      0.01f   /* 100 Hz physics + FLCS */
-#define VIPER_SUBSTEPS     10      /* physics ticks per 10 Hz AI decision */
-#define VIPER_AI_DT        0.1f
+#define VIPER_PHYS_DT      0.01f   /* 100 Hz physics + FLCS + FPEC lift-vector tracker */
+#define VIPER_SUBSTEPS     10      /* physics ticks per 10 Hz FCC / FPEC-guidance tick */
+#define VIPER_AI_DT        0.1f    /* FCC / FPEC-guidance period (the brain runs every e->substeps physics ticks) */
 
 /* ---- F-16 constants (Stevens & Lewis / NASA TP-1538 class) ---- */
 #define VIPER_G0           9.80665f
@@ -97,7 +96,7 @@ typedef struct {
     ViperPhysicsPreset preset;
 } ViperWorld;
 
-/* ---- FLCS pilot command (physical units; env maps MultiDiscrete bins to this) ---- */
+/* ---- FLCS pilot command (physical units) ---- */
 typedef struct {
     float pitch;      /* gear-up: Nz (G); gear-down airborne: pitch target (rad); WoW: pitch rate (rad/s) */
     float roll;       /* gear-down airborne: bank target (rad); otherwise roll rate (rad/s) */
@@ -140,17 +139,15 @@ typedef VIPER_ALIGN_PRE struct {
     float agl, gs;                /* m, groundspeed m/s */
     float thrust;
     uint8_t wow, crashed, crash_reason, alive, team, radar_on;
-    int8_t target;                /* locked entity code (see ENT_*) */
+    int8_t target;                /* radar-locked entity code (see ENT_*) */
     float health;
     int16_t gun_rounds, n_amraam, n_aim9, n_harm, n_bomb;
     float cm_timer;               /* s remaining of chaff/flare decoy effect */
     uint8_t cm_charges;
     float wpn_cd;                 /* s until this jet may launch another missile (ripple interval) */
-    float sel_t;                  /* s the same weapon has been continuously commanded (launch consent dwell) */
-    uint8_t sel_w;
 } VIPER_ALIGN_POST JetState;
 
-/* ---- M2 entity types (declared now so ViperEnv layout is stable) ---- */
+/* ---- entities ---- */
 enum { MSL_NONE = 0, MSL_AMRAAM, MSL_AIM9X, MSL_HARM, MSL_SAM, MSL_BOMB };
 typedef struct {
     Vec3 pos, vel, mem, tv_prev; /* mem = last known target position (HARM memory mode) */
@@ -160,20 +157,22 @@ typedef struct {
     uint8_t type, active, team, rolled;
 } MissileState;
 
-/* entity codes: jets 0..7, SAMs 8..13, ground 14..29, traffic 30..37, -1 none */
+/* entity codes: jets 0..7, SAMs 8..13, ground 14..29, traffic 30..37, missiles 40..63, -1 none */
 #define ENT_JET0     0
 #define ENT_SAM0     8
 #define ENT_GROUND0  14
 #define ENT_TRAFFIC0 30
 #define ENT_MISSILE0 40
 #define ENT_NONE     (-1)
+#define ENT_WAYPOINT 64          /* pseudo entity: the mission steerpoint */
+#define ENT_RUNWAY   65          /* pseudo entity: the home runway */
+#define VIPER_N_CODES 66
 
 enum { SAM_RADAR_OFF = 0, SAM_SEARCH, SAM_TRACK, SAM_LAUNCH };
 typedef struct {
     Vec3 pos; float timer, dwell, cool, blink_left, blink_on, blink_off;
     float range_mult, pk_mult; int8_t target; uint8_t state, alive, missiles;
     float emit_age;               /* s since the radar last radiated (0 while emitting): HARM launch memory */
-    uint8_t harm_credit;          /* reward bookkeeping: the first HARM launched at this site has been paid */
 } SamState;
 
 enum { GU_HOSTILE_ARMOR = 0, GU_HOSTILE_AAA, GU_FRIENDLY_TROOPS };
@@ -191,28 +190,28 @@ typedef struct {
 
 enum { MODE_TAKEOFF_TRANSIT = 0, MODE_LAND, MODE_ESCORT, MODE_ENGAGE_AIR, MODE_SEAD, MODE_CAS, MODE_RTB, MODE_N };
 typedef struct {
-    uint8_t mode, roe /* 0 tight, 1 free */, override_ok;
+    uint8_t mode, roe /* weapons: 0 hold, 1 free, 2 tight */, override_ok;
     float aggr;            /* 0..1 */
-    Vec3 wp;               /* NED */
+    Vec3 wp;               /* NED steerpoint */
     float des_alt, des_speed;
 } CommanderIntent;
 
 typedef struct {
     CommanderIntent intent;
-    int8_t  ent[16];        /* entity code per observation slot (for target cycling/weapons) */
+    int8_t  ent[16];        /* legacy-observation slot -> entity code (Ablation 1a) */
     uint8_t atc;
     uint8_t takeoff_done, landed, done;
     uint8_t sep_violation;
     float   hold_timer, phi_prev, E_prev;
-    float   ep_return, ap_i, phi_intent_prev;
-    int16_t ammo_prev;
-    int8_t  cycle;
-    int8_t  evade_dir;         /* stable bank direction while responding to a radar/missile threat */
-    uint8_t radar_toggle_prev;
-    uint8_t dr_steer;          /* scripted pilot: randomised episode -> faster heading capture and aligned weapon release */
-    uint8_t sam_def_credits;   /* SEAD reward: inbound-SAM-missile defeats already paid this episode (capped) */
-    uint32_t sam_in_prev;      /* SEAD reward: bitmask of SAM missiles that targeted this jet on the previous tick */
-    float   health_prev;       /* SEAD reward: jet health on the previous tick (a defeated missile must not have hurt us) */
+    float   ep_return;
+    int8_t  cycle;             /* legacy-observation SEAD attack/egress cue */
+    int8_t  evade_dir;         /* legacy-observation SEAD missile-break direction cue */
+    /* unified-reward bookkeeping (design doc 8.3) */
+    uint8_t n_sam_prev, n_armor_prev, n_foe_prev, n_friend_prev, gcas_prev;
+    float   fuel_prev;
+    uint32_t msl_mask_prev;    /* hostile missiles guiding on this jet at the previous tick */
+    float   health_prev;
+    uint16_t n_waste_prev;
 } AgentState;
 
 typedef struct {
@@ -221,14 +220,88 @@ typedef struct {
 
 enum { SCEN_TRAFFIC_OPS = 0, SCEN_BVR, SCEN_WVR, SCEN_SEAD, SCEN_CAS, SCEN_MIXED, SCEN_A2A, SCEN_SEAD_CAS };
 
-/* ---- environment (layout per TDD 5.1; allocated statically by the host) ---- */
+/* =====================================================================================================================
+ * VIPER Stack v2: FCC (Layer 1) and FPEC (Layer 2) per-jet state.  Contract constants are in viper_iface.h.
+ * ===================================================================================================================== */
+#define VIPER_N_SLOTS     16
+
+typedef struct {                       /* decoded brain-rate command (one per action head) */
+    uint8_t tgt, wpn, ref, daz, del, gfrac, speed, floor, cm, radar, commit;
+} FpecCmd;
+
+typedef struct { Vec3 r, rdot; uint8_t valid; } FpecRef;      /* reference direction (NED unit) and its rate */
+
+typedef struct {
+    FpecCmd cmd;
+    Vec3 d_hat;            /* commanded flight-path direction (after deflection, smoothing, floor filter, energy protection) */
+    Vec3 d_own;            /* OWN_VEL latch */
+    Vec3 a_turn;           /* inertial turn acceleration from guidance */
+    Vec3 n_latch;          /* latched turn-plane normal */
+    Vec3 v_prev;           /* previous guidance velocity direction (achieved path rate) */
+    Vec3 l_prev;           /* previous commanded lift direction (tracker feed-forward) */
+    float nz_ceiling, g_lim;
+    float v_tgt;           /* true-airspeed target, m/s */
+    float push_timer, thr_i, w_pole, gcas_age, res_pitch, res_roll, res_scale, theta, bank_err, p_cmd;
+    uint8_t n_valid, v_valid, l_valid, push, ab_on, brake_on;
+    uint8_t gcas_active, limiter_active, energy_protect, floor_active, fallback, cue_invalid, terminal, gear_cmd, has_cmd;
+    float nz_prev, cool_t;             /* last Nz command (onset limit); time left under the post-excursion Nz cap */
+} FpecState;
+
+typedef struct {
+    int16_t code;                      /* entity code (-1 = free slot) */
+    uint8_t type;                      /* ETYPE_* */
+    uint8_t source;                    /* SRC_* */
+    uint8_t range_valid, terrain_masked, emitter, assigned, briefed, rwr, in_window, sam_inside;
+    uint8_t notch_l_clear, notch_r_clear, wpn_mask;
+    uint16_t ref_mask;
+    float quality, age, pos_err, prio;
+    Vec3 pos, vel;                     /* estimate (noisy when the hooks are non-zero) */
+    Vec3 hist_pos[2], hist_vel[2];     /* sensor-latency FIFO */
+    /* cached cues */
+    float pk_aam, pk_ir, pk_harm, rn[4], ccip_along, ccip_cross, frin_n, frin_tti, sam_ratio, sam_time, tti, tti_conf;
+    Vec3 notch_l, notch_r, crank_l, crank_r;
+} FccTrack;
+
+enum { ETYPE_HOSTILE_AIR = 0, ETYPE_FRIEND_AIR, ETYPE_MISSILE_IN, ETYPE_MISSILE_OWN, ETYPE_SAM, ETYPE_GROUND, ETYPE_WAYPOINT, ETYPE_RUNWAY, ETYPE_N };
+enum { SRC_RADAR = 0, SRC_DATALINK, SRC_RWR, SRC_MWS, SRC_MEMORY, SRC_N };
+enum { FS_IDLE = 0, FS_DWELL, FS_ARMED, FS_LAUNCH, FS_SUPPORT, FS_DONE, FS_N };
+
+typedef struct {
+    FccTrack trk[VIPER_N_SLOTS];
+    /* fire control */
+    uint8_t fire_state, req_wpn, evicted, ripple_n, ripple_k, support_required, own_msl_n;
+    int8_t  support_msl;
+    int16_t req_code;
+    float dwell_t, arm_t, time_to_active, own_tti, release_in;      /* release_in >= 0: bomb release scheduled this many s ahead */
+    float along_prev; uint8_t along_valid;                          /* impact-point closure rate estimate */
+    uint16_t n_launch, n_waste;
+    /* ownship cues */
+    float es_prev, ps, ttt, fan[20];
+    float ccip_x, ccip_y; uint8_t ccip_valid;
+    uint8_t ils_valid, es_valid;
+    float ils_loc, ils_gs, ils_vref_err, ils_crab, ils_along, ils_height;
+    uint32_t noise_rng; float wind_err_x, wind_err_y, mass_err;
+} FccState;
+
+typedef struct {                       /* sensor / track error model hooks: all zero until Ablation 4 */
+    float wind_err;        /* m/s 1-sigma wind-estimate error */
+    float mass_err;        /* fraction 1-sigma mass-estimate error */
+    float pos_per_km;      /* m of position noise per km of range */
+    float vel_noise;       /* m/s 1-sigma velocity noise */
+    float gimbal_drop;     /* probability per FCC tick of dropping a radar track near the gimbal edge */
+    uint8_t latency;       /* sensor latency in FCC ticks, 0..2 */
+} FccNoise;
+
+/* ---- environment (allocated statically by the host) ---- */
 struct ViperEnv;
-typedef void (*ViperAiHook)(struct ViperEnv* e, int jet, ViperCmd* cmd, int* weapon, int* cm, void* user);
+typedef void (*ViperAiHook)(struct ViperEnv* e, int jet, int32_t* act, void* user);
 
 typedef struct ViperEnv {
     float*   observations;
     float*   final_observations; /* terminal state saved before auto-reset; truncated PPO bootstrap */
     float*   final_privileged;   /* matching CTDE critic state for the final observation */
+    unsigned char* masks;        /* [n_agents, VIPER_MASK_DIM] action masks matching `observations` (optional) */
+    unsigned char* final_masks;  /* optional */
     int32_t* actions;
     float*   rewards;
     unsigned char* terminals;
@@ -247,18 +320,18 @@ typedef struct ViperEnv {
     const float* heightmap;
     const float* external_heightmap;
     float dr_scale;            /* 0 = exact flat legacy world, 1 = full terrain/weather/airframe/loadout/spawn randomisation (continuous) */
-    float dr_eff;              /* effective scale of the CURRENT episode (dr_scale or 0 when the episode drew the legacy geometry) */
+    float dr_eff;              /* effective scale of the CURRENT episode */
 
-    /* sensor products (refreshed every env step) */
+    /* sensor products (refreshed every FCC tick) */
     uint64_t trk_own[VIPER_MAX_JETS];   /* bit per entity code 0..63 */
     uint64_t trk_team[2];
     uint64_t trk_hist[2][VIPER_MAX_JETS]; /* own-track history for 0.2 s datalink latency */
     uint8_t  intent_shifts; float next_shift_s;
     uint8_t  rwr[VIPER_MAX_JETS][VIPER_MAX_MISSILES + 40]; /* 0 none 1 search 2 lock 3 launch, by entity code */
-    float    ev[VIPER_MAX_JETS];        /* event reward accumulated this step */
+    float    ev[VIPER_MAX_JETS];        /* weapon-event ledger (diagnostics) */
     uint8_t  n_traffic, scenario_cur;
     uint16_t sams_total, armor_total;
-    uint32_t rng_state, tick, max_ticks;
+    uint32_t rng_state, tick, max_ticks;        /* tick counts 10 Hz FCC ticks */
     uint8_t  scenario_mode, curriculum_level;
     uint32_t episode_seed, next_episode_seed, last_episode_seed;
     uint8_t episode_level, next_episode_level, last_episode_level;
@@ -271,12 +344,29 @@ typedef struct ViperEnv {
     uint8_t  live_phase, player_jet /* 255 = none */, player_weapon, player_cm;
     ViperCmd player_cmd;
     ViperCmd live_cmd[VIPER_MAX_JETS];
-    int8_t   live_wpn[VIPER_MAX_JETS], live_cm[VIPER_MAX_JETS];
     ViperAiHook ai_hook; void* ai_user;
-    uint8_t  red_external;                         /* 1: red jets read red_actions instead of the scripted pilot */
-    int32_t  red_actions[VIPER_MAX_JETS * 7];      /* indexed by jet*7 */
-    uint8_t  red_profile;                          /* 0 default, 1 BVR sniper, 2 defensive evader, 3 aggressive WVR */
-    uint8_t  substeps;                             /* physics ticks per decision: 0/10 = 10 Hz AI, 20 = 5 Hz AI (episode length in seconds is preserved) */
+    uint8_t  red_external;                         /* 1: red jets read red_actions instead of the scripted tactician */
+    int32_t  red_actions[VIPER_MAX_JETS * 11];     /* indexed by jet * VIPER_ACT_BRANCHES */
+    uint8_t  red_profile;                          /* 0 default, 1 high-altitude sniper, 2 terrain hugger, 3 WVR knife fighter */
+    uint8_t  substeps;                             /* physics ticks per brain decision: 20 = 5 Hz (default), 10 = 10 Hz */
+
+    /* ---- v2 configuration ---- */
+    uint8_t  frame_cfg;                            /* FRAME_LIFT / FRAME_HORIZON_BLEND */
+    uint8_t  obs_mode;                             /* 0 = v2 entity observation, 1 = legacy 289 observation + mask bits (Ablation 1a) */
+    uint8_t  radar_head, commit_head;              /* phase-2 heads (flag-gated, default off) */
+    uint8_t  crank_refs;                           /* CRANK_L/R references: Sprint 1 found TARGET_LOS +-40 deg redundant, default 0 */
+    float    smooth_tau;                           /* command smoothing time constant, s (0 = off) */
+    float    terrain_mult;                         /* robustness sweeps: extra terrain elevation scale applied before spawning (0 = off) */
+    float    reward_gamma_tau;                     /* potential-shaping discount horizon, s */
+    FccNoise noise;
+    FpecState fpec[VIPER_MAX_JETS];
+    FccState  fcc[VIPER_MAX_JETS];
+    uint8_t  commit_left[VIPER_MAX_JETS];
+    int32_t  prev_act[VIPER_MAX_JETS * 11];
+    /* episode metrics (agent 0 unless noted) */
+    uint16_t m_gcas, m_shots, m_waste, m_dup_harm, m_fallback, m_aam_shots, m_aam_kills, m_msl_in, m_msl_defeated, m_bombs, m_ccip_n;
+    float    m_sam_time, m_ccip_err_sum, m_min_agl, m_first_shot_s;
+    float    last_metrics[16];                     /* metrics of the last finished episode (see viper_env_metrics) */
 } ViperEnv;
 
 #endif /* VIPER_TYPES_H */

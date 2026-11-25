@@ -3,10 +3,10 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 cmd /c ".\build.bat"
 if ($LASTEXITCODE -ne 0) { throw "C build failed" }
-& (Join-Path $PSScriptRoot "build\test_weapons.exe")
-if ($LASTEXITCODE -ne 0) { throw "SAM weapons regression test failed" }
-& (Join-Path $PSScriptRoot "build\test_bvr_recommit.exe")
-if ($LASTEXITCODE -ne 0) { throw "BVR recommit regression test failed" }
+foreach ($t in "test_weapons", "test_l0_golden", "test_fcc", "test_scenarios") {
+    & (Join-Path $PSScriptRoot "build\$t.exe")
+    if ($LASTEXITCODE -ne 0) { throw "$t failed" }
+}
 $ext = Join-Path $PSScriptRoot "bindings\puffer"
 Get-ChildItem $ext -Filter "viper_binding*.pyd" | Remove-Item -Force
 Remove-Item -Recurse -Force (Join-Path $ext "build") -ErrorAction SilentlyContinue

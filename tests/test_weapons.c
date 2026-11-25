@@ -10,18 +10,21 @@
 #include "viper_dynamics.h"
 #include "viper_env.h"
 #include "viper_sim.h"
+#include "viper_fpec.h"
+#include "viper_fcc.h"
 
 static int g_fail = 0, g_verbose = 0;
 
-static float obs_buf[4 * VIPER_OBS_DIM], rew_buf[4]; static int32_t act_buf[7 * 4]; static unsigned char term_buf[4], trunc_buf[4];
+static float obs_buf[4 * VIPER_OBS_DIM], rew_buf[4]; static int32_t act_buf[VIPER_ACT_BRANCHES * 4]; static unsigned char term_buf[4], trunc_buf[4];
 static float fobs_buf[4 * VIPER_OBS_DIM], fpriv_buf[4 * VIPER_PRIV_DIM];
+static unsigned char mask_buf[4 * VIPER_MASK_DIM];
 static ViperEnv E;
 
 /* one engagement: returns 1 if the jet was killed by the SAM, fills the best (closest) approach and the max off-boresight seen */
 static int engage(float dr, uint32_t seed, float* min_dist, float* max_turn_deg, float* t_kill, int verbose) {
     memset(&E, 0, sizeof(E));
     E.observations = obs_buf; E.final_observations = fobs_buf; E.final_privileged = fpriv_buf; E.actions = act_buf;
-    E.rewards = rew_buf; E.terminals = term_buf; E.truncations = trunc_buf;
+    E.rewards = rew_buf; E.terminals = term_buf; E.truncations = trunc_buf; E.masks = mask_buf;
     viper_env_init(&E, seed, 1, SCEN_SEAD, 2);
     E.dr_scale = dr; viper_env_reset(&E);
     E.max_ticks = 100000;
@@ -39,8 +42,11 @@ static int engage(float dr, uint32_t seed, float* min_dist, float* max_turn_deg,
     j->team = 0; j->health = 1.0f; j->alive = 1; j->radar_on = 1; j->cm_charges = 0; j->cm_timer = 0.0f;
     viper_jet_refresh(j, &E.world); viper_flcs_prime(j);
     E.agent[0].done = 0;
-    act_buf[0] = 4; act_buf[1] = 5; act_buf[2] = 3; act_buf[3] = 4; act_buf[4] = 0; act_buf[5] = 0; act_buf[6] = 0;   /* 1 G, wings level, 85% thrust */
+    memset(act_buf, 0, sizeof(act_buf));                         /* hold the present flight path at 440 KEAS, no defence */
+    act_buf[A_TGT] = VIPER_NONE_SLOT; act_buf[A_REF] = REF_OWN_VEL; act_buf[A_DAZ] = VIPER_DAZ_ZERO; act_buf[A_DEL] = VIPER_DEL_ZERO;
+    act_buf[A_GFRAC] = 1; act_buf[A_SPEED] = SPD_440; act_buf[A_FLOOR] = 0;
     viper_sensors_update(&E);
+    viper_fpec_reset(&E.fpec[0], &E.jets[0]); viper_fcc_reset(&E, 0);
 
     *min_dist = 1e9f; *max_turn_deg = 0.0f; *t_kill = -1.0f;
     int killed = 0, launched = 0; Vec3 vprev = v3(0, 0, 0);

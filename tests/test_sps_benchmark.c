@@ -1,4 +1,4 @@
-/* test_sps_benchmark.c - headless C steps/sec profiler for viper_env_step().
+/* test_sps_benchmark.c - headless C steps/sec profiler for viper_env_step() (one step = one 5 Hz brain decision).
  * usage: test_sps_benchmark [--threads N] [--secs S] [--envs-per-thread M] [--scenario K] [--agents A]
  *                           [--level L] [--policy random|autopilot] [--check]
  * Reports env steps/s (10 Hz decisions) and agent steps/s (x n_agents). */
@@ -8,6 +8,7 @@
 #include <math.h>
 #include "viper_env.h"
 #include "viper_sim.h"
+#include "viper_dlz_lut.h"
 #ifdef _WIN32
 #include <windows.h>
 #include <process.h>
@@ -46,6 +47,8 @@ static void* worker(void* p)
     float* rew = (float*)calloc((size_t)w->n_envs * na, sizeof(float));
     unsigned char* term = (unsigned char*)calloc((size_t)w->n_envs * na, 1);
     unsigned char* trunc = (unsigned char*)calloc((size_t)w->n_envs * na, 1);
+    static const int BINS[VIPER_ACT_BRANCHES] = { VIPER_N_TGT, VIPER_N_WPN, VIPER_N_REF, VIPER_N_DAZ, VIPER_N_DEL, VIPER_N_GFRAC, VIPER_N_SPEED,
+                                                  VIPER_N_FLOOR, VIPER_N_CM, VIPER_N_RADAR, VIPER_N_COMMIT };
     uint32_t rs = 0x9E3779B9u * (uint32_t)(w->id + 1);
     for (int i = 0; i < w->n_envs; i++) {
         ViperEnv* e = &envs[i];
@@ -64,7 +67,7 @@ static void* worker(void* p)
                 if (w->autopilot) viper_autopilot_action(e, a, ac);
                 else for (int b = 0; b < VIPER_ACT_BRANCHES; b++) {
                     rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5;
-                    ac[b] = (int32_t)(rs % (uint32_t)VIPER_BRANCH_BINS[b]);
+                    ac[b] = (int32_t)(rs % (uint32_t)BINS[b]);
                 }
             }
             viper_env_step(e);
@@ -72,9 +75,9 @@ static void* worker(void* p)
             if (w->check) {
                 for (int k = 0; k < na * VIPER_OBS_DIM; k++) {
                     float v = e->observations[k];
-                    if (!isfinite(v)) w->bad++; else if (v < -1.0001f || v > 1.0001f) w->oob++;
+                    if (!isfinite(v)) w->bad++; else if (v < -3.0001f || v > 3.0001f) w->oob++;
                 }
-                for (int a = 0; a < na; a++) if (!isfinite(e->rewards[a]) || fabsf(e->rewards[a]) > 1.0001f) w->bad++;
+                for (int a = 0; a < na; a++) if (!isfinite(e->rewards[a]) || fabsf(e->rewards[a]) > 4.0001f) w->bad++;
             }
         }
         if ((++it & 15) == 0) t1 = now_s();
@@ -110,6 +113,8 @@ int main(int argc, char** argv) {
     if (threads > 64) threads = 64;
     Work* W = (Work*)calloc((size_t)threads, sizeof(Work));
     thr_t* T = (thr_t*)calloc((size_t)threads, sizeof(thr_t));
+    if (!viper_dlz_load("core/data/dlz_lut.bin")) { printf("DLZ table missing\n"); return 2; }
+    viper_terrain_pool_init();
     printf("VIPER SPS benchmark: threads=%d envs/thread=%d agents/env=%d scenario=%d level=%d policy=%s secs=%.1f\n",
            threads, envs_per, agents, scenario, level, autopilot ? "autopilot" : "random", secs);
     double t0 = now_s();
@@ -135,7 +140,7 @@ int main(int argc, char** argv) {
     printf("SPS (env steps/s, all threads):   %.0f\n", (double)steps / dt);
     printf("SPS (agent steps/s, all threads): %.0f\n", (double)asteps / dt);
     printf("per-thread agent SPS: %.0f\n", (double)asteps / dt / threads);
-    if (check) printf("obs check: non-finite=%ld out-of-[-1,1]=%ld\n", bad, oob);
+    if (check) printf("obs check: non-finite=%ld out-of-[-3,3]=%ld\n", bad, oob);
     free(W); free(T);
     return (bad || oob) ? 1 : 0;
 }

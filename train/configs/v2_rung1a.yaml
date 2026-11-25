@@ -1,0 +1,21 @@
+# Ablation 1a: legacy encoder, legacy observation + mask bits, FPEC actions, 10 Hz, no teacher
+name: v2_rung1a
+seed: 0
+envs: 2048
+horizon: 64
+burn_in: 8
+minutes: 30
+epochs: 2
+minibatches: 8
+lr: 0.00025
+tau_h: 40.0
+tau_lambda: 5.0
+plr: 1
+eval_every: 25
+eval_envs: 512
+scenario: sead
+level: 2
+arch: legacy
+obs_mode: legacy
+hz: 10
+critic_pretrain_iters: 10

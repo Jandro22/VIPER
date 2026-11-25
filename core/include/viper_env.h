@@ -1,44 +1,40 @@
-/* viper_env.h - public C ABI for the VIPER RL environment (PufferLib / Godot consume this). */
+/* viper_env.h - public C ABI of the VIPER environment (v2 interface; the contract itself is viper_iface.h). */
 #ifndef VIPER_ENV_H
 #define VIPER_ENV_H
 
 #include "viper_types.h"
+#include "viper_iface.h"
 #include "viper_dynamics.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define VIPER_OWN_DIM     49
-#define VIPER_INTENT_DIM  16
-#define VIPER_SLOTS       16
-#define VIPER_SLOT_DIM    14
-#define VIPER_OBS_DIM     (VIPER_OWN_DIM + VIPER_INTENT_DIM + VIPER_SLOTS * VIPER_SLOT_DIM)   /* 289 */
-#define VIPER_PRIV_DIM    16
-#define VIPER_ACT_BRANCHES 7
+#define VIPER_METRICS 16
+enum { VM_SUCCESS = 0, VM_SURVIVED, VM_CRASH_REASON, VM_GCAS, VM_SHOTS, VM_WASTE, VM_DUP_HARM, VM_FALLBACK, VM_AAM_KILLS,
+       VM_MSL_IN, VM_MSL_DEFEATED, VM_SAM_TIME, VM_CCIP_ERR, VM_MIN_AGL, VM_FIRST_SHOT, VM_FUEL_END };
 
-/* bins per MultiDiscrete branch: pitch, roll/NWS, throttle, rudder/brake, gear, weapon, CM/radar */
-extern const int VIPER_BRANCH_BINS[VIPER_ACT_BRANCHES];
-
-/* Initialise (once) and reset. n_agents = RL-controlled blue jets (1..4); scenario = SCEN_*;
- * curriculum 0..10. Buffers (observations/actions/rewards/terminals/truncations) must be set by the host
- * before the first step: observations, actions, rewards, terminals, truncations, and optional terminal-state
- * observation/privileged buffers for correct time-limit bootstrap before auto-reset. */
+/* Initialise (once) and reset. n_agents = RL-controlled blue jets (1..4); scenario = SCEN_*; curriculum 0..10.
+ * Host buffers (set before init): observations [n_agents, VIPER_OBS_DIM], actions [n_agents, VIPER_ACT_BRANCHES], rewards,
+ * terminals, truncations; optional masks [n_agents, VIPER_MASK_DIM], final_observations, final_masks, final_privileged. */
 void viper_env_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int curriculum);
 void viper_env_reset(ViperEnv* e);
-void viper_env_step(ViperEnv* e);                 /* one 10 Hz decision = 10 physics sub-steps */
-void viper_env_write_obs_agent(ViperEnv* e, int jet, float* out);   /* obs for ANY jet (red policy / live AI) */
-void viper_env_write_obs(ViperEnv* e);            /* refresh observation buffer (after reset) */
-void viper_env_privileged(const ViperEnv* e, int agent, float* out);   /* CTDE critic-only state */
-void viper_env_auxiliary(const ViperEnv* e, int agent, float* out);    /* training-only belief targets */
+void viper_env_step(ViperEnv* e);                 /* one brain decision = e->substeps physics ticks (default 20 = 5 Hz) */
+void viper_env_write_obs(ViperEnv* e);            /* refresh observation + mask buffers (after reset / config change) */
+void viper_env_write_obs_agent(ViperEnv* e, int jet, int legacy, float* out, unsigned char* mask);   /* any jet */
+void viper_env_privileged(const ViperEnv* e, int agent, float* out);   /* VIPER_PRIV_DIM, critic only (truth) */
+void viper_env_auxiliary(const ViperEnv* e, int agent, float* out);    /* VIPER_AUX_DIM belief targets */
+void viper_env_metrics(const ViperEnv* e, float* out);                 /* VIPER_METRICS of the last finished episode */
+void viper_env_apply_action(ViperEnv* e, int jet, const int32_t* act, int legacy);  /* decode + mask + FCC / FPEC command */
+void viper_env_tick(ViperEnv* e);                 /* one 10 Hz FCC tick (10 physics ticks) of every jet = begin + 10 substeps + end */
+void viper_env_tick_begin(ViperEnv* e);           /* fire control + FPEC guidance */
+void viper_env_substep(ViperEnv* e, int k);       /* physics tick k */
+void viper_env_tick_end(ViperEnv* e);             /* traffic, defences, sensors, FCC tracks and cues */
 
-/* action <-> physical command (shared by env, autopilot/BC, and the Godot runtime) */
-void viper_action_to_cmd(const JetState* j, const int32_t* act, ViperCmd* c, int* weapon, int* cm);
-void viper_cmd_to_action(const JetState* j, const ViperCmd* c, int weapon, int cm, int32_t* act);
-
-/* scripted pilot: produces a physical command (and weapon/CM choice) for any jet */
-void viper_autopilot_cmd(ViperEnv* e, int jet, ViperCmd* c, int* weapon, int* cm);
-void viper_autopilot_action(ViperEnv* e, int jet, int32_t* act);
+/* scripted tactician: acts ONLY through the discrete interface and reads ONLY the v2 observation and the masks.
+ * profile: 0 default, 1 high-altitude sniper, 2 terrain hugger, 3 knife fighter. */
+void viper_tactician(const float* obs, const unsigned char* mask, int profile, int32_t* act);
+void viper_autopilot_action(ViperEnv* e, int jet, int32_t* act);       /* tactician on the jet's current observation */
 
 /* arcade / ace-combat preset */
 void viper_env_set_preset(ViperEnv* e, const ViperPhysicsPreset* p);

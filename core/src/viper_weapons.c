@@ -66,19 +66,6 @@ static void spawn_missile(ViperEnv* e, int jet, int type, int target, Vec3 mem) 
     m->owner = (int8_t)jet; m->target = (int8_t)target; m->type = (uint8_t)type; m->active = 1; m->team = j->team;
 }
 
-static int nearest_enemy_jet(const ViperEnv* e, int jet, float maxr, float max_off) {
-    const JetState* j = &e->jets[jet];
-    Vec3 fwd = qrot(j->rb.q, v3(1, 0, 0));
-    int best = -1; float br = maxr;
-    for (int k = 0; k < e->n_jets; k++) {
-        const JetState* o = &e->jets[k];
-        if (!o->alive || o->team == j->team || !(((e->trk_own[jet] | e->trk_team[j->team & 1]) >> k) & 1)) continue;
-        Vec3 d = v3sub(o->rb.pos, j->rb.pos); float r = v3len(d);
-        if (r < br && r > 1.0f && acosf(vclampf(v3dot(d, fwd) / r, -1, 1)) < max_off) { br = r; best = k; }
-    }
-    return best;
-}
-
 static float off_axis(const JetState* j, Vec3 p) {
     Vec3 d = v3sub(p, j->rb.pos); float r = v3len(d);
     if (r < 1.0f) return 0.0f;
@@ -98,26 +85,6 @@ int viper_harm_in_flight(const ViperEnv* e, int team, int s) {
         if (ms->active && ms->type == MSL_HARM && ms->team == team && ms->target == ENT_SAM0 + s) return 1;
     }
     return 0;
-}
-
-/* >= 0: entity code to shoot at; -2: sites are alive but none is eligible and uncovered (hold fire); -1: no site left (the same trigger then releases bombs).
-   Fire-control deconfliction (HTS/SMS): a site that already has a friendly HARM on the way is never shot again until that missile is gone.
-   Only ELIGIBLE sites compete: choosing the nearest site regardless of emission / cone refused launches while another site was a valid target. */
-static int pick_sam(const ViperEnv* e, int jet) {
-    const JetState* j = &e->jets[jet];
-    int pref = (j->target >= ENT_SAM0 && j->target < ENT_GROUND0) ? j->target - ENT_SAM0 : -1;
-    int best = -1, any = 0; float br = 1e12f;
-    for (int s = 0; s < VIPER_MAX_SAMS; s++) {
-        if (!e->sams[s].alive) continue;
-        any = 1;
-        if (!viper_harm_eligible(e, jet, s)) continue;
-        float r = v3len(v3sub(e->sams[s].pos, j->rb.pos));
-        if (r > 240000.0f) continue;
-        if (viper_harm_in_flight(e, j->team, s)) continue;  /* hold fire on a covered site */
-        if (s == pref) return ENT_SAM0 + s;
-        if (r < br) { br = r; best = ENT_SAM0 + s; }
-    }
-    return best >= 0 ? best : (any ? -2 : -1);
 }
 
 static void gun_burst(ViperEnv* e, int jet) {
@@ -151,46 +118,46 @@ static void gun_burst(ViperEnv* e, int jet) {
 #define CD_AIM9X  1.5f
 #define CD_HARM   2.5f
 
-void viper_weapon_fire(ViperEnv* e, int jet, int weapon) {
+/* an enemy jet that is tracked (own or datalink) and inside the launch cone */
+static int air_target_ok(const ViperEnv* e, int jet, int t, float max_off, float max_r) {
+    const JetState* j = &e->jets[jet];
+    if (t < 0 || t >= e->n_jets || t == jet) return 0;
+    const JetState* o = &e->jets[t];
+    if (!o->alive || o->team == j->team || !(((e->trk_own[jet] | e->trk_team[j->team & 1]) >> t) & 1)) return 0;
+    return off_axis(j, o->rb.pos) < max_off && v3len(v3sub(o->rb.pos, j->rb.pos)) < max_r;
+}
+
+int viper_weapon_fire(ViperEnv* e, int jet, int weapon) {
     JetState* j = &e->jets[jet];
-    if (!j->alive || weapon == WPN_NONE) return;
+    if (!j->alive) return 0;
     switch (weapon) {
-    case WPN_GUN: gun_burst(e, jet); break;
-    case WPN_AMRAAM: {
-        if (j->n_amraam <= 0 || j->wpn_cd > 0.0f) break;
-        int t = -1;
-        if (j->target >= 0 && j->target < ENT_SAM0 && j->target != jet && e->jets[(int)j->target].alive &&
-            e->jets[(int)j->target].team != j->team && ((e->trk_team[j->team & 1] >> j->target) & 1) &&
-            off_axis(j, e->jets[(int)j->target].rb.pos) < OFFAXIS_AMRAAM) t = j->target;
-        else t = nearest_enemy_jet(e, jet, 80000.0f, OFFAXIS_AMRAAM);
-        if (t < 0) break;
-        j->n_amraam--; j->wpn_cd = CD_AMRAAM; spawn_missile(e, jet, MSL_AMRAAM, t, v3(0, 0, 0));
-    } break;
-    case WPN_AIM9X: {
-        if (j->n_aim9 <= 0 || j->wpn_cd > 0.0f) break;
-        int t = nearest_enemy_jet(e, jet, 12000.0f, OFFAXIS_AIM9X);
-        if (t < 0) break;
-        j->n_aim9--; j->wpn_cd = CD_AIM9X; spawn_missile(e, jet, MSL_AIM9X, t, v3(0, 0, 0));
-    } break;
-    case WPN_HARM_BOMB: {
-        int s = (j->n_harm > 0) ? pick_sam(e, jet) : -1;
-        if (s == -2) break;                                   /* sites alive but silent / outside the cone: hold fire */
-        if (s >= 0) {
-            if (j->wpn_cd > 0.0f) break;
-            j->n_harm--; j->wpn_cd = CD_HARM; spawn_missile(e, jet, MSL_HARM, s, e->sams[s - ENT_SAM0].pos);
-            if (!e->sams[s - ENT_SAM0].harm_credit) { e->sams[s - ENT_SAM0].harm_credit = 1; e->ev[jet] += 0.15f; }
-        } else if (j->n_bomb > 0) {
-            j->n_bomb--; j->n_stores = (uint8_t)(j->n_stores > 0 ? j->n_stores - 1 : 0);
-            j->stores_kg -= 230.0f; if (j->stores_kg < 0) j->stores_kg = 0;
-            MissileState* m = alloc_missile(e);
-            if (m) {
-                memset(m, 0, sizeof(*m));
-                m->pos = v3add(j->rb.pos, v3(0, 0, 1.0f)); m->vel = j->rb.vel;
-                m->owner = (int8_t)jet; m->target = ENT_NONE; m->type = MSL_BOMB; m->active = 1; m->team = j->team;
-            }
-        }
-    } break;
-    default: break;
+    case VWPN_GUN:
+        if (j->gun_rounds < 10) return 0;
+        gun_burst(e, jet); return 1;
+    case VWPN_AAM:
+        if (j->n_amraam <= 0 || j->wpn_cd > 0.0f || !air_target_ok(e, jet, j->target, OFFAXIS_AMRAAM, 1.0e9f)) return 0;
+        j->n_amraam--; j->wpn_cd = CD_AMRAAM; spawn_missile(e, jet, MSL_AMRAAM, j->target, v3(0, 0, 0)); return 1;
+    case VWPN_IR:
+        if (j->n_aim9 <= 0 || j->wpn_cd > 0.0f || !air_target_ok(e, jet, j->target, OFFAXIS_AIM9X, 12000.0f)) return 0;
+        j->n_aim9--; j->wpn_cd = CD_AIM9X; spawn_missile(e, jet, MSL_AIM9X, j->target, v3(0, 0, 0)); return 1;
+    case VWPN_HARM: {
+        int s = j->target - ENT_SAM0;
+        if (j->n_harm <= 0 || j->wpn_cd > 0.0f || s < 0 || s >= VIPER_MAX_SAMS) return 0;
+        if (!viper_harm_eligible(e, jet, s) || viper_harm_in_flight(e, j->team, s)) return 0;
+        j->n_harm--; j->wpn_cd = CD_HARM; spawn_missile(e, jet, MSL_HARM, j->target, e->sams[s].pos); return 1;
+    }
+    case VWPN_BOMB: {
+        if (j->n_bomb <= 0) return 0;
+        MissileState* m = alloc_missile(e);
+        if (!m) return 0;
+        j->n_bomb--; j->n_stores = (uint8_t)(j->n_stores > 0 ? j->n_stores - 1 : 0);
+        j->stores_kg -= 230.0f; if (j->stores_kg < 0) j->stores_kg = 0;
+        memset(m, 0, sizeof(*m));
+        m->pos = v3add(j->rb.pos, v3(0, 0, 1.0f)); m->vel = j->rb.vel;
+        m->owner = (int8_t)jet; m->target = ENT_NONE; m->type = MSL_BOMB; m->active = 1; m->team = j->team;
+        return 1;
+    }
+    default: return 0;
     }
 }
 

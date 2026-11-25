@@ -9,8 +9,10 @@
 #include "viper_dynamics.h"
 #include "viper_env.h"
 #include "viper_sim.h"
+#include "viper_dlz_lut.h"
 
 __device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * VIPER_TERRAIN_N];   // device mirror of the shared terrain pool
+__device__ float viper_dlz_table_dev[DLZ_SIZE];                                                    // device mirror of the DLZ table
 #include "gen/viper_aero.c"
 #include "gen/viper_gear.c"
 #include "gen/viper_flcs.c"
@@ -19,6 +21,9 @@ __device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * V
 #include "gen/viper_traffic.c"
 #include "gen/viper_sensors.c"
 #include "gen/viper_weapons.c"
+#include "gen/viper_dlz.c"
+#include "gen/viper_fpec.c"
+#include "gen/viper_fcc.c"
 #include "gen/viper_scenarios.c"
 #include "gen/viper_autopilot.c"
 #include "gen/viper_env.c"
@@ -29,19 +34,21 @@ __device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * V
 #define VEXPORT extern "C"
 #endif
 
-// one thread per env; the env state lives in global memory and is stepped in place (no 10 KB local copy)
-__global__ void k_bind(ViperEnv* envs, int n, int na, float* obs, int32_t* act, float* rew, unsigned char* term,
-                       unsigned char* trunc, float* fobs, float* fpriv) {
+// one thread per env; the env state lives in global memory and is stepped in place (no large local copy)
+__global__ void k_bind(ViperEnv* envs, int n, float* obs, unsigned char* mask, int32_t* act, float* rew, unsigned char* term,
+                       unsigned char* trunc, float* fobs, unsigned char* fmask, float* fpriv) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     ViperEnv* e = &envs[i];
-    e->observations = obs + (size_t)i * na * VIPER_OBS_DIM;
-    e->actions = act + (size_t)i * na * VIPER_ACT_BRANCHES;
-    e->rewards = rew + (size_t)i * na;
-    e->terminals = term + (size_t)i * na;
-    e->truncations = trunc + (size_t)i * na;
-    e->final_observations = fobs + (size_t)i * na * VIPER_OBS_DIM;
-    e->final_privileged = fpriv + (size_t)i * na * VIPER_PRIV_DIM;
+    e->observations = obs + (size_t)i * VIPER_OBS_DIM;
+    e->masks = mask + (size_t)i * VIPER_MASK_DIM;
+    e->actions = act + (size_t)i * VIPER_ACT_BRANCHES;
+    e->rewards = rew + (size_t)i;
+    e->terminals = term + (size_t)i;
+    e->truncations = trunc + (size_t)i;
+    e->final_observations = fobs + (size_t)i * VIPER_OBS_DIM;
+    e->final_masks = fmask + (size_t)i * VIPER_MASK_DIM;
+    e->final_privileged = fpriv + (size_t)i * VIPER_PRIV_DIM;
 }
 
 __global__ void k_step(ViperEnv* envs, int n) {
@@ -56,27 +63,35 @@ __global__ void k_write_obs(ViperEnv* envs, int n) {
 
 VEXPORT int viper_cuda_env_sizeof(void) { return (int)sizeof(ViperEnv); }
 
-VEXPORT int viper_cuda_env_setup(void) {
+VEXPORT int viper_cuda_env_setup(const char* dlz_path) {
     viper_terrain_pool_init();                                                        // host pool (identical to the CPU build's)
     if (cudaMemcpyToSymbol(viper_terrain_pool_dev, viper_terrain_pool_data, sizeof(viper_terrain_pool_data)) != cudaSuccess) return -1;
-    return (int)cudaDeviceSetLimit(cudaLimitStackSize, 32768);   // default per-thread stack is far too small for env_step
+    if (!viper_dlz_load(dlz_path)) return -2;
+    if (cudaMemcpyToSymbol(viper_dlz_table_dev, viper_dlz_table, sizeof(float) * DLZ_SIZE) != cudaSuccess) return -3;
+    return (int)cudaDeviceSetLimit(cudaLimitStackSize, 40960);   // default per-thread stack is far too small for env_step
 }
+VEXPORT unsigned viper_cuda_env_schema(void) { return viper_schema_hash(); }
 
 // host path: initialise N envs with the (annotated) CPU code, then copy to the device and bind buffers
-VEXPORT void viper_cuda_env_init_host(void* host_envs, int n, unsigned seed, int n_agents, int scenario, int curriculum) {
+VEXPORT void viper_cuda_env_init_host(void* host_envs, int n, unsigned seed, int scenario, int curriculum) {
     ViperEnv* E = (ViperEnv*)host_envs;
     for (int i = 0; i < n; i++) {
         memset((void*)&E[i], 0, sizeof(ViperEnv));
-        viper_env_init(&E[i], seed * 2654435761u + (unsigned)i * 40503u + 1u, n_agents, scenario, curriculum);
+        viper_env_init(&E[i], seed * 2654435761u + (unsigned)i * 40503u + 1u, 1, scenario, curriculum);
     }
 }
 
-VEXPORT int viper_cuda_env_bind(void* envs_dev, int n, int na, void* obs, void* act, void* rew, void* term, void* trunc,
-                                void* fobs, void* fpriv, void* stream) {
+VEXPORT int viper_cuda_env_bind(void* envs_dev, int n, void* obs, void* mask, void* act, void* rew, void* term, void* trunc,
+                                void* fobs, void* fmask, void* fpriv, void* stream) {
     int t = 128, b = (n + t - 1) / t;
-    k_bind<<<b, t, 0, (cudaStream_t)stream>>>((ViperEnv*)envs_dev, n, na, (float*)obs, (int32_t*)act, (float*)rew,
-                                              (unsigned char*)term, (unsigned char*)trunc, (float*)fobs, (float*)fpriv);
-    k_write_obs<<<b, t, 0, (cudaStream_t)stream>>>((ViperEnv*)envs_dev, n);
+    k_bind<<<b, t, 0, (cudaStream_t)stream>>>((ViperEnv*)envs_dev, n, (float*)obs, (unsigned char*)mask, (int32_t*)act, (float*)rew,
+                                              (unsigned char*)term, (unsigned char*)trunc, (float*)fobs, (unsigned char*)fmask, (float*)fpriv);
+    k_write_obs<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs_dev, n);
+    return (int)cudaGetLastError();
+}
+
+VEXPORT int viper_cuda_env_write_obs(void* envs, int n, void* stream) {
+    k_write_obs<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n);
     return (int)cudaGetLastError();
 }
 
@@ -91,38 +106,40 @@ VEXPORT void viper_cuda_env_step_host(void* host_envs, int n) {
     ViperEnv* E = (ViperEnv*)host_envs;
     for (int i = 0; i < n; i++) viper_env_step(&E[i]);
 }
-VEXPORT void viper_cuda_env_bind_host(void* host_envs, int n, int na, float* obs, int32_t* act, float* rew,
-                                      unsigned char* term, unsigned char* trunc, float* fobs, float* fpriv) {
+VEXPORT void viper_cuda_env_bind_host(void* host_envs, int n, float* obs, unsigned char* mask, int32_t* act, float* rew,
+                                      unsigned char* term, unsigned char* trunc, float* fobs, unsigned char* fmask, float* fpriv) {
     ViperEnv* E = (ViperEnv*)host_envs;
     for (int i = 0; i < n; i++) {
         ViperEnv* e = &E[i];
-        e->observations = obs + (size_t)i * na * VIPER_OBS_DIM;
-        e->actions = act + (size_t)i * na * VIPER_ACT_BRANCHES;
-        e->rewards = rew + (size_t)i * na;
-        e->terminals = term + (size_t)i * na;
-        e->truncations = trunc + (size_t)i * na;
-        e->final_observations = fobs + (size_t)i * na * VIPER_OBS_DIM;
-        e->final_privileged = fpriv + (size_t)i * na * VIPER_PRIV_DIM;
+        e->observations = obs + (size_t)i * VIPER_OBS_DIM;
+        e->masks = mask + (size_t)i * VIPER_MASK_DIM;
+        e->actions = act + (size_t)i * VIPER_ACT_BRANCHES;
+        e->rewards = rew + (size_t)i;
+        e->terminals = term + (size_t)i;
+        e->truncations = trunc + (size_t)i;
+        e->final_observations = fobs + (size_t)i * VIPER_OBS_DIM;
+        e->final_masks = fmask + (size_t)i * VIPER_MASK_DIM;
+        e->final_privileged = fpriv + (size_t)i * VIPER_PRIV_DIM;
         viper_env_write_obs(e);
     }
 }
 
-
-// ---- debug: discrete event summary, identical code on host and device (CPU/GPU divergence forensics) ----
-#define DBG_N 32
+// flat per-env state vector of the FPEC / FCC outputs, identical code on host and device (CPU/CUDA equivalence gate)
+#define DBG_N 40
 __host__ __device__ static void dbg_summary(const ViperEnv* e, float* o) {
-    for (int k = 0; k < DBG_N; k++) o[k] = 0.0f;
-    int na = 0, nh = 0, ns = 0, nm = 0;
-    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
-        const MissileState* ms = &e->missiles[m];
-        if (!ms->active) continue;
-        if (ms->type == MSL_SAM) ns++; else if (ms->type == MSL_HARM) nh++; else if (ms->type == MSL_AMRAAM) na++; else nm++;
-    }
-    o[0] = (float)ns; o[1] = (float)nh; o[2] = (float)na; o[3] = (float)nm;
-    for (int s = 0; s < 3 && s < VIPER_MAX_SAMS; s++) { const SamState* sm = &e->sams[s]; o[4 + s * 4] = (float)sm->alive; o[5 + s * 4] = (float)sm->state; o[6 + s * 4] = (float)sm->missiles; o[7 + s * 4] = (float)sm->target; }
-    o[16] = e->jets[0].health; o[17] = (float)e->jets[0].alive; o[18] = (float)e->jets[0].n_harm; o[19] = e->jets[0].wpn_cd; o[20] = e->jets[0].sel_t; o[21] = (float)e->jets[0].radar_on; o[22] = (float)e->tick;
-    o[23] = v3len(v3sub(e->jets[0].rb.pos, e->sams[0].pos)); o[24] = v3len(v3sub(e->jets[0].rb.pos, e->sams[1].pos)); o[25] = e->jets[0].agl;
-    o[26] = e->sams[0].dwell; o[27] = e->sams[1].dwell; o[28] = e->sams[0].blink_left; o[29] = e->sams[0].timer; o[30] = e->sams[0].blink_off; o[31] = e->sams[0].range_mult;
+    const JetState* j = &e->jets[0];
+    const FpecState* f = &e->fpec[0];
+    const FccState* c = &e->fcc[0];
+    int k = 0;
+    o[k++] = j->rb.pos.x; o[k++] = j->rb.pos.y; o[k++] = j->rb.pos.z; o[k++] = j->rb.vel.x; o[k++] = j->rb.vel.y; o[k++] = j->rb.vel.z;
+    o[k++] = f->d_hat.x; o[k++] = f->d_hat.y; o[k++] = f->d_hat.z; o[k++] = f->a_turn.x; o[k++] = f->a_turn.y; o[k++] = f->a_turn.z;
+    o[k++] = f->g_lim; o[k++] = f->v_tgt; o[k++] = f->nz_ceiling; o[k++] = (float)f->push; o[k++] = (float)f->floor_active; o[k++] = (float)f->gcas_active;
+    o[k++] = c->ps; o[k++] = c->ttt; o[k++] = c->fan[2]; o[k++] = c->fan[10]; o[k++] = c->fan[19];
+    float pk = 0, rn = 0, tti = 0, nl = 0; int nt = 0;
+    for (int s = 0; s < VIPER_N_SLOTS; s++) { const FccTrack* t = &c->trk[s]; if (t->code < 0) continue; nt++; pk += t->pk_aam + t->pk_ir + t->pk_harm; rn += t->rn[0] + t->rn[3]; tti += t->tti; nl += t->notch_l.x + t->notch_l.y; }
+    o[k++] = (float)nt; o[k++] = pk; o[k++] = rn; o[k++] = tti; o[k++] = nl; o[k++] = (float)c->fire_state; o[k++] = (float)c->n_launch;
+    o[k++] = c->ccip_valid ? c->ccip_x : 0.0f; o[k++] = c->ccip_valid ? c->ccip_y : 0.0f; o[k++] = (float)e->tick; o[k++] = (float)j->alive;
+    while (k < DBG_N) o[k++] = 0.0f;
 }
 __global__ void k_dbg(const ViperEnv* envs, int n, float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -136,16 +153,19 @@ VEXPORT void viper_cuda_env_debug_host(void* host_envs, int n, float* out) {
 }
 
 // ---- auxiliary device hooks for the trainer ----
-__global__ void k_priv(ViperEnv* envs, int n, int na, float* out) {
+__global__ void k_priv(ViperEnv* envs, int n, float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    for (int a = 0; a < envs[i].n_agents && a < na; a++) viper_env_privileged(&envs[i], a, out + ((size_t)i * na + a) * VIPER_PRIV_DIM);
+    viper_env_privileged(&envs[i], 0, out + (size_t)i * VIPER_PRIV_DIM);
 }
-__global__ void k_aux(ViperEnv* envs, int n, int na, float* out) {
+__global__ void k_aux(ViperEnv* envs, int n, float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    for (int a = 0; a < envs[i].n_agents && a < na; a++)
-        viper_env_auxiliary(&envs[i], a, out + ((size_t)i * na + a) * VIPER_AUX_DIM);
+    viper_env_auxiliary(&envs[i], 0, out + (size_t)i * VIPER_AUX_DIM);
+}
+__global__ void k_metrics(ViperEnv* envs, int n, float* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) viper_env_metrics(&envs[i], out + (size_t)i * VIPER_METRICS);
 }
 __global__ void k_episode_info(ViperEnv* envs, int n, int32_t* ints, float* rets) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -164,10 +184,24 @@ __global__ void k_episode_samples(ViperEnv* envs, int n, const uint32_t* seeds, 
         envs[i].next_episode_level = (uint8_t)levels[i];
     }
 }
-__global__ void k_teacher(ViperEnv* envs, int n, int na, int32_t* out) {
+// scripted tactician on the current observation and mask (script-from-obs); legacy-observation envs build the v2 view on the fly
+__global__ void k_teacher(ViperEnv* envs, int n, int32_t* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    for (int a = 0; a < envs[i].n_agents && a < na; a++) viper_autopilot_action(&envs[i], a, out + ((size_t)i * na + a) * VIPER_ACT_BRANCHES);
+    ViperEnv* e = &envs[i];
+    if (e->obs_mode == 0) viper_tactician(e->observations, e->masks, 0, out + (size_t)i * VIPER_ACT_BRANCHES);
+    else viper_autopilot_action(e, 0, out + (size_t)i * VIPER_ACT_BRANCHES);
+}
+__global__ void k_config(ViperEnv* envs, int n, int frame, int mode, int commit, int radar, int crank, float smooth, float rtau) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    ViperEnv* e = &envs[i];
+    e->frame_cfg = (uint8_t)frame; e->obs_mode = (uint8_t)mode; e->commit_head = (uint8_t)commit; e->radar_head = (uint8_t)radar;
+    e->crank_refs = (uint8_t)crank; e->smooth_tau = smooth; e->reward_gamma_tau = rtau;
+}
+__global__ void k_noise(ViperEnv* envs, int n, FccNoise noise) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) envs[i].noise = noise;
 }
 __global__ void k_curr(ViperEnv* envs, int n, int level) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -189,11 +223,22 @@ __global__ void k_log(ViperEnv* envs, int n, int32_t* out) {
     out[i * 4 + 0] = (int32_t)envs[i].log.n_episodes; out[i * 4 + 1] = (int32_t)envs[i].log.n_success;
     out[i * 4 + 2] = (int32_t)envs[i].log.n_crash;    out[i * 4 + 3] = (int32_t)envs[i].tick;
 }
-VEXPORT int viper_cuda_env_privileged(void* envs, int n, int na, void* out, void* stream) {
-    k_priv<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, na, (float*)out); return (int)cudaGetLastError();
+VEXPORT int viper_cuda_env_privileged(void* envs, int n, void* out, void* stream) {
+    k_priv<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (float*)out); return (int)cudaGetLastError();
 }
-VEXPORT int viper_cuda_env_auxiliary(void* envs, int n, int na, void* out, void* stream) {
-    k_aux<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, na, (float*)out); return (int)cudaGetLastError();
+VEXPORT int viper_cuda_env_auxiliary(void* envs, int n, void* out, void* stream) {
+    k_aux<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (float*)out); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_metrics(void* envs, int n, void* out, void* stream) {
+    k_metrics<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (float*)out); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_config(void* envs, int n, int frame, int mode, int commit, int radar, int crank, float smooth, float rtau, void* stream) {
+    k_config<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, frame, mode, commit, radar, crank, smooth, rtau);
+    return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_noise(void* envs, int n, float wind, float mass, float pos, float vel, float drop, int latency, void* stream) {
+    FccNoise ns; ns.wind_err = wind; ns.mass_err = mass; ns.pos_per_km = pos; ns.vel_noise = vel; ns.gimbal_drop = drop; ns.latency = (uint8_t)latency;
+    k_noise<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, ns); return (int)cudaGetLastError();
 }
 VEXPORT int viper_cuda_env_episode_info(void* envs, int n, void* ints, void* rets, void* stream) {
     k_episode_info<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (int32_t*)ints, (float*)rets); return (int)cudaGetLastError();
@@ -201,8 +246,8 @@ VEXPORT int viper_cuda_env_episode_info(void* envs, int n, void* ints, void* ret
 VEXPORT int viper_cuda_env_set_episode_samples(void* envs, int n, void* seeds, void* levels, void* stream) {
     k_episode_samples<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (const uint32_t*)seeds, (const int32_t*)levels); return (int)cudaGetLastError();
 }
-VEXPORT int viper_cuda_env_teacher(void* envs, int n, int na, void* out, void* stream) {
-    k_teacher<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, na, (int32_t*)out); return (int)cudaGetLastError();
+VEXPORT int viper_cuda_env_teacher(void* envs, int n, void* out, void* stream) {
+    k_teacher<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (int32_t*)out); return (int)cudaGetLastError();
 }
 VEXPORT int viper_cuda_env_set_curriculum(void* envs, int n, int level, void* stream) {
     k_curr<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, level); return (int)cudaGetLastError();
@@ -230,15 +275,19 @@ VEXPORT int viper_cuda_env_log(void* envs, int n, void* out, void* stream) {
 }
 
 // ---- league hooks: externally driven red jets, entirely on the device ----
-__global__ void k_red_obs(ViperEnv* envs, int n, float* out) {
+__global__ void k_red_obs(ViperEnv* envs, int n, float* out, unsigned char* mout) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     ViperEnv* e = &envs[i];
     for (int k = 0; k < 4; k++) {
         float* o = out + ((size_t)i * 4 + k) * VIPER_OBS_DIM;
+        unsigned char* m = mout + ((size_t)i * 4 + k) * VIPER_MASK_DIM;
         int j = e->n_agents + k;
-        if (j < e->n_jets && e->jets[j].team == 1) viper_env_write_obs_agent(e, j, o);
-        else for (int q = 0; q < VIPER_OBS_DIM; q++) o[q] = 0.0f;
+        if (j < e->n_jets && e->jets[j].team == 1) viper_env_write_obs_agent(e, j, 0, o, m);
+        else {
+            for (int q = 0; q < VIPER_OBS_DIM; q++) o[q] = 0.0f;
+            for (int q = 0; q < VIPER_MASK_DIM; q++) m[q] = 0;
+        }
     }
 }
 __global__ void k_red_act(ViperEnv* envs, int n, const int32_t* act) {
@@ -255,8 +304,8 @@ __global__ void k_red_cfg(ViperEnv* envs, int n, const unsigned char* ext, const
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { envs[i].red_external = ext[i]; envs[i].red_profile = prof[i]; }
 }
-VEXPORT int viper_cuda_env_red_obs(void* envs, int n, void* out, void* stream) {
-    k_red_obs<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (float*)out); return (int)cudaGetLastError();
+VEXPORT int viper_cuda_env_red_obs(void* envs, int n, void* out, void* mout, void* stream) {
+    k_red_obs<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (float*)out, (unsigned char*)mout); return (int)cudaGetLastError();
 }
 VEXPORT int viper_cuda_env_red_act(void* envs, int n, void* act, void* stream) {
     k_red_act<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (const int32_t*)act); return (int)cudaGetLastError();

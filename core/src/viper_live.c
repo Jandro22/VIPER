@@ -21,7 +21,7 @@ void viper_live_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int
         e->jets[i].gun_rounds = (int16_t)(e->jets[i].gun_rounds * p.ammo_mult);
         e->jets[i].n_amraam = (int16_t)(e->jets[i].n_amraam * (p.ammo_mult > 1.5f ? 2 : 1));
     }
-    e->tick = 0; e->live_accum = 0.0f; e->live_phase = 0; e->player_jet = 255;
+    e->tick = 0; e->live_accum = 0.0f; e->live_phase = 0; e->player_jet = 255; e->max_ticks = 1000000u;
     viper_cmd_neutral(&e->player_cmd);
 }
 
@@ -44,72 +44,47 @@ void viper_set_intent(ViperEnv* e, int jet, int mode, int roe, float aggr, float
 static void decide(ViperEnv* e) {
     for (int i = 0; i < e->n_jets; i++) {
         JetState* j = &e->jets[i];
-        e->live_wpn[i] = 0; e->live_cm[i] = 0;
-        if (!j->alive) { viper_cmd_neutral(&e->live_cmd[i]); continue; }
-        if (i == e->player_jet) continue;                         /* player commands are applied every tick */
-        if (e->ai_hook && j->team == 0) { int w = 0, c = 0; e->ai_hook(e, i, &e->live_cmd[i], &w, &c, e->ai_user); e->live_wpn[i] = (int8_t)w; e->live_cm[i] = (int8_t)c; }   /* the hook writes ints: never hand it int8_t slots (it overran live_wpn/live_cm) */
-        else { int w, c; viper_autopilot_cmd(e, i, &e->live_cmd[i], &w, &c); e->live_wpn[i] = (int8_t)w; e->live_cm[i] = (int8_t)c; }
-    }
-    if (e->player_jet < e->n_jets) {
-        e->live_wpn[e->player_jet] = (int8_t)e->player_weapon; e->live_cm[e->player_jet] = (int8_t)e->player_cm;
-        e->player_weapon = 0; e->player_cm = 0;
-    }
-    for (int i = 0; i < e->n_jets; i++) {
-        JetState* j = &e->jets[i]; AgentState* a = &e->agent[i];
-        if (!j->alive) continue;
-        if (e->live_cm[i] == 1 && j->cm_charges > 0 && j->cm_timer <= 0.0f) { j->cm_charges--; j->cm_timer = 4.0f; }
-        if (e->live_cm[i] == 2 && a->radar_toggle_prev != 2) j->radar_on ^= 1;
-        a->radar_toggle_prev = (uint8_t)e->live_cm[i];
-        if (e->live_wpn[i]) viper_weapon_fire(e, i, e->live_wpn[i]);
+        if (!j->alive || i == e->player_jet) continue;
+        int32_t act[VIPER_ACT_BRANCHES];
+        if (e->ai_hook && j->team == 0) { memset(act, 0, sizeof(act)); e->ai_hook(e, i, act, e->ai_user); viper_env_apply_action(e, i, act, 0); }
+        else { viper_autopilot_action(e, i, act); viper_env_apply_action(e, i, act, 0); }
     }
 }
 
-static void frame_end(ViperEnv* e) {
-    viper_traffic_step(e, VIPER_AI_DT);
-    viper_defenses_step(e, VIPER_AI_DT);
-    for (int i = 0; i < e->n_jets; i++) {
-        if (e->jets[i].cm_timer > 0.0f) e->jets[i].cm_timer -= VIPER_AI_DT;
-        if (e->jets[i].wpn_cd > 0.0f) e->jets[i].wpn_cd -= VIPER_AI_DT;
-    }
-    for (int a = 0; a < e->n_jets; a++)
-        for (int b = a + 1; b < e->n_jets; b++) {
-            JetState *ja = &e->jets[a], *jb = &e->jets[b];
-            if (ja->alive && jb->alive && v3len(v3sub(ja->rb.pos, jb->rb.pos)) < 25.0f) {
-                ja->alive = jb->alive = 0; ja->crashed = jb->crashed = 1; ja->crash_reason = jb->crash_reason = CRASH_HULL;
-            }
+/* the human-flown jet: raw stick (applied every physics tick), nearest-bandit auto lock and one-shot weapon / CM requests */
+static void player_frame(ViperEnv* e) {
+    if (e->player_jet >= e->n_jets || !e->jets[e->player_jet].alive) return;
+    int i = e->player_jet;
+    JetState* j = &e->jets[i];
+    if (j->target < 0 || !((e->trk_own[i] | e->trk_team[j->team & 1]) >> j->target & 1)) {
+        j->target = ENT_NONE; float br = 1e30f;
+        for (int c = 0; c < ENT_GROUND0; c++) {
+            Vec3 p, v; float rc; int kd;
+            if (c == i || !((e->trk_own[i] | e->trk_team[j->team & 1]) >> c & 1)) continue;
+            if (!viper_entity(e, c, j->team, &p, &v, &rc, &kd) || !(kd == EK_ENEMY_JET || kd == EK_SAM)) continue;
+            float r = v3len(v3sub(p, j->rb.pos));
+            if (r < br) { br = r; j->target = (int8_t)c; }
         }
-    viper_sensors_update(e);
-    for (int i = 0; i < e->n_jets; i++) {
-        JetState* j = &e->jets[i];
-        if (!j->alive) continue;
-        if (j->target < 0 || !((e->trk_own[i] | e->trk_team[j->team & 1]) >> j->target & 1)) {
-            j->target = ENT_NONE; float br = 1e30f;
-            for (int c = 0; c < ENT_GROUND0; c++) {
-                Vec3 p, v; float rc; int kd;
-                if (c == i || !((e->trk_own[i] | e->trk_team[j->team & 1]) >> c & 1)) continue;
-                if (!viper_entity(e, c, j->team, &p, &v, &rc, &kd) || !(kd == EK_ENEMY_JET || kd == EK_SAM)) continue;
-                float r = v3len(v3sub(p, j->rb.pos));
-                if (r < br) { br = r; j->target = (int8_t)c; }
-            }
-        }
-        if (e->scenario_cur == SCEN_TRAFFIC_OPS && i < e->n_agents) viper_atc_update(e, i);
     }
-    e->tick++; e->time_s += VIPER_AI_DT;
+    if (e->player_cm == 1 && j->cm_charges > 0 && j->cm_timer <= 0.0f) { j->cm_charges--; j->cm_timer = 4.0f; }
+    if (e->player_cm == 2) j->radar_on ^= 1;
+    if (e->player_weapon) viper_weapon_fire(e, i, e->player_weapon);
+    e->player_weapon = 0; e->player_cm = 0;
 }
 
 void viper_step_live(ViperEnv* e, float dt) {
     if (dt > 0.25f) dt = 0.25f;                    /* avoid a spiral of death after a hitch */
     e->live_accum += dt;
+    const int brain = (e->substeps ? e->substeps : 20) / VIPER_SUBSTEPS;
     while (e->live_accum >= VIPER_PHYS_DT) {
-        if (e->live_phase == 0) decide(e);
-        for (int i = 0; i < e->n_jets; i++) {
-            if (!e->jets[i].alive) continue;
-            const ViperCmd* c = (i == e->player_jet) ? &e->player_cmd : &e->live_cmd[i];
-            viper_jet_step(&e->jets[i], c, &e->world, VIPER_PHYS_DT);
+        if (e->live_phase == 0) {
+            if (brain <= 1 || e->tick % (uint32_t)brain == 0) decide(e);
+            player_frame(e);
+            viper_env_tick_begin(e);
         }
-        if (e->live_phase == 4 || e->live_phase == 9) viper_weapons_step(e, 0.05f);
+        viper_env_substep(e, e->live_phase);
         e->live_accum -= VIPER_PHYS_DT;
-        if (++e->live_phase >= VIPER_SUBSTEPS) { e->live_phase = 0; frame_end(e); }
+        if (++e->live_phase >= VIPER_SUBSTEPS) { e->live_phase = 0; viper_env_tick_end(e); }
     }
 }
 

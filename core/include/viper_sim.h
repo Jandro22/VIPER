@@ -3,6 +3,7 @@
 #define VIPER_SIM_H
 #include "viper_types.h"
 #include "viper_env.h"
+#include "viper_iface.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,9 +38,8 @@ void viper_runway_frame(const Airfield* a, Vec3 p, float* along, float* cross, f
 void viper_sensors_update(ViperEnv* e);
 int  viper_radar_sees(const ViperEnv* e, int jet, Vec3 tpos, Vec3 tvel, float rcs);
 
-/* weapons */
-enum { WPN_NONE = 0, WPN_GUN, WPN_AMRAAM, WPN_AIM9X, WPN_HARM_BOMB };
-void viper_weapon_fire(ViperEnv* e, int jet, int weapon);
+/* weapons: `weapon` is a VWPN_* code (viper_iface.h); guided rounds go at jets[jet].target only.  Returns 1 if something was released. */
+int  viper_weapon_fire(ViperEnv* e, int jet, int weapon);
 #define VIPER_HARM_MEMORY     3.0f      /* s a silenced emitter stays targetable */
 #define VIPER_HARM_OFFAXIS    0.785f    /* 45 deg launch cone */
 #define VIPER_HARM_LOFT_SLOPE 0.35f     /* loft height per metre of remaining ground range beyond the terminal distance */
@@ -47,9 +47,6 @@ void viper_weapon_fire(ViperEnv* e, int jet, int weapon);
 #define VIPER_HARM_TERMINAL   1500.0f
 int viper_harm_eligible(const ViperEnv* e, int jet, int s);
 int viper_harm_in_flight(const ViperEnv* e, int team, int s);
-void viper_sead_phase_update(ViperEnv* e, int i);   /* attack / egress latch of a SEAD agent */
-void viper_sead_evade_update(ViperEnv* e, int i);   /* missile-break direction latch of a SEAD agent */
-#define VIPER_LAUNCH_DWELL 0.4f   /* s of continuous weapon selection before a missile leaves the rail (training env; live/human path fires on request) */
 void viper_weapons_step(ViperEnv* e, float dt);      /* missiles, bombs */
 void viper_defenses_step(ViperEnv* e, float dt);      /* SAM state machines, AAA (10 Hz) */
 void viper_jet_damage(ViperEnv* e, int jet, float dmg, int shooter);

@@ -1,5 +1,5 @@
 """test_puffer_memory.py - Milestone 3 gate.
-  1. observation scaling: every float in [-1, 1], finite, across all scenarios / curricula
+  1. observation scaling: every float finite and in [-3, 3], across all scenarios / curricula
   2. buffer hygiene: poisoned obs/rewards/terminals are fully overwritten every step
   3. episode staggering: parallel envs do not all reset on the same tick
   4. no memory growth over a long rollout (RSS)
@@ -14,8 +14,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "bindings", "puffer"))
 sys.path.insert(0, os.path.join(HERE, "..", "train"))
-from viper_puffer import ViperVecEnv, ACT_BINS, OBS_DIM, SCENARIOS  # noqa: E402
-from models.entity_attention import OWN_DIM  # noqa: E402
+from viper_puffer import ViperVecEnv, ACT_BINS, OBS_DIM, MASK_DIM, SCHEMA_HASH, SCENARIOS  # noqa: E402
+import iface  # noqa: E402
 
 FAILS = []
 
@@ -62,10 +62,10 @@ def test_scaling():
                 if not np.isfinite(o).all() or not np.isfinite(r).all():
                     bad += 1
                 worst = max(worst, float(np.abs(o).max()))
-                if np.abs(r).max() > 1.0001:
+                if np.abs(r).max() > 4.0001:
                     bad += 1
             env.close()
-            check(bad == 0 and worst <= 1.0001, f"{name:7s} level {lvl:2d}: max|obs|={worst:.3f}, bad steps={bad}")
+            check(bad == 0 and worst <= 3.0001, f"{name:7s} level {lvl:2d}: max|obs|={worst:.3f}, bad steps={bad}")
 
 
 def test_hygiene():
@@ -75,11 +75,12 @@ def test_hygiene():
     rng = np.random.default_rng(5)
     for it in range(40):
         env.observations.fill(77.0)           # poison
+        env.masks.fill(0xEE)
         env.rewards.fill(np.nan)
         env.terminals.fill(0xAB)
         env.truncations.fill(0xCD)
         env.step(rand_actions(rng, env.total_agents))
-        if not (np.abs(env.observations) <= 1.0001).all():
+        if not (np.abs(env.observations) <= 3.0001).all() or not np.isin(env.masks, (0, 1)).all():
             check(False, f"stale/poisoned observation survived step {it}")
             break
         if not np.isfinite(env.rewards).all() or not np.isin(env.terminals, (0, 1)).all() or not np.isin(env.truncations, (0, 1)).all():
@@ -90,33 +91,21 @@ def test_hygiene():
     # wrong-size buffers are rejected, not silently accepted
     import viper_binding as vb
     try:
-        vb.create(4, 1, 0, 0, 1, np.zeros((3, OBS_DIM), np.float32), np.zeros((4, 7), np.int32), np.zeros(4, np.float32),
-                  np.zeros(4, np.uint8), np.zeros(4, np.uint8), np.zeros((4, OBS_DIM), np.float32),
-                  np.zeros((4, 16), np.float32), 1)
+        u8, f32 = np.uint8, np.float32
+        vb.create(4, 1, 0, 0, 1, np.zeros((3, OBS_DIM), f32), np.zeros((4, MASK_DIM), u8), np.zeros((4, len(ACT_BINS)), np.int32),
+                  np.zeros(4, f32), np.zeros(4, u8), np.zeros(4, u8), np.zeros((4, OBS_DIM), f32), np.zeros((4, MASK_DIM), u8),
+                  np.zeros((4, env.final_privileged.shape[1]), f32), 1)
         check(False, "undersized obs buffer should be rejected")
     except ValueError:
         check(True, "undersized observation buffer rejected with ValueError")
     env.close()
 
 
-def test_ils_features():
-    print("[high-resolution ILS observations]")
-    env = ViperVecEnv(128, 1, "traffic", 3, seed=29, num_threads=4)
-    env.reset()
-    o = env.observations.copy()
-    land = o[:, OWN_DIM + 1] > 0.5
-    check(OBS_DIM == 289, f"observation ABI includes 5 ILS features (dim={OBS_DIM})")
-    check(land.any(), "traffic batch contains landing-mode arrivals")
-    if land.any():
-        x = o[land]
-        expected = np.stack((np.tanh(x[:, 1] * 100.0),
-                             np.tanh(x[:, 22] * 15.0),
-                             np.tanh(x[:, 35] * 4.0)), axis=1)
-        check(np.isfinite(x[:, 44:49]).all() and (np.abs(x[:, 44:49]) <= 1.0001).all(),
-              "all five terminal cues are finite and bounded")
-        check(np.allclose(x[:, 44:47], expected, atol=1e-5),
-              "radar altitude, sink rate, and localizer retain high-resolution scale")
-    env.close()
+def test_contract():
+    print("[interface contract]")
+    check(OBS_DIM == iface.OBS_DIM and MASK_DIM == iface.MASK_DIM and list(ACT_BINS) == list(iface.ACT_BINS),
+          f"C extension and train/iface.py agree on sizes (obs {OBS_DIM}, mask {MASK_DIM}, {len(ACT_BINS)} action branches)")
+    check(SCHEMA_HASH == iface.SCHEMA_HASH, f"schema hash 0x{SCHEMA_HASH:08x} matches train/iface.py")
 
 
 def test_truncation_buffers():
@@ -197,7 +186,7 @@ def test_speed():
 if __name__ == "__main__":
     test_scaling()
     test_hygiene()
-    test_ils_features()
+    test_contract()
     test_truncation_buffers()
     test_stagger()
     test_memory()

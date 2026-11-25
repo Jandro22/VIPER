@@ -1,0 +1,27 @@
+# Ablation 2: typed entity attention + autoregressive pointer, mixed-threat arenas, 5 Hz
+name: v2_rung2
+seed: 0
+envs: 2048
+horizon: 64
+burn_in: 8
+minutes: 30
+epochs: 2
+minibatches: 8
+lr: 0.00025
+tau_h: 40.0
+tau_lambda: 5.0
+plr: 1
+eval_every: 25
+eval_envs: 512
+scenario: sead
+level: 2
+arch: brain
+obs_mode: v2
+hz: 5
+width: 1.0
+self_attn: 0
+mixed_frac: 0.25
+bc_iters: 40
+critic_pretrain_iters: 10
+teacher_coef: 0.3
+teacher_decay_iters: 300

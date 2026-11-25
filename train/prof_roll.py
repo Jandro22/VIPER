@@ -1,55 +1,35 @@
-import sys, time
+"""prof_roll.py - Sprint 1 gate j on the GPU: environment step time versus policy inference time per brain decision, at 5 and
+10 Hz (the CPU split into fcc_ms / fpec_ms is printed by tests/bench_step.c).  usage: python train/prof_roll.py [--envs 2048]"""
+import argparse
+import time
+
 import torch
-from common import ViperNet, device
+
 from gpu_env import GpuVecEnv
-from models.entity_attention import sample_actions
+from models.entity_attention import ViperPolicy
 
-dev = device()
-ck = torch.load("train/checkpoints/stage2_bvr_clean.pt", map_location=dev, weights_only=False)
-net = ViperNet.from_state_dict(ck["model"]).to(dev); net.load_state_dict(ck["model"]); net.eval()
-N = int(sys.argv[1]) if len(sys.argv) > 1 else 16384
-env = GpuVecEnv(N, "bvr", 1, seed=3)
-h = net.initial_state(N, dev)
-for _ in range(20):
-    env.act.zero_(); env.step()
-obs = env.obs.clone()
-
-def tm(name, f, n=20):
-    for _ in range(3): f()
-    torch.cuda.synchronize(); t0 = time.time()
-    for _ in range(n): f()
-    torch.cuda.synchronize(); print(f"{name:34s} {(time.time()-t0)/n*1000:7.2f} ms  ({N} samples)")
-
-with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-    for kc in (None, 10, 5):
-        net.enc.kcap = kc
-        tm(f"features kcap={kc}", lambda: net.features(obs))
-    net.enc.kcap = None
-    z = net.features(obs)
-    tm("GRUCell", lambda: net.gru(z, h))
-    h2 = net.gru(z, h)
-    tm("actor", lambda: net.actor(h2))
-    pv = env.privileged()
-    tm("privileged kernel", lambda: env.privileged())
-    tm("value(h,priv)", lambda: net.value(h2, pv))
-    lg = net.actor(h2)
-    tm("sample_actions", lambda: sample_actions(lg))
-    tm("net.step total", lambda: net.step(obs, h))
-    env.act.zero_()
-    tm("env.step", lambda: env.step())
-
-# env cost under the actual policy (maneuvering, missiles in flight) rather than zero actions
-with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-    env = GpuVecEnv(N, "bvr", 1, seed=5); h = net.initial_state(N, dev)
-    for t in range(200):
-        lg, h = net.step(env.obs, h); a, _, _ = sample_actions(lg); env.act.copy_(a.int()); env.step()
-        d = ((env.term | env.trunc) > 0).float(); h = h * (1 - d).unsqueeze(-1)
-    torch.cuda.synchronize(); t0 = time.time()
-    for t in range(30):
-        env.step()
-    torch.cuda.synchronize(); e1 = (time.time() - t0) / 30 * 1000
-    t0 = time.time()
-    for t in range(30):
-        lg, h = net.step(env.obs, h); a, _, _ = sample_actions(lg); env.act.copy_(a.int()); env.step()
-    torch.cuda.synchronize(); e2 = (time.time() - t0) / 30 * 1000
-print(f"env.step with policy actions: {e1:.2f} ms/step ({N/e1/1000:.2f} M env-steps/s);  net+sample+env eager: {e2:.2f} ms/step")
+ap = argparse.ArgumentParser()
+ap.add_argument("--envs", type=int, default=2048)
+ap.add_argument("--steps", type=int, default=60)
+a = ap.parse_args()
+net = ViperPolicy("brain").cuda().eval()
+print(f"{'scenario':9s} {'Hz':>3s} {'env_ms':>8s} {'infer_ms':>9s} {'env share':>9s} {'decisions/s':>12s}")
+for sc in ("traffic", "sead", "cas", "bvr"):
+    for hz in (5, 10):
+        env = GpuVecEnv(a.envs, sc, 2, seed=3, hz=hz)
+        h = net.initial_state(a.envs, "cuda")
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            for _ in range(40):
+                env.act.copy_(env.teacher_actions()); env.step()
+            torch.cuda.synchronize(); t0 = time.time()
+            for _ in range(a.steps):
+                env.act.copy_(env.teacher_actions()); env.step()
+            torch.cuda.synchronize(); te = (time.time() - t0) / a.steps * 1000
+            core, h2 = net.step(env.obs, h); net.act(core, env.mask)
+            torch.cuda.synchronize(); t0 = time.time()
+            for _ in range(a.steps):
+                core, h2 = net.step(env.obs, h); net.act(core, env.mask); h = h2.float()
+            torch.cuda.synchronize(); ti = (time.time() - t0) / a.steps * 1000
+        print(f"{sc:9s} {hz:3d} {te:8.1f} {ti:9.1f} {te / (te + ti):8.0%} {a.envs / (te + ti) * 1000:12,.0f}", flush=True)
+        del env
+        torch.cuda.empty_cache()

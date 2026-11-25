@@ -1,485 +1,355 @@
-"""entity_attention.py - Gated-DeepSets entity encoder + GRU actor with an asymmetric (CTDE) critic.
+"""entity_attention.py - policy networks for the v2 interface.
 
-obs layout (289) = ownship/airspace 49 | commander intent 16 | 16 entity slots x 14 (slot[0] = valid mask)
-Actor : entity encoder -> fusion MLP -> GRUCell(128) -> 7 factorised categorical heads (11,11,7,5,2,5,4)
-Critic: GRU output + privileged encoder (16 critic-only floats) -> scalar value (training only)
-Export path (`ActorOnly`) contains no critic / privileged inputs and is ONNX friendly (GRUCell, no loops).
-"""
+ViperPolicy(arch="brain")   design-doc section 7: type-specific entity projections -> shared MLP + type embedding -> optional
+                            self-attention -> ownship/hidden-state cross-attention (4 heads) -> GRU -> pointer target head and
+                            autoregressive masked heads.  Mirrors core/src/viper_nn.c exactly (train/export_c99.py).
+ViperPolicy(arch="legacy")  the previous token-MoE encoder + Soft-MoE trunk + GRU with factorised heads, re-sized for either the
+                            legacy observation + mask bits (Ablation 1a) or the v2 observation (1b).  Masks stay conditional.
+Critic                      asymmetric, never exported: ownship observation + privileged truth state, symlog value.
+
+Action sampling, log-probability and entropy always use the SAME masked distribution (masks live in the rollout buffer)."""
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
-from torch.nn.utils.rnn import pack_sequence, pad_packed_sequence
 
-OBS_DIM = 289
-UNROLL_LOOP = True          # short horizons: plain GRUCell loop instead of the segment/cuDNN path (exact, no host sync)
-UNROLL_LOOP_MAX_T = 8       # at T=16 x 4096-env minibatches the fused cuDNN segment path is ~3% faster; the loop wins for T <= 8
-OWN_DIM = 49
-INTENT_DIM = 16
-HEAD_DIM = OWN_DIM + INTENT_DIM          # 65
-SLOTS = 16
-SLOT_DIM = 14
-PRIV_DIM = 16
-ACT_BINS = (11, 11, 7, 5, 2, 5, 4)
-N_LOGITS = sum(ACT_BINS)                 # 45
+from iface import (ACT_BINS, NB, N_LOGITS, N_TGT, N_WPN, N_REF, HEAD_BINS, N_PREFIX, MASK_DIM, VM_WPN, VM_REF, VM_SPEED, VM_CM,
+                   N_SLOTS, OWN_DIM, ENT_DIM, OBS_DIM, E_VALID, E_TYPE, N_TYPES, LEGACY_BASE_DIM, LEGACY_OBS_DIM, PRIV_DIM, AUX_DIM,
+                   A_TGT, A_WPN, A_REF, A_SPEED, A_CM, A_RADAR, A_COMMIT)
+
+NEG = -1.0e4
+LEG_HEAD, LEG_SLOT = 65, 14
 
 
-class EntityEncoder(nn.Module):
-    """Gated DeepSets pooling: shared per-entity MLP (14->64->64), then masked mean and masked max pooling over the
-    16 slots -> 128-d context. Permutation invariant, handles any number of valid entities (including zero, which
-    yields an all-zero context), and costs a handful of kernels instead of two attention blocks."""
-
-    def __init__(self, d=64, ctx=128):
-        super().__init__()
-        self.d, self.ctx = d, ctx
-        self.compact = False      # exact compact path for training updates: only the valid slots are pushed through the entity MLP (dynamic shapes, 1 host sync)
-        self.kcap = None          # slots are priority-sorted with the valid ones first: processing only slots[:kcap] is exact when kcap >= max valid
-        self.mlp = nn.Sequential(nn.Linear(SLOT_DIM, d), nn.SiLU(), nn.Linear(d, d), nn.SiLU())
-        self.gate = nn.Linear(HEAD_DIM, d)               # ownship-conditioned gate on entity features
-        self.out = nn.Sequential(nn.Linear(2 * d, ctx), nn.SiLU())
-
-    def _forward_compact(self, head, slots):
-        valid = slots[..., 0] > 0.5                                    # [B,16]
-        b_idx, s_idx = valid.nonzero(as_tuple=True)                    # [M]  (host sync)
-        B = head.shape[0]
-        g = torch.sigmoid(self.gate(head))                             # [B,d] ownship-conditioned gate, once per sample
-        e = self.mlp(slots[b_idx, s_idx]) * g[b_idx]                   # [M,d]
-        cnt = valid.sum(1).clamp(min=1).unsqueeze(-1).to(e.dtype)
-        mean = torch.zeros(B, e.shape[-1], dtype=e.dtype, device=e.device).index_add_(0, b_idx, e) / cnt
-        mx = torch.zeros(B, e.shape[-1], dtype=e.dtype, device=e.device).scatter_reduce(0, b_idx.unsqueeze(-1).expand(-1, e.shape[-1]), e, reduce="amax", include_self=False)
-        return self.out(torch.cat([mean, mx], dim=-1))
-
-    def forward(self, head, slots):
-        if self.compact: return self._forward_compact(head, slots)
-        if self.kcap is not None: slots = slots[:, :self.kcap]
-        valid = (slots[..., 0] > 0.5).unsqueeze(-1)                    # [B,16,1]
-        e = self.mlp(slots) * torch.sigmoid(self.gate(head)).unsqueeze(1)
-        vf = valid.to(e.dtype)
-        n = vf.sum(1).clamp(min=1.0)
-        mean = (e * vf).sum(1) / n
-        mx = e.masked_fill(~valid, -1e4).max(1).values
-        mx = mx * (valid.any(1)).to(e.dtype)                           # no valid entity -> 0
-        return self.out(torch.cat([mean, mx], dim=-1))
+def silu(x):
+    return F.silu(x)
 
 
+# ------------------------------------------------------------------ masks
+def head_mask(b, mask, tgt):
+    """bool [..., bins] of the legal choices of head b given the chosen target (mask uint8/bool [..., MASK_DIM])."""
+    if b == A_TGT:
+        return mask[..., :N_TGT] > 0
+    if b in (A_WPN, A_REF):
+        base, n = (VM_WPN, N_WPN) if b == A_WPN else (VM_REF, N_REF)
+        idx = base + tgt.unsqueeze(-1) * n + torch.arange(n, device=mask.device)
+        return torch.gather(mask, -1, idx) > 0
+    if b == A_SPEED:
+        return mask[..., VM_SPEED:VM_SPEED + ACT_BINS[A_SPEED]] > 0
+    if b == A_CM:
+        return mask[..., VM_CM:VM_CM + ACT_BINS[A_CM]] > 0
+    return torch.ones(*mask.shape[:-1], ACT_BINS[b], dtype=torch.bool, device=mask.device)
+
+
+def masked_logp(logits, legal):
+    return F.log_softmax(logits.float().masked_fill(~legal, NEG), dim=-1)
+
+
+# ------------------------------------------------------------------ legacy encoder (kept for the abstraction ablations)
 class TokenMoEEntityEncoder(nn.Module):
-    """Entity-token encoder with masked self-attention and ownship cross-attention.
+    """Entity-token encoder with masked self-attention and ownship cross-attention; a soft token router blends small experts."""
 
-    A soft token router blends small maneuver/semantic experts per entity.  The
-    output stays permutation-invariant while retaining threat-to-threat
-    relationships until the ownship query pools the tokens.
-    """
-    def __init__(self, d=64, ctx=128, experts=4):
+    def __init__(self, head_dim, slot_dim, d=64, ctx=128, experts=4):
         super().__init__()
-        self.d, self.ctx, self.n_experts = d, ctx, experts
-        self.kcap = None       # optional exact prefix cap; observation slots are sorted valid-first
-        self.compact = False   # training updates: exact count-bucketed path (see forward)
-        self.track_stats = False   # telemetry: keep detached routing stats in `last_route_stats` (off = zero overhead)
-        self.last_route_stats = None
-        self.token_embed = nn.Linear(SLOT_DIM, d)
+        self.d, self.n_experts = d, experts
+        self.token_embed = nn.Linear(slot_dim, d)
         self.token_router = nn.Linear(d, experts)
         self.token_experts = nn.ModuleList(nn.Linear(d, d) for _ in range(experts))
-        self.gate = nn.Linear(HEAD_DIM, d)
-        self.self_q = nn.Linear(d, d, bias=False)
-        self.self_k = nn.Linear(d, d, bias=False)
-        self.self_v = nn.Linear(d, d, bias=False)
+        self.gate = nn.Linear(head_dim, d)
+        self.self_q = nn.Linear(d, d, bias=False); self.self_k = nn.Linear(d, d, bias=False); self.self_v = nn.Linear(d, d, bias=False)
         self.self_out = nn.Linear(d, d)
-        self.query = nn.Linear(HEAD_DIM, d)
-        self.cross_key = nn.Linear(d, d, bias=False)
-        self.cross_value = nn.Linear(d, d, bias=False)
+        self.query = nn.Linear(head_dim, d)
+        self.cross_key = nn.Linear(d, d, bias=False); self.cross_value = nn.Linear(d, d, bias=False)
         self.out = nn.Sequential(nn.Linear(d, ctx), nn.SiLU())
 
-    def _core(self, head, slots):
+    def forward(self, head, slots):
         valid = slots[..., 0] > 0.5
         mask = valid.unsqueeze(-1)
-        K = slots.shape[1]
-        tokens = F.silu(self.token_embed(slots))
+        tokens = silu(self.token_embed(slots))
         tw = torch.softmax(self.token_router(tokens).float(), dim=-1).to(tokens.dtype)
-        if self.track_stats:
-            with torch.no_grad():
-                twf = tw.float(); self._ent_acc = self._ent_acc + (-(twf * torch.log(twf.clamp_min(1e-9))).sum(-1) * valid.float()).sum()
-        # all token experts in ONE batched matmul (no Python loop over experts): [B,K,d] x [E,d,d] -> [B,K,E,d]
         E = self.n_experts
-        Wx = torch.cat([ex.weight for ex in self.token_experts]).to(tokens.dtype)            # [E*d, d]
-        Bx = torch.cat([ex.bias for ex in self.token_experts]).to(tokens.dtype)              # [E*d]
-        te = F.silu(F.linear(tokens, Wx, Bx)).unflatten(-1, (E, self.d))                      # one GEMM -> [B,K,E,d]
-        tokens = (te * tw.unsqueeze(-1)).sum(-2)
-        tokens = tokens * torch.sigmoid(self.gate(head)).unsqueeze(1)
-
-        # q, k, v from ONE matmul (concatenated weights; parameter names/shapes are unchanged)
-        qkv = F.linear(tokens, torch.cat([self.self_q.weight, self.self_k.weight, self.self_v.weight]).to(tokens.dtype))
-        q, k, v = qkv.chunk(3, dim=-1)
+        Wx = torch.cat([ex.weight for ex in self.token_experts]).to(tokens.dtype)
+        Bx = torch.cat([ex.bias for ex in self.token_experts]).to(tokens.dtype)
+        te = silu(F.linear(tokens, Wx, Bx)).unflatten(-1, (E, self.d))
+        tokens = (te * tw.unsqueeze(-1)).sum(-2) * torch.sigmoid(self.gate(head)).unsqueeze(1)
+        q, k, v = self.self_q(tokens), self.self_k(tokens), self.self_v(tokens)
         scale = self.d ** -0.5
-        if K <= 4:   # tiny token counts: broadcast-multiply-reduce beats a batched matmul over tens of thousands of 3x3 problems
-            score = (q.unsqueeze(2) * k.unsqueeze(1)).sum(-1) * scale
-        else:
-            score = torch.matmul(q, k.transpose(-1, -2)) * scale
-        score = score.masked_fill(~valid.unsqueeze(1), -1e4)
-        attn = torch.softmax(score.float(), dim=-1).to(tokens.dtype)
-        ctx_tok = (attn.unsqueeze(-1) * v.unsqueeze(1)).sum(2) if K <= 4 else torch.matmul(attn, v)
-        tokens = (tokens + self.self_out(ctx_tok)) * mask.to(tokens.dtype)
-
-        cq = self.query(head)                                                   # [B,d]
-        ck = F.linear(tokens, self.cross_key.weight.to(tokens.dtype)); cv = F.linear(tokens, self.cross_value.weight.to(tokens.dtype))
-        cs = (cq.unsqueeze(1) * ck).sum(-1) * scale                             # [B,K]
-        cs = cs.masked_fill(~valid, -1e4)
-        cw = torch.softmax(cs.float(), dim=-1).to(tokens.dtype)
-        pooled = (cw.unsqueeze(-1) * cv).sum(1)
-        pooled = pooled * valid.any(-1, keepdim=True).to(pooled.dtype)
-        return self.out(pooled), (tw * mask.to(tw.dtype)).sum((0, 1)), valid.sum()
-
-    def forward(self, head, slots):
-        if self.kcap is not None: slots = slots[:, :self.kcap]
-        if self.track_stats: self._ent_acc = head.new_zeros((), dtype=torch.float32)
-        if self.compact and head.shape[0] >= 2048:
-            # exact count-bucketed path for training updates: slots are sorted valid-first, so a sample with n valid entities only needs its
-            # first n slots. Most samples hold <= 3 entities; the few crowded ones get their own (wider) pass. One host sync per call.
-            cnt = (slots[..., 0] > 0.5).sum(-1)
-            small = cnt <= 3
-            idx_s = small.nonzero().squeeze(-1); idx_b = (~small).nonzero().squeeze(-1)
-            parts = []
-            if idx_s.numel(): parts.append((idx_s, self._core(head[idx_s], slots[:, :3][idx_s])))
-            if idx_b.numel(): parts.append((idx_b, self._core(head[idx_b], slots[:, :int(cnt[idx_b].max())][idx_b])))
-            ctx = head.new_zeros(head.shape[0], parts[0][1][0].shape[-1], dtype=parts[0][1][0].dtype)
-            rs, nv = 0.0, 0
-            for idx, (c_, r_, n_) in parts:
-                ctx = ctx.index_copy(0, idx, c_); rs = rs + r_; nv = nv + n_
-        else:
-            ctx, rs, nv = self._core(head, slots)
-        denom = nv.clamp_min(1).to(rs.dtype) if torch.is_tensor(nv) else rs.new_tensor(max(nv, 1))
-        mean_route = rs / denom
+        score = torch.matmul(q, k.transpose(-1, -2)).float() * scale
+        attn = torch.softmax(score.masked_fill(~valid.unsqueeze(1), NEG), dim=-1).to(tokens.dtype)
+        tokens = (tokens + self.self_out(torch.matmul(attn, v))) * mask.to(tokens.dtype)
+        cs = (self.query(head).unsqueeze(1) * self.cross_key(tokens)).sum(-1).float() * scale
+        cw = torch.softmax(cs.masked_fill(~valid, NEG), dim=-1).to(tokens.dtype)
+        pooled = (cw.unsqueeze(-1) * self.cross_value(tokens)).sum(1) * valid.any(-1, keepdim=True).to(tokens.dtype)
+        mean_route = (tw * mask.to(tw.dtype)).sum((0, 1)) / valid.sum().clamp_min(1).to(tw.dtype)
         balance = self.n_experts * mean_route.square().sum() - 1.0
-        if self.track_stats:
-            self.last_route_stats = {"mean": mean_route.detach().float(), "sample_entropy": (self._ent_acc / denom.float()).detach()}
-        return ctx, balance.clamp_min(0.0)
+        return self.out(pooled), balance.clamp_min(0.0)
 
 
 class SoftMoE(nn.Module):
     """Dense soft task router; all experts remain differentiable under PPO."""
+
     def __init__(self, dim, experts=4):
         super().__init__()
         self.dim, self.n_experts = dim, experts
-        self.track_stats = False
-        self.last_route_stats = None
         self.router = nn.Linear(dim, experts)
-        self.experts = nn.ModuleList(nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim), nn.SiLU(),
-                                                   nn.Linear(dim, dim)) for _ in range(experts))
+        self.experts = nn.ModuleList(nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim), nn.SiLU(), nn.Linear(dim, dim)) for _ in range(experts))
 
     def forward(self, x):
         w = torch.softmax(self.router(x).float(), dim=-1).to(x.dtype)
-        # every expert in two batched contractions (stacked weights, per-expert LayerNorm done by hand): no Python loop, no [..,E,d] stack
-        E, D = self.n_experts, self.dim
-        W1 = torch.cat([ex[0].weight for ex in self.experts]).to(x.dtype)                     # [E*D, D]
-        b1 = torch.cat([ex[0].bias for ex in self.experts]).to(x.dtype)
-        g = torch.stack([ex[1].weight for ex in self.experts]); be = torch.stack([ex[1].bias for ex in self.experts])        # [E,D]
-        W2 = torch.cat([ex[3].weight for ex in self.experts], dim=1).to(x.dtype)               # [D, E*D]  (experts concatenated along the input dim)
-        b2 = torch.stack([ex[3].bias for ex in self.experts]).to(x.dtype)                      # [E,D]
-        h = F.linear(x, W1, b1).unflatten(-1, (E, D))                                          # GEMM 1 -> [...,E,D]
-        with torch.autocast("cuda", enabled=False):                                             # fused LayerNorm kernel in the activation dtype (fp32 statistics inside)
-            h = F.silu(torch.addcmul(be.to(h.dtype), F.layer_norm(h, (D,)), g.to(h.dtype)))     # per-expert affine in one pass
-        mixed = F.linear((h * w.unsqueeze(-1)).flatten(-2), W2) + torch.matmul(w, b2)           # GEMM 2 contracts experts and features together
+        out = torch.stack([ex(x) for ex in self.experts], dim=-2)
         mean_w = w.float().mean(tuple(range(w.ndim - 1)))
-        balance = self.n_experts * mean_w.square().sum() - 1.0
-        if self.track_stats:
-            with torch.no_grad():
-                wf = w.float(); self.last_route_stats = {"mean": mean_w.detach(), "sample_entropy": (-(wf * torch.log(wf.clamp_min(1e-9))).sum(-1)).mean()}
-        return x + mixed, balance.clamp_min(0.0)
+        return x + (out * w.unsqueeze(-1)).sum(-2), (self.n_experts * mean_w.square().sum() - 1.0).clamp_min(0.0)
 
 
-class ViperNet(nn.Module):
-    def __init__(self, hidden=128, d=64, ctx=128, trunk=256, priv=128, use_gru=True,
-                 architecture="token_moe", token_experts=4, task_experts=4):
+# ------------------------------------------------------------------ policy
+class ViperPolicy(nn.Module):
+    def __init__(self, arch="brain", obs_mode="v2", width=1.0, self_attn=False, hidden=128, d=64, ctx=128, trunk=256):
         super().__init__()
-        self.hidden = hidden
-        self.use_gru = use_gru
-        self.architecture = architecture
-        self.enc = (TokenMoEEntityEncoder(d=d, ctx=ctx, experts=token_experts)
-                    if architecture == "token_moe" else EntityEncoder(d=d, ctx=ctx))
-        self.fuse = nn.Sequential(nn.Linear(HEAD_DIM + ctx, trunk), nn.LayerNorm(trunk), nn.SiLU(),
-                                  nn.Linear(trunk, trunk), nn.LayerNorm(trunk), nn.SiLU())
-        self.task_moe = SoftMoE(trunk, task_experts) if architecture == "token_moe" else None
-        if use_gru:
+        assert arch in ("brain", "legacy") and obs_mode in ("v2", "legacy")
+        assert not (arch == "brain" and obs_mode == "legacy"), "the typed-entity brain reads the v2 observation"
+        self.arch, self.obs_mode, self.width, self.self_attn = arch, obs_mode, float(width), bool(self_attn)
+        self.radar_head = self.commit_head = False
+        if arch == "brain":
+            self.d_in, self.d, self.o, self.hidden = int(24 * width), int(64 * width), int(128 * width), int(128 * width)
+            d_, o_, H = self.d, self.o, self.hidden
+            self.type_w = nn.Parameter(torch.empty(N_TYPES, self.d_in, ENT_DIM)); self.type_b = nn.Parameter(torch.zeros(N_TYPES, self.d_in))
+            for t in range(N_TYPES):
+                nn.init.kaiming_uniform_(self.type_w[t], a=math.sqrt(5))
+            self.l1 = nn.Linear(self.d_in, d_); self.l2 = nn.Linear(d_, d_)
+            self.type_emb = nn.Parameter(torch.randn(N_TYPES, d_) * 0.1)
+            if self_attn:
+                self.sq = nn.Linear(d_, d_, bias=False); self.sk = nn.Linear(d_, d_, bias=False); self.sv = nn.Linear(d_, d_, bias=False)
+                self.so = nn.Linear(d_, d_)
+                nn.init.zeros_(self.so.weight); nn.init.zeros_(self.so.bias)
+            self.o1 = nn.Linear(OWN_DIM, o_); self.o2 = nn.Linear(o_, o_)
+            self.wq = nn.Linear(o_ + H, d_); self.wk = nn.Linear(d_, d_, bias=False); self.wv = nn.Linear(d_, d_, bias=False); self.wo = nn.Linear(d_, d_)
+            self.gru = nn.GRUCell(o_ + d_, H)
+            self.wp = nn.Linear(H, d_, bias=False)
+            self.null_w = nn.Parameter(torch.zeros(H)); self.null_e = nn.Parameter(torch.zeros(d_))
+            self.head_w = nn.Parameter(torch.randn(HEAD_BINS, H + d_ + N_PREFIX) * 0.01); self.head_b = nn.Parameter(torch.zeros(HEAD_BINS))
+            m = torch.zeros(HEAD_BINS, N_PREFIX)
+            off = 0
+            for b in range(1, NB):
+                m[off:off + ACT_BINS[b], :min(off, N_PREFIX)] = 1.0
+                off += ACT_BINS[b]
+            self.register_buffer("prefix_mask", m, persistent=False)
+            self.own_dim = OWN_DIM
+        else:
+            self.hidden = hidden
+            head_dim, slot_dim = (OWN_DIM, ENT_DIM) if obs_mode == "v2" else (LEG_HEAD + N_TGT + 6 + 4 + N_WPN + N_REF, LEG_SLOT + N_WPN + N_REF)
+            self.enc = TokenMoEEntityEncoder(head_dim, slot_dim, d=d, ctx=ctx)
+            self.fuse = nn.Sequential(nn.Linear(head_dim + ctx, trunk), nn.LayerNorm(trunk), nn.SiLU(), nn.Linear(trunk, trunk), nn.LayerNorm(trunk), nn.SiLU())
+            self.task_moe = SoftMoE(trunk, 4)
             self.gru = nn.GRUCell(trunk, hidden)
-            # PPO/BC updates use cuDNN's fused sequence kernel. Share the exact
-            # GRUCell parameters so one-step inference/export remains unchanged.
-            self.gru_seq = nn.GRU(trunk, hidden)
-            self.gru_seq.weight_ih_l0 = self.gru.weight_ih
-            self.gru_seq.weight_hh_l0 = self.gru.weight_hh
-            self.gru_seq.bias_ih_l0 = self.gru.bias_ih
-            self.gru_seq.bias_hh_l0 = self.gru.bias_hh
-            self.gru_seq._init_flat_weights()
-        else:
-            # reactive (Markovian) variant: no recurrence, so a whole [T,B] rollout is one flat matmul (no segment/unroll machinery)
-            self.head_proj = nn.Sequential(nn.Linear(trunk, hidden), nn.SiLU())
-        self.actor = nn.Linear(hidden, N_LOGITS)
-        self.priv = nn.Sequential(nn.Linear(PRIV_DIM, priv), nn.SiLU())
-        self.critic = nn.Sequential(nn.Linear(hidden + priv, priv), nn.SiLU(), nn.Linear(priv, 1))
-        self.aux_head = nn.Linear(hidden, 6) if architecture == "token_moe" else None
-        self.last_aux_prediction = None
-        self.last_balance_loss = None
-        nn.init.orthogonal_(self.actor.weight, gain=0.01)
-        nn.init.zeros_(self.actor.bias)
+            self.actor = nn.Linear(hidden, N_LOGITS)
+            nn.init.orthogonal_(self.actor.weight, gain=0.01); nn.init.zeros_(self.actor.bias)
+            self.own_dim = OWN_DIM if obs_mode == "v2" else LEG_HEAD
+        self.obs_dim = OBS_DIM if obs_mode == "v2" else LEGACY_OBS_DIM
+        self.aux_head = nn.Linear(self.hidden, AUX_DIM)
+        self.balance = None
 
-    def load_state_dict(self, state_dict, strict=True):
-        """Load older GRUCell checkpoints that predate the shared sequence-GRU alias."""
-        if self.use_gru and "gru.weight_ih" in state_dict and "gru_seq.weight_ih_l0" not in state_dict:
-            metadata = getattr(state_dict, "_metadata", None)
-            state_dict = state_dict.copy()
-            if metadata is not None: state_dict._metadata = metadata
-            for name in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
-                state_dict[f"gru_seq.{name}_l0"] = state_dict[f"gru.{name}"]
-        return super().load_state_dict(state_dict, strict=strict)
+    def config(self):
+        return dict(arch=self.arch, obs_mode=self.obs_mode, width=self.width, self_attn=self.self_attn, hidden=self.hidden)
 
     @classmethod
-    def fast(cls):
-        """--fast-net preset: ~100k parameters (entity 32, trunk 128, GRU 64)."""
-        return cls(hidden=64, d=32, ctx=64, trunk=128, priv=64)
-
-    @classmethod
-    def mlp(cls):
-        """Reactive 91k-class preset without the GRU (Traffic / WVR / CAS are Markovian once rates are observed)."""
-        return cls(hidden=64, d=32, ctx=64, trunk=128, priv=64, use_gru=False)
-
-    @classmethod
-    def from_state_dict(cls, sd):
-        """Rebuild legacy DeepSets checkpoints and current token/soft-MoE checkpoints."""
-        use_gru = "gru.weight_hh" in sd
-        hidden = sd["gru.weight_hh"].shape[1] if use_gru else sd["head_proj.0.weight"].shape[0]
-        if "enc.token_embed.weight" not in sd:
-            d = sd["enc.mlp.0.weight"].shape[0]
-            return cls(hidden=hidden, d=d, ctx=sd["enc.out.0.weight"].shape[0],
-                       trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0],
-                       use_gru=use_gru, architecture="legacy")
-        d = sd["enc.token_embed.weight"].shape[0]
-        token_experts = max(int(k.split(".")[2]) for k in sd if k.startswith("enc.token_experts.")) + 1
-        task_experts = max(int(k.split(".")[2]) for k in sd if k.startswith("task_moe.experts.")) + 1
-        return cls(hidden=hidden, d=d, ctx=sd["enc.out.0.weight"].shape[0],
-                   trunk=sd["fuse.0.weight"].shape[0], priv=sd["priv.0.weight"].shape[0],
-                   use_gru=use_gru, architecture="token_moe", token_experts=token_experts, task_experts=task_experts)
-
-    @classmethod
-    def upgrade_from_state_dict(cls, sd, router_std=0.02, expert_noise=0.03):
-        """Initialize the token-MoE architecture from matching legacy actor/critic weights."""
-        old = cls.from_state_dict(sd)
-        if old.architecture == "token_moe":
-            old.load_state_dict(sd)
-            return old
-        net = cls(hidden=old.hidden, d=old.enc.d, ctx=old.enc.ctx, trunk=old.fuse[0].out_features,
-                  priv=old.priv[0].out_features, use_gru=old.use_gru, architecture="token_moe")
-        dst = {k: v.clone() for k, v in net.state_dict().items()}
-        for k, v in sd.items():
-            if k in dst and dst[k].shape == v.shape:
-                dst[k] = v
-        dst["enc.token_embed.weight"] = sd["enc.mlp.0.weight"]
-        dst["enc.token_embed.bias"] = sd["enc.mlp.0.bias"]
-        dst["enc.gate.weight"] = sd["enc.gate.weight"]
-        dst["enc.gate.bias"] = sd["enc.gate.bias"]
-        for i in range(4):
-            w = sd["enc.mlp.2.weight"]
-            dst[f"enc.token_experts.{i}.weight"] = w + torch.randn_like(w) * (expert_noise * w.std())
-            dst[f"enc.token_experts.{i}.bias"] = sd["enc.mlp.2.bias"].clone()
-        dst["enc.token_router.weight"].normal_(0.0, router_std); dst["enc.token_router.bias"].zero_()
-        for name in ("self_q", "self_k", "self_v", "self_out"):
-            dst[f"enc.{name}.weight"].zero_()
-            if f"enc.{name}.bias" in dst: dst[f"enc.{name}.bias"].zero_()
-        dst["enc.query.weight"] = sd["enc.gate.weight"]
-        dst["enc.query.bias"] = sd["enc.gate.bias"]
-        dst["enc.cross_key.weight"].zero_()
-        dst["enc.cross_value.weight"].copy_(torch.eye(old.enc.d))
-        dst["enc.out.0.weight"].copy_(sd["enc.out.0.weight"][:, :old.enc.d])
-        dst["enc.out.0.bias"].copy_(sd["enc.out.0.bias"])
-        if old.use_gru:
-            for name in ("weight_ih", "weight_hh", "bias_ih", "bias_hh"):
-                dst[f"gru_seq.{name}_l0"] = sd[f"gru.{name}"].clone()
-        dst["task_moe.router.weight"].normal_(0.0, router_std); dst["task_moe.router.bias"].zero_()
-        for i in range(4):
-            dst[f"task_moe.experts.{i}.3.weight"].normal_(0.0, 0.0005)
-            dst[f"task_moe.experts.{i}.3.bias"].zero_()
-        net.load_state_dict(dst)
-        return net
-
-    # ---- pieces ----
-    def features(self, obs):
-        head = obs[..., :HEAD_DIM]
-        slots = obs[..., HEAD_DIM:].reshape(*obs.shape[:-1], SLOTS, SLOT_DIM)
-        lead = obs.shape[:-1]
-        flat_h = head.reshape(-1, HEAD_DIM)
-        flat_s = slots.reshape(-1, SLOTS, SLOT_DIM)
-        if self.architecture == "token_moe":
-            ctx, token_balance = self.enc(flat_h, flat_s)
-        else:
-            ctx = self.enc(flat_h, flat_s)
-            token_balance = None
-        z = self.fuse(torch.cat([flat_h, ctx], dim=-1))
-        if self.task_moe is not None:
-            z, task_balance = self.task_moe(z)
-            self.last_balance_loss = task_balance + token_balance
-        else:
-            self.last_balance_loss = z.new_zeros(())
-        return z.reshape(*lead, -1)
-
-    def step(self, obs, h):
-        """One decision step. obs [B,289], h [B,128] -> logits [B,45], h'."""
-        z = self.features(obs)
-        h2 = self.gru(z, h) if self.use_gru else self.head_proj(z)
-        self.last_aux_prediction = self.aux_head(h2) if self.aux_head is not None else None
-        return self.actor(h2), h2
-
-    def value(self, h, priv=None):
-        if priv is None:
-            priv = h.new_zeros(h.shape[0], PRIV_DIM)
-        return self.critic(torch.cat([h, self.priv(priv)], dim=-1)).squeeze(-1)
-
-    def unroll(self, obs, h0, done_prev, priv=None, detach_value=False):
-        """obs [T,B,289]; h0 [B,128]; done_prev [T,B] = 1 if the episode ended at t-1 (hidden reset before step t).
-        Exact reset semantics with ONE fused cuDNN GRU call: each env's time axis is cut at its resets into
-        segments, segments are padded into [Lmax,S,*], run in parallel, and scattered back (all index math is
-        vectorised numpy - no per-segment Python loop)."""
-        T, B = obs.shape[:2]
-        z = self.features(obs)                                       # [T,B,256]
-        if not self.use_gru:
-            H = self.head_proj(z)
-            logits = self.actor(H)
-            self.last_aux_prediction = self.aux_head(H) if self.aux_head is not None else None
-            Hc = H.detach() if detach_value else H
-            pv = self.priv(priv if priv is not None else H.new_zeros(*H.shape[:2], PRIV_DIM))
-            return logits, self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1), H[-1]
-        if T <= UNROLL_LOOP_MAX_T and UNROLL_LOOP:                                  # re-merged from b0df5b5: no host sync, no segment indexing
-            h = h0; outs = []
-            for t in range(T):
-                h = self.gru(z[t], h * (1.0 - done_prev[t]).unsqueeze(-1).to(z.dtype))
-                outs.append(h)
-            H = torch.stack(outs)
-            logits = self.actor(H)
-            self.last_aux_prediction = self.aux_head(H) if self.aux_head is not None else None
-            Hc = H.detach() if detach_value else H
-            pv = self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))
-            return logits, self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1), H[-1]
-        reset = done_prev.detach().bool().cpu().numpy()              # [T,B]
-        starts = reset.copy(); starts[0, :] = True
-        cnt = np.cumsum(starts, axis=0) - 1
-        n_seg = cnt[-1] + 1
-        offs = np.concatenate([[0], np.cumsum(n_seg)[:-1]]).astype(np.int64)
-        sid = cnt + offs[None, :]
-        S = int(n_seg.sum())
-        t_idx = np.broadcast_to(np.arange(T)[:, None], (T, B))
-        start_t = np.zeros(S, dtype=np.int64)
-        start_t[sid[starts]] = t_idx[starts]
-        pos = t_idx - start_t[sid]
-        Lmax = int(pos.max()) + 1
-        keep = np.zeros(S, dtype=np.float32)
-        keep[offs] = (~reset[0]).astype(np.float32)                  # only the first segment of an env continues from h0
-        env_of_seg = np.repeat(np.arange(B), n_seg)
-        dev = z.device
-        sid_t = torch.from_numpy(sid).to(dev, non_blocking=True)
-        pos_t = torch.from_numpy(np.ascontiguousarray(pos)).to(dev, non_blocking=True)
-        P = z.new_zeros(Lmax, S, z.shape[-1])
-        P[pos_t, sid_t] = z
-        h_init = (h0[torch.from_numpy(env_of_seg).to(dev)] * torch.from_numpy(keep).to(dev).unsqueeze(-1)).to(z.dtype)
-        out, _ = self.gru_seq(P, h_init.unsqueeze(0).contiguous())
-        H = out[pos_t, sid_t]                                        # [T,B,128]
-        h_T = H[-1]
-        logits = self.actor(H)
-        self.last_aux_prediction = self.aux_head(H) if self.aux_head is not None else None
-        Hc = H.detach() if detach_value else H
-        pv = self.priv(priv if priv is not None else H.new_zeros(T, B, PRIV_DIM))
-        v = self.critic(torch.cat([Hc, pv], dim=-1)).squeeze(-1)
-        return logits, v, h_T
+    def from_config(cls, c):
+        c = dict(c)
+        if c.get("arch") == "brain":
+            c.pop("hidden", None)
+        return cls(**c)
 
     def initial_state(self, batch, device):
         return torch.zeros(batch, self.hidden, device=device)
 
+    # ---- encoders (everything that does not depend on the hidden state) ----
+    def encode(self, obs):
+        """obs [B, obs_dim] -> dict of per-step features."""
+        if self.arch == "legacy":
+            if self.obs_mode == "v2":
+                head = obs[:, :OWN_DIM]
+                slots = obs[:, OWN_DIM:OBS_DIM].reshape(-1, N_SLOTS, ENT_DIM)
+            else:
+                m = obs[:, LEGACY_BASE_DIM:LEGACY_OBS_DIM]
+                wpn = m[:, VM_WPN:VM_REF].reshape(-1, N_TGT, N_WPN); ref = m[:, VM_REF:VM_SPEED].reshape(-1, N_TGT, N_REF)
+                head = torch.cat([obs[:, :LEG_HEAD], m[:, :N_TGT], m[:, VM_SPEED:], wpn[:, N_SLOTS], ref[:, N_SLOTS]], dim=-1)
+                slots = torch.cat([obs[:, LEG_HEAD:LEGACY_BASE_DIM].reshape(-1, N_SLOTS, LEG_SLOT), wpn[:, :N_SLOTS], ref[:, :N_SLOTS]], dim=-1)
+            ctx, bal_t = self.enc(head, slots)
+            z, bal_k = self.task_moe(self.fuse(torch.cat([head, ctx], dim=-1)))
+            self.balance = bal_t + bal_k
+            return {"z": z}
+        own = obs[:, :OWN_DIM]
+        x = obs[:, OWN_DIM:OBS_DIM].reshape(-1, N_SLOTS, ENT_DIM)
+        valid = x[..., E_VALID] > 0.5
+        typ = x[..., E_TYPE:E_TYPE + N_TYPES].argmax(-1)                                       # [B,16]
+        allp = F.linear(x, self.type_w.flatten(0, 1).to(x.dtype), self.type_b.flatten().to(x.dtype)).unflatten(-1, (N_TYPES, self.d_in))
+        p = torch.gather(allp, 2, typ[:, :, None, None].expand(-1, -1, 1, self.d_in)).squeeze(2)
+        E = self.l2(silu(self.l1(silu(p)))) + self.type_emb[typ].to(x.dtype)
+        E = E * valid.unsqueeze(-1).to(E.dtype)
+        if self.self_attn:
+            h2 = self.d // 2
+            q = self.sq(E).unflatten(-1, (2, h2)).transpose(1, 2); k = self.sk(E).unflatten(-1, (2, h2)).transpose(1, 2); v = self.sv(E).unflatten(-1, (2, h2)).transpose(1, 2)
+            s = torch.matmul(q, k.transpose(-1, -2)).float() / math.sqrt(h2)
+            w = torch.softmax(s.masked_fill(~valid[:, None, None, :], NEG), dim=-1).to(E.dtype)
+            att = torch.matmul(w, v).transpose(1, 2).flatten(-2)
+            E = E + self.so(att) * valid.unsqueeze(-1).to(E.dtype)
+        o = silu(self.o2(silu(self.o1(own))))
+        hd = self.d // 4
+        K = self.wk(E).unflatten(-1, (4, hd)).transpose(1, 2); V = self.wv(E).unflatten(-1, (4, hd)).transpose(1, 2)
+        self.balance = None
+        return {"o": o, "E": E, "K": K, "V": V, "valid": valid}
 
-class ActorOnly(nn.Module):
-    """Deployment graph: (obs, h_in) -> (action_logits, h_out). No critic, no privileged state."""
+    def recur(self, f, h):
+        """one recurrent step from encoded features -> new hidden state (and stores the attention weights for probes)."""
+        if self.arch == "legacy":
+            return self.gru(f["z"], h)
+        o = f["o"]
+        q = self.wq(torch.cat([o, h.to(o.dtype)], dim=-1)).unflatten(-1, (4, self.d // 4))
+        s = (q.unsqueeze(2) * f["K"]).sum(-1).float() / math.sqrt(self.d // 4)                  # [B,4,16]
+        valid = f["valid"]
+        w = torch.softmax(s.masked_fill(~valid[:, None, :], NEG), dim=-1)
+        self.last_attention = w.detach()
+        c = (w.to(o.dtype).unsqueeze(-1) * f["V"]).sum(2)
+        if getattr(self, "knockout_head", None) is not None:
+            c = c.clone(); c[:, self.knockout_head] = 0
+        c = self.wo(c.flatten(-2)) * valid.any(-1, keepdim=True).to(o.dtype)
+        return self.gru(torch.cat([o, c], dim=-1), h)
 
-    def __init__(self, net: ViperNet):
-        super().__init__()
-        self.net = net
+    def step(self, obs, h):
+        f = self.encode(obs)
+        h2 = self.recur(f, h)
+        return (h2, f.get("E")), h2
 
-    def forward(self, obs, h_in):
-        return self.net.step(obs, h_in)
+    def unroll(self, obs, h0, done_prev):
+        """obs [T,B,obs_dim], h0 [B,H], done_prev [T,B] (1 = hidden reset before step t) -> (H [T,B,H], E [T*B,16,d] or None)."""
+        T, B = obs.shape[:2]
+        f = self.encode(obs.reshape(T * B, -1))
+        per_t = {k: v.reshape(T, B, *v.shape[1:]) for k, v in f.items()}
+        h = h0
+        out = []
+        for t in range(T):
+            h = h * (1.0 - done_prev[t]).unsqueeze(-1).to(h.dtype)
+            h = self.recur({k: v[t] for k, v in per_t.items()}, h)
+            out.append(h)
+        return torch.stack(out), f.get("E")
 
+    # ---- heads ----
+    def _tgt_logits(self, h, E):
+        if self.arch == "legacy":
+            return self.actor(h)[:, :N_TGT]
+        ptr = self.wp(h)
+        s = (E * ptr.unsqueeze(1)).sum(-1) / math.sqrt(self.d)
+        return torch.cat([s, (h * self.null_w.to(h.dtype)).sum(-1, keepdim=True)], dim=-1)
 
-# ---- action distribution helpers (factorised MultiDiscrete) ----
-def split_logits(logits):
-    return torch.split(logits, ACT_BINS, dim=-1)
+    def _head_logits(self, h, E, tgt, prefix):
+        """all 66 AR logits for the given prefix one-hot (brain) or the factorised logits (legacy)."""
+        if self.arch == "legacy":
+            return self.actor(h)[:, N_TGT:]
+        Ex = torch.cat([E, self.null_e.to(E.dtype).expand(E.shape[0], 1, -1)], dim=1)
+        et = torch.gather(Ex, 1, tgt[:, None, None].expand(-1, 1, self.d)).squeeze(1)
+        base = torch.cat([h, et], dim=-1)
+        W = self.head_w.to(base.dtype)
+        n = self.hidden + self.d
+        return (F.linear(base, W[:, :n]) + F.linear(prefix.to(base.dtype), W[:, n:] * self.prefix_mask.to(base.dtype)) + self.head_b.to(base.dtype))
 
+    def _on(self, b):
+        return not ((b == A_RADAR and not self.radar_head) or (b == A_COMMIT and not self.commit_head))
 
-_PAD_IDX = {}
+    def act(self, core, mask, deterministic=False):
+        """core = (h, E) from step(); mask uint8 [B, MASK_DIM] -> (actions [B,11] long, log-prob [B])."""
+        h, E = core
+        B = h.shape[0]
+        lt = masked_logp(self._tgt_logits(h, E), head_mask(A_TGT, mask, None))
+        g = 0.0 if deterministic else -torch.log(-torch.log(torch.rand_like(lt).clamp(1e-9, 1 - 1e-7)))
+        tgt = (lt + g).argmax(-1)
+        acts = [tgt]
+        logp = lt.gather(-1, tgt[:, None]).squeeze(-1)
+        prefix = h.new_zeros(B, N_PREFIX)
+        static = self._head_logits(h, E, tgt, prefix) if self.arch == "legacy" else None
+        off = 0
+        for b in range(1, NB):
+            n = ACT_BINS[b]
+            if self._on(b):
+                lg = (static if static is not None else self._head_logits(h, E, tgt, prefix))[:, off:off + n]
+                lp = masked_logp(lg, head_mask(b, mask, tgt))
+                g = 0.0 if deterministic else -torch.log(-torch.log(torch.rand_like(lp).clamp(1e-9, 1 - 1e-7)))
+                a = (lp + g).argmax(-1)
+                logp = logp + lp.gather(-1, a[:, None]).squeeze(-1)
+            else:
+                a = torch.zeros(B, dtype=torch.long, device=h.device)
+            if off < N_PREFIX:
+                prefix = prefix + F.one_hot(off + a, N_PREFIX + 8)[:, :N_PREFIX].to(prefix.dtype)
+            acts.append(a)
+            off += n
+        return torch.stack(acts, dim=-1), logp
 
-
-def _pad_index(device):
-    """[7,11] gather index + validity mask turning 7 ragged branches into one padded [B,7,11] tensor."""
-    if device not in _PAD_IDX:
-        idx = torch.zeros(len(ACT_BINS), max(ACT_BINS), dtype=torch.long)
-        ok = torch.zeros(len(ACT_BINS), max(ACT_BINS), dtype=torch.bool)
+    def evaluate(self, core, mask, actions):
+        """core (h [B,H], E [B,16,d]); actions long [B,11] -> (log-prob [B], entropy [B], per-head log-prob table)."""
+        h, E = core
+        B = h.shape[0]
+        tgt = actions[:, A_TGT]
+        lt = masked_logp(self._tgt_logits(h, E), head_mask(A_TGT, mask, None))
+        logp = lt.gather(-1, tgt[:, None]).squeeze(-1)
+        ent = -(lt.exp() * lt).sum(-1)
+        off = torch.tensor([0] + [sum(ACT_BINS[1:b]) for b in range(1, NB)], device=h.device)
+        hot = F.one_hot((off[1:] + actions[:, 1:]).clamp(max=HEAD_BINS - 1), HEAD_BINS).sum(1)
+        logits = self._head_logits(h, E, tgt, hot[:, :N_PREFIX].to(h.dtype))
+        tables = [lt]
         o = 0
-        for i, n in enumerate(ACT_BINS):
-            idx[i, :n] = torch.arange(o, o + n); ok[i, :n] = True; o += n
-        _PAD_IDX[device] = (idx.to(device), ok.to(device))
-    return _PAD_IDX[device]
+        for b in range(1, NB):
+            n = ACT_BINS[b]
+            if self._on(b):
+                lp = masked_logp(logits[:, o:o + n], head_mask(b, mask, tgt))
+                logp = logp + lp.gather(-1, actions[:, b:b + 1]).squeeze(-1)
+                ent = ent - (lp.exp() * lp).sum(-1)
+                tables.append(lp)
+            else:
+                tables.append(None)
+            o += n
+        return logp, ent, tables
 
 
-for _d in ([torch.device('cpu')] + ([torch.device('cuda', torch.cuda.current_device())] if torch.cuda.is_available() else [])):
-    _pad_index(_d)      # build outside inference_mode so training can reuse the cached tensors
+def table_kl(ref, cur):
+    """sum over heads of KL(ref || cur) from two evaluate() tables on the same actions / masks."""
+    kl = 0.0
+    for r, c in zip(ref, cur):
+        if r is not None:
+            kl = kl + (r.exp() * (r - c)).sum(-1)
+    return kl
 
 
-def padded_logp(logits):
-    idx, ok = _pad_index(logits.device)
-    pad = logits[..., idx].float().masked_fill(~ok, -1e4)         # [...,7,11]
-    return torch.log_softmax(pad, dim=-1)
+class Critic(nn.Module):
+    """Asymmetric critic (training only): ownship observation + privileged truth state -> symlog(value)."""
+
+    def __init__(self, own_dim, width=256):
+        super().__init__()
+        self.own_dim = own_dim
+        self.net = nn.Sequential(nn.Linear(own_dim + PRIV_DIM, width), nn.SiLU(), nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 1))
+        nn.init.zeros_(self.net[-1].weight); nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, obs, priv):
+        return self.net(torch.cat([obs[..., :self.own_dim], priv], dim=-1)).squeeze(-1)
 
 
-def sample_actions(logits, deterministic=False):
-    """All 7 branches in a handful of kernels: padded log-softmax + Gumbel-max."""
-    lp = padded_logp(logits)
-    if deterministic:
-        a = lp.argmax(-1)
-    else:
-        u = torch.rand_like(lp).clamp_(1e-9, 1.0)
-        a = (lp - torch.log(-torch.log(u))).argmax(-1)
-    logp = lp.gather(-1, a.unsqueeze(-1)).squeeze(-1).sum(-1)
-    ent = -(lp.exp() * lp).sum(-1).sum(-1)
-    return a, logp, ent
+def symlog(x):
+    return torch.sign(x) * torch.log1p(x.abs())
 
 
-# entropy weight per branch: the near-deterministic discrete triggers (brake/rudder, gear, weapon, CM) must not be
-# paid to randomise; stick/throttle keep full weight
-_ENTW = {}
-ENT_W = (1.0, 1.0, 1.0, 0.1, 0.1, 0.25, 0.25)
+def symexp(x):
+    return torch.sign(x) * torch.expm1(x.abs())
 
 
-def evaluate_actions(logits, actions):
-    lp = padded_logp(logits)
-    logp = lp.gather(-1, actions.long().unsqueeze(-1)).squeeze(-1).sum(-1)
-    key = (lp.device, lp.dtype)
-    if key not in _ENTW:
-        _ENTW[key] = torch.tensor(ENT_W, device=lp.device, dtype=lp.dtype)      # cached so CUDA-graph capture never copies host data
-    w = _ENTW[key]
-    ent = (-(lp.exp() * lp).sum(-1) * w).sum(-1)
-    return logp, ent
+def save_policy(path, net, critic=None, **extra):
+    torch.save({"config": net.config(), "model": net.state_dict(), "critic": None if critic is None else critic.state_dict(),
+                "radar_head": net.radar_head, "commit_head": net.commit_head, **extra}, path)
 
 
-def bc_loss(logits, actions, sample_weight=None):
-    loss = 0.0
-    for i, l in enumerate(split_logits(logits)):
-        ce = F.cross_entropy(l.reshape(-1, l.shape[-1]), actions[..., i].reshape(-1).long(),
-                             reduction="none").reshape(actions.shape[:-1])
-        if sample_weight is not None:
-            w = sample_weight.to(device=ce.device, dtype=ce.dtype)
-            loss = loss + (ce * w).sum() / w.sum().clamp_min(1.0)
-        else:
-            loss = loss + ce.mean()
-    return loss
-
-
-if __name__ == "__main__":
-    net = ViperNet()
-    n = sum(p.numel() for p in net.parameters())
-    actor_n = sum(p.numel() for p in ActorOnly(net).parameters() if True)
-    print(f"parameters: {n:,}")
-    o = torch.rand(8, OBS_DIM) * 2 - 1
-    o[:, HEAD_DIM::SLOT_DIM] = 0.0                      # all slots invalid -> must stay finite
-    lg, h = net.step(o, net.initial_state(8, "cpu"))
-    print(lg.shape, h.shape, torch.isfinite(lg).all().item())
+def load_policy(path, device="cuda"):
+    from iface import SCHEMA_HASH
+    ck = torch.load(path, map_location=device, weights_only=False)
+    if ck.get("schema") not in (None, SCHEMA_HASH):
+        raise RuntimeError(f"SCHEMA MISMATCH: checkpoint {ck['schema']:08x} vs interface {SCHEMA_HASH:08x}")
+    net = ViperPolicy.from_config(ck["config"]).to(device)
+    net.load_state_dict(ck["model"])
+    net.radar_head, net.commit_head = ck.get("radar_head", False), ck.get("commit_head", False)
+    return net, ck

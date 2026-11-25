@@ -1,79 +1,102 @@
-"""fresh_eval.py - fast fresh-seed greedy evaluation on a small dedicated GPU env, used to GATE curriculum decisions.
+"""fresh_eval.py - first-episode evaluation on a dedicated GPU env with a fixed seed set (common random numbers).
 
-Training rollouts are a biased success estimate: PLR replays a pool of seeds the policy has seen many times, actions are sampled, and the
-rolling window mixes dr_scales. The dr_scale auto-curriculum and the best-checkpoint saver therefore read this evaluation instead:
-`n` envs run in parallel on their own RNG stream (never touched by PLR), each contributes exactly its FIRST finished episode (no bias towards
-short episodes), actions are greedy, the world is the current (level, dr_scale). Episodes still running at `max_steps` count as failures.
-Cost: ~max_steps env+policy steps at batch n (a few seconds for n = 256)."""
-import ctypes
-
+Each of the n envs contributes exactly its FIRST finished episode after being restarted on its own fixed seed, so short
+episodes are not over-represented and every arm sees the same worlds.  Metrics are read from the simulator at the moment an
+env's first episode ends.  Used to gate the curriculum during training and by the evaluation harness (eval_matrix.py)."""
+import numpy as np
 import torch
+
+from iface import LEVELS, N_METRICS, METRIC_NAMES, A_DAZ
 
 
 class FreshEval:
-    def __init__(self, scenario, n=256, seed=424242):
+    def __init__(self, scenario, n=512, seed=424242, obs_mode="v2", hz=5, frame=1, level=None, crank=False):
         from gpu_env import GpuVecEnv
-        self.env = GpuVecEnv(n, scenario, 0, seed=seed)
-        self.n = n
+        self.level = LEVELS[scenario] if level is None else int(level)
+        self.env = GpuVecEnv(n, scenario, self.level, seed=seed, obs_mode=obs_mode, hz=hz, frame=frame)
+        self.n, self.hz, self.scenario = n, hz, scenario
+        self.seeds = ((np.arange(n, dtype=np.uint64) * 7919 + seed) % 0x00FFFFFF + 1).astype(np.uint32)
+
+    def restart(self, dr):
+        env = self.env
+        env.set_curriculum(self.level)
+        env.set_episode_samples(self.seeds, np.full(self.n, self.level, np.int32))
+        env.set_dr_scale(float(dr), reset=True)
 
     @torch.no_grad()
-    def run(self, init_state, act_fn, reset_fn, level, dr, max_steps=1800, min_done=0.9):
-        """act_fn(obs, state) -> (int32 actions [n,7], state); reset_fn(state, done_float[n,1]) -> state. Returns (wins, finished, n)."""
-        from gpu_env import _lib
+    def run(self, act_fn, dr, max_seconds=620.0, check_every=25, collect=True):
+        """act_fn(env, done_prev) fills env.act.  Returns a dict: win (bool [n]), done, metrics [n, 16], dither [n]
+        (d_az sign flips per second) and the pass-through scenario name."""
         env = self.env
-        env.set_curriculum(int(level)); env.set_dr_scale(float(dr), reset=True)
-        state = init_state(self.n)
-        lg = lambda: (_lib().viper_cuda_env_log(env.envs.data_ptr(), env.n, env._log.data_ptr(), ctypes.c_void_p(env.stream)), env._log)[1]
-        base = lg().clone()                                        # cumulative per-env counters: score only episodes finished after this reset
-        done = torch.zeros(self.n, dtype=torch.bool, device=env.obs.device); win = torch.zeros_like(done)
+        dev = env.obs.device
+        self.restart(dr)
+        base = env.log_tensor().clone()
+        done = torch.zeros(self.n, dtype=torch.bool, device=dev)
+        win = torch.zeros_like(done)
+        metrics = torch.zeros(self.n, N_METRICS, device=dev)
+        prev_sign = torch.zeros(self.n, device=dev)
+        flips = torch.zeros(self.n, device=dev)
+        alive_steps = torch.zeros(self.n, device=dev)
+        done_prev = torch.ones(self.n, device=dev)
+        max_steps = int(max_seconds * self.hz)
         for step in range(max_steps):
-            act, state = act_fn(env.obs, state)
-            env.act.copy_(act); env.step()
-            cur = lg()
-            fin = (cur[:, 0] - base[:, 0] >= 1) & ~done
-            win |= fin & (cur[:, 1] - base[:, 1] >= 1); done |= fin
-            state = reset_fn(state, ((env.term | env.trunc) > 0).float().unsqueeze(-1))
-            if step % 50 == 49 and float(done.float().mean()) >= min_done: break
-        # leave the env at a clean state for the next evaluation (episodes counters keep growing; first-episode protocol re-arms on reset)
-        return int(win.sum()), int(done.sum()), self.n
+            act_fn(env, done_prev)
+            sign = torch.sign((env.act[:, A_DAZ] - 6).float())
+            flips += ((sign * prev_sign) < 0).float() * (~done)
+            prev_sign = torch.where(sign != 0, sign, prev_sign)
+            alive_steps += (~done).float()
+            env.step()
+            cur = env.log_tensor()
+            fin = (cur[:, 0] > base[:, 0]) & ~done
+            win |= fin & (cur[:, 1] > base[:, 1])
+            if collect:
+                metrics = torch.where(fin.unsqueeze(-1), env.metrics(), metrics)
+            done |= fin
+            done_prev = ((env.term | env.trunc) > 0).float()
+            if step % check_every == check_every - 1 and bool(done.all()):
+                break
+        dither = flips / (alive_steps / self.hz).clamp_min(1.0)
+        return {"win": win.cpu().numpy(), "done": done.cpu().numpy(), "metrics": metrics.cpu().numpy(), "dither": dither.cpu().numpy(),
+                "scenario": self.scenario, "metric_names": METRIC_NAMES}
+
+    def policy_actor(self, net, deterministic=True):
+        """act_fn for a ViperPolicy (greedy by default)."""
+        state = {"h": net.initial_state(self.n, self.env.obs.device)}
+
+        def act(env, done_prev):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                h = state["h"] * (1.0 - done_prev).unsqueeze(-1)
+                core, hn = net.step(env.obs, h)
+                a, _ = net.act(core, env.mask, deterministic=deterministic)
+            state["h"] = hn.float()
+            env.act.copy_(a.int())
+        return act
+
+    def run_net(self, net, dr, max_seconds=620.0):
+        r = self.run(self.policy_actor(net), dr, max_seconds=max_seconds, collect=False)
+        return int(r["win"].sum()), int(r["done"].sum()), self.n
 
 
-    # ---- fast path: the whole evaluation step (policy + env step + first-episode bookkeeping) in ONE CUDA graph -------------------
-    def run_net(self, net, level, dr, max_steps=3100, min_done=0.97, check_every=100):
-        """Greedy first-episode evaluation of a ViperNet. Same semantics as run(), but each decision step is a single CUDA-graph replay
-        (no Python/launch overhead per step): ~1800 steps take about 1-2 s instead of 10-13 s. Weights are read in place, so the graph keeps
-        seeing the latest policy; level/dr_scale are device-side env fields set before the replay loop."""
-        from gpu_env import _lib
-        from models.entity_attention import sample_actions
-        env = self.env; dev = env.obs.device
-        if getattr(self, "_g", None) is None or self._g_net is not net:
-            n = self.n
-            self._h = net.initial_state(n, dev); self._done = torch.zeros(n, dtype=torch.bool, device=dev); self._win = torch.zeros_like(self._done)
-            self._base = torch.zeros(n, 4, dtype=torch.int32, device=dev)
+def scripted_actor(env, done_prev):
+    env.act.copy_(env.teacher_actions())
 
-            def log_kernel():
-                _lib().viper_cuda_env_log(env.envs.data_ptr(), env.n, env._log.data_ptr(), ctypes.c_void_p(env.stream))
 
-            def step():
-                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                    lg, h2 = net.step(env.obs, self._h)
-                env.act.copy_(sample_actions(lg, True)[0].int()); env.step(); log_kernel()
-                cur = env._log
-                fin = (cur[:, 0] - self._base[:, 0] >= 1) & ~self._done
-                self._win |= fin & (cur[:, 1] - self._base[:, 1] >= 1); self._done |= fin
-                self._h.copy_(h2 * (1.0 - ((env.term | env.trunc) > 0).float().unsqueeze(-1)))
-            self._log_kernel = log_kernel
-            side = torch.cuda.Stream(); side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
-                for _ in range(3): step()
-            torch.cuda.current_stream().wait_stream(side); torch.cuda.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g): step()
-            self._g, self._g_net = g, net
-        env.set_curriculum(int(level)); env.set_dr_scale(float(dr), reset=True)
-        self._h.zero_(); self._done.zero_(); self._win.zero_()
-        self._log_kernel(); self._base.copy_(env._log)
-        for step_i in range(max_steps):
-            self._g.replay()
-            if step_i % check_every == check_every - 1 and float(self._done.float().mean()) >= min_done: break
-        return int(self._win.sum()), int(self._done.sum()), self.n
+def random_actor_factory(seed=0):
+    """uniform over the LEGAL actions, autoregressive order (the random-masked floor)."""
+    from models.entity_attention import head_mask
+    from iface import ACT_BINS, NB
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+
+    def act(env, done_prev):
+        mask = env.mask
+        tgt = None
+        for b in range(NB):
+            legal = head_mask(b, mask, tgt).float() if b < NB - 2 else None
+            if legal is None:
+                env.act[:, b] = 0
+                continue
+            a = torch.multinomial(legal.clamp_min(0) + 1e-9, 1, generator=gen).squeeze(-1)
+            if b == 0:
+                tgt = a
+            env.act[:, b] = a.int()
+    return act

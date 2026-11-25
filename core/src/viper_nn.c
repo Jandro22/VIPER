@@ -1,222 +1,229 @@
-/* viper_nn.c - pure C99 inference for the exported ViperNet actor. See train/export_c99.py for the file layout. */
+/* viper_nn.c - C99 inference of the tactical brain.  Weight layout = train/export_c99.py (row-major [out, in]). */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+#include "viper_types.h"
 #include "viper_nn.h"
 
-#define HEAD 65
-#define SLOTS 16
-#define SLOT 14
-static const int BR[7] = { 11, 11, 7, 5, 2, 5, 4 };
+uint32_t viper_schema_hash(void);
 
-typedef struct { int o, i; float* w; float* b; } Lin;
 struct ViperNN {
-    int arch, hidden, d, ctx, trunk, token_experts, task_experts, use_gru;
-    Lin m1, m2, gate, out, f1, f2, actor;
-    float *ln1w, *ln1b, *ln2w, *ln2b;
-    float *wih, *whh, *bih, *bhh;
-    Lin token_embed, token_router, token_ex[8];
-    Lin self_q, self_k, self_v, self_out, query, cross_key, cross_value;
-    Lin task_router, task_l1[8], task_l2[8], head_proj;
-    float *task_lnw[8], *task_lnb[8];
-    float* blob;
+    ViperNNShape s;
+    uint32_t flags;                 /* bit 1: radar head enabled, bit 2: commit head enabled */
+    float* mem; long n;
+    float *tw, *tb, *l1w, *l1b, *l2w, *l2b, *temb, *sqw, *skw, *svw, *sow, *sob, *o1w, *o1b, *o2w, *o2b, *qw, *qb, *kw, *vw, *ow, *ob,
+          *gih, *ghh, *gbih, *gbhh, *pw, *nullw, *nulle, *hw, *hb;
 };
 
-static float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
-static float silu(float x) { return x * sigm(x); }
-static void lin(const Lin* l, const float* x, float* y) {
-    for (int o = 0; o < l->o; o++) {
-        const float* w = l->w + (size_t)o * l->i; float s = l->b ? l->b[o] : 0.0f;
-        for (int i = 0; i < l->i; i++) s += w[i] * x[i];
-        y[o] = s;
-    }
+static long layout(ViperNN* nn, float* base) {
+    const long di = nn->s.d_in, d = nn->s.d, o = nn->s.o, H = nn->s.h, E = V2_ENT_DIM, O = V2_OWN_DIM;
+    long at = 0;
+#define TAKE(ptr, count) do { nn->ptr = base ? base + at : 0; at += (count); } while (0)
+    TAKE(tw, VNN_TYPES * di * E); TAKE(tb, VNN_TYPES * di);
+    TAKE(l1w, d * di); TAKE(l1b, d); TAKE(l2w, d * d); TAKE(l2b, d); TAKE(temb, VNN_TYPES * d);
+    if (nn->s.self_attn) { TAKE(sqw, d * d); TAKE(skw, d * d); TAKE(svw, d * d); TAKE(sow, d * d); TAKE(sob, d); }
+    TAKE(o1w, o * O); TAKE(o1b, o); TAKE(o2w, o * o); TAKE(o2b, o);
+    TAKE(qw, d * (o + H)); TAKE(qb, d); TAKE(kw, d * d); TAKE(vw, d * d); TAKE(ow, d * d); TAKE(ob, d);
+    TAKE(gih, 3 * H * (o + d)); TAKE(ghh, 3 * H * H); TAKE(gbih, 3 * H); TAKE(gbhh, 3 * H);
+    TAKE(pw, d * H); TAKE(nullw, H); TAKE(nulle, d);
+    TAKE(hw, (long)VNN_HEAD_BINS * (H + d + VNN_PREFIX)); TAKE(hb, VNN_HEAD_BINS);
+#undef TAKE
+    return at;
 }
-static void softmax(float* x, int n) {
-    float m = -1e30f, z = 0.0f;
-    for (int i = 0; i < n; i++) if (x[i] > m) m = x[i];
-    for (int i = 0; i < n; i++) { x[i] = expf(x[i] - m); z += x[i]; }
-    if (z < 1e-20f) z = 1.0f;
-    for (int i = 0; i < n; i++) x[i] /= z;
+
+static int shape_ok(ViperNNShape s) {
+    return s.d_in > 0 && s.d_in <= VNN_MAX_D && s.d >= 4 && s.d <= VNN_MAX_D && s.d % 4 == 0 && s.o > 0 && s.o <= VNN_MAX_O && s.h > 0 && s.h <= VNN_MAX_H;
 }
-static void layernorm_silu(float* x, int n, const float* g, const float* b) {
-    float m = 0.0f, v = 0.0f;
-    for (int i = 0; i < n; i++) m += x[i];
-    m /= (float)n;
-    for (int i = 0; i < n; i++) { float t = x[i] - m; v += t * t; }
-    v = 1.0f / sqrtf(v / (float)n + 1e-5f);
-    for (int i = 0; i < n; i++) x[i] = silu((x[i] - m) * v * g[i] + b[i]);
+
+static ViperNN* alloc_nn(ViperNNShape s) {
+    if (!shape_ok(s)) return 0;
+    ViperNN* nn = (ViperNN*)calloc(1, sizeof(ViperNN));
+    if (!nn) return 0;
+    nn->s = s;
+    nn->n = layout(nn, 0);
+    nn->mem = (float*)malloc(sizeof(float) * (size_t)nn->n);
+    if (!nn->mem) { free(nn); return 0; }
+    layout(nn, nn->mem);
+    return nn;
 }
 
 ViperNN* viper_nn_load(const char* path) {
-    FILE* f = fopen(path, "rb"); if (!f) return NULL;
-    char magic[4]; int dims[7] = {0};
-    if (fread(magic, 1, 4, f) != 4) { fclose(f); return NULL; }
-    int arch = !memcmp(magic, "VNN1", 4) ? 1 : (!memcmp(magic, "VNN2", 4) ? 2 : 0);
-    if (!arch || fread(dims, 4, arch == 1 ? 4 : 7, f) != (size_t)(arch == 1 ? 4 : 7)) { fclose(f); return NULL; }
-    ViperNN* n = (ViperNN*)calloc(1, sizeof(ViperNN));
-    n->arch = arch; n->hidden = dims[0]; n->d = dims[1]; n->ctx = dims[2]; n->trunk = dims[3];
-    n->token_experts = arch == 2 ? dims[4] : 0; n->task_experts = arch == 2 ? dims[5] : 0;
-    n->use_gru = arch == 1 ? 1 : dims[6];
-    if (n->hidden < 1 || n->hidden > VNN_MAX_H || n->d < 1 || n->d > 128 || n->ctx < 1 || n->ctx > 256 ||
-        n->trunk < 1 || n->trunk > 512 || n->token_experts < 0 || n->token_experts > 8 ||
-        n->task_experts < 0 || n->task_experts > 8 || (arch == 2 && (!n->token_experts || !n->task_experts || n->use_gru < 0 || n->use_gru > 1))) {
-        fclose(f); free(n); return NULL;
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "viper_nn: cannot open %s\n", path); return 0; }
+    char magic[4]; uint32_t hdr[9];
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "VNN3", 4) || fread(hdr, 4, 9, f) != 9 || hdr[0] != VNN_VERSION) {
+        fprintf(stderr, "viper_nn: %s is not a VNN3 brain file\n", path); fclose(f); return 0;
     }
-    long start = ftell(f); fseek(f, 0, SEEK_END); long sz = ftell(f) - start; fseek(f, start, SEEK_SET);
-    if (sz <= 0 || sz % (long)sizeof(float)) { fclose(f); free(n); return NULL; }
-    n->blob = (float*)malloc((size_t)sz);
-    if (!n->blob || fread(n->blob, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(n->blob); free(n); return NULL; }
+    if (hdr[1] != viper_schema_hash() || hdr[7] != V2_OWN_DIM || hdr[8] != V2_ENT_DIM) {
+        fprintf(stderr, "viper_nn: SCHEMA MISMATCH in %s (file %08x own %u ent %u, library %08x own %d ent %d)\n", path, hdr[1], hdr[7], hdr[8], viper_schema_hash(), V2_OWN_DIM, V2_ENT_DIM);
+        fclose(f); return 0;
+    }
+    ViperNNShape s; s.d_in = hdr[2]; s.d = hdr[3]; s.o = hdr[4]; s.h = hdr[5]; s.self_attn = hdr[6] & 1u;
+    ViperNN* nn = alloc_nn(s);
+    if (nn) nn->flags = hdr[6];
+    if (!nn || fread(nn->mem, sizeof(float), (size_t)nn->n, f) != (size_t)nn->n || fgetc(f) != EOF) {
+        fprintf(stderr, "viper_nn: %s has the wrong size\n", path); viper_nn_free(nn); fclose(f); return 0;
+    }
     fclose(f);
-    float* p = n->blob; int H = n->hidden, D = n->d, C = n->ctx, T = n->trunk;
-#define TAKE(L, O, I) do { (L).o = (O); (L).i = (I); (L).w = p; p += (size_t)(O) * (I); (L).b = p; p += (O); } while (0)
-#define TAKENB(L, O, I) do { (L).o = (O); (L).i = (I); (L).w = p; p += (size_t)(O) * (I); (L).b = NULL; } while (0)
-    if (arch == 1) {
-        TAKE(n->m1, D, SLOT); TAKE(n->m2, D, D); TAKE(n->gate, D, HEAD); TAKE(n->out, C, 2 * D);
-        TAKE(n->f1, T, HEAD + C); n->ln1w = p; p += T; n->ln1b = p; p += T;
-        TAKE(n->f2, T, T); n->ln2w = p; p += T; n->ln2b = p; p += T;
-        n->wih = p; p += (size_t)3 * H * T; n->whh = p; p += (size_t)3 * H * H; n->bih = p; p += 3 * H; n->bhh = p; p += 3 * H;
-        TAKE(n->actor, VNN_N_LOGITS, H);
-    } else {
-        TAKE(n->token_embed, D, SLOT); TAKE(n->token_router, n->token_experts, D);
-        for (int i = 0; i < n->token_experts; i++) TAKE(n->token_ex[i], D, D);
-        TAKE(n->gate, D, HEAD); TAKENB(n->self_q, D, D); TAKENB(n->self_k, D, D); TAKENB(n->self_v, D, D);
-        TAKE(n->self_out, D, D); TAKE(n->query, D, HEAD); TAKENB(n->cross_key, D, D); TAKENB(n->cross_value, D, D);
-        TAKE(n->out, C, D);
-        TAKE(n->f1, T, HEAD + C); n->ln1w = p; p += T; n->ln1b = p; p += T;
-        TAKE(n->f2, T, T); n->ln2w = p; p += T; n->ln2b = p; p += T;
-        TAKE(n->task_router, n->task_experts, T);
-        for (int i = 0; i < n->task_experts; i++) {
-            TAKE(n->task_l1[i], T, T); n->task_lnw[i] = p; p += T; n->task_lnb[i] = p; p += T;
-            TAKE(n->task_l2[i], T, T);
-        }
-        if (n->use_gru) {
-            n->wih = p; p += (size_t)3 * H * T; n->whh = p; p += (size_t)3 * H * H;
-            n->bih = p; p += 3 * H; n->bhh = p; p += 3 * H;
-        } else TAKE(n->head_proj, H, T);
-        TAKE(n->actor, VNN_N_LOGITS, H);
-    }
-#undef TAKE
-#undef TAKENB
-    if ((long)((char*)p - (char*)n->blob) != sz) { free(n->blob); free(n); return NULL; }
-    return n;
+    return nn;
 }
-void viper_nn_free(ViperNN* n) { if (n) { free(n->blob); free(n); } }
-int viper_nn_hidden(const ViperNN* n) { return n->hidden; }
 
-static void nn_features_v2(const ViperNN* n, const float* obs, float* x) {
-    const int D = n->d, C = n->ctx, T = n->trunk;
-    const float* head = obs;
-    float tokens[SLOTS * 128] = {0}, qtok[SLOTS * 128] = {0}, ktok[SLOTS * 128] = {0}, vtok[SLOTS * 128] = {0};
-    float gate[128], t1[128], tmp[128], ex[128], ew[8], tw[8], scores[SLOTS], agg[128], query[128], pooled[128];
-    float ctx[256], cat[321], x2[512], mix[512] = {0}, expert[512];
-    int valid[SLOTS], nv = 0;
-    lin(&n->gate, head, gate); for (int k = 0; k < D; k++) gate[k] = sigm(gate[k]);
-    for (int s = 0; s < SLOTS; s++) {
-        const float* sl = obs + HEAD + s * SLOT;
-        valid[s] = sl[0] > 0.5f;
-        if (!valid[s]) continue;
-        nv++;
-        lin(&n->token_embed, sl, t1); for (int k = 0; k < D; k++) t1[k] = silu(t1[k]);
-        lin(&n->token_router, t1, ew); softmax(ew, n->token_experts);
-        for (int k = 0; k < D; k++) tokens[s * D + k] = 0.0f;
-        for (int e = 0; e < n->token_experts; e++) {
-            lin(&n->token_ex[e], t1, ex); for (int k = 0; k < D; k++) tokens[s * D + k] += ew[e] * silu(ex[k]);
-        }
-        for (int k = 0; k < D; k++) tokens[s * D + k] *= gate[k];
+ViperNN* viper_nn_random(ViperNNShape s, uint32_t seed) {
+    ViperNN* nn = alloc_nn(s);
+    if (!nn) return 0;
+    uint32_t x = seed ? seed : 1u;
+    for (long i = 0; i < nn->n; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; nn->mem[i] = ((float)(x >> 8) * (1.0f / 16777216.0f) - 0.5f) * 0.2f; }
+    return nn;
+}
+
+void viper_nn_free(ViperNN* nn) { if (nn) { free(nn->mem); free(nn); } }
+int viper_nn_hidden(const ViperNN* nn) { return (int)nn->s.h; }
+long viper_nn_params(const ViperNN* nn) { return nn->n; }
+long viper_nn_macs(const ViperNN* nn) {
+    const long di = nn->s.d_in, d = nn->s.d, o = nn->s.o, H = nn->s.h, N = VIPER_N_SLOTS;
+    long m = N * (di * V2_ENT_DIM + d * di + d * d);
+    if (nn->s.self_attn) m += N * 4 * d * d + 2 * N * N * d;
+    m += o * V2_OWN_DIM + o * o + d * (o + H) + 2 * N * d * d + d * d + N * d;
+    m += 3 * H * (o + d + H) + d * H + N * d + H + VNN_HEAD_BINS * (H + d) + VNN_HEAD_BINS * VNN_PREFIX / 2;
+    return m;
+}
+
+static inline float dotf(const float* a, const float* b, int n) {
+    int i = 0; float s = 0.0f;
+#if defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
     }
-    if (nv) {
-        for (int s = 0; s < SLOTS; s++) if (valid[s]) {
-            lin(&n->self_q, tokens + s * D, qtok + s * D);
-            lin(&n->self_k, tokens + s * D, ktok + s * D);
-            lin(&n->self_v, tokens + s * D, vtok + s * D);
-        }
-        for (int s = 0; s < SLOTS; s++) if (valid[s]) {
-            for (int j = 0; j < SLOTS; j++) {
-                float dot = 0.0f;
-                if (valid[j]) for (int k = 0; k < D; k++) dot += qtok[s * D + k] * ktok[j * D + k];
-                scores[j] = valid[j] ? dot / sqrtf((float)D) : -1e30f;
+    for (; i + 8 <= n; i += 8) acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    s = _mm_cvtss_f32(lo);
+#endif
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+static void matvec(const float* W, const float* b, const float* x, float* y, int out, int in) {
+    for (int r = 0; r < out; r++) y[r] = dotf(W + (size_t)r * in, x, in) + (b ? b[r] : 0.0f);
+}
+static void silu(float* x, int n) { for (int i = 0; i < n; i++) x[i] = x[i] / (1.0f + expf(-x[i])); }
+static float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+static void softmax_masked(float* s, const int* valid, int n) {
+    float mx = -1e30f;
+    for (int i = 0; i < n; i++) if (valid[i] && s[i] > mx) mx = s[i];
+    float z = 0.0f;
+    for (int i = 0; i < n; i++) { s[i] = valid[i] ? expf(s[i] - mx) : 0.0f; z += s[i]; }
+    if (z > 0.0f) for (int i = 0; i < n; i++) s[i] /= z;
+}
+
+void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mask, float* h, float* logits_out, int32_t* act_out) {
+    const int di = (int)nn->s.d_in, d = (int)nn->s.d, o = (int)nn->s.o, H = (int)nn->s.h;
+    const float* own = obs;
+    float E[VIPER_N_SLOTS][VNN_MAX_D];
+    int valid[VIPER_N_SLOTS], any = 0;
+    float a[VNN_MAX_D], b[VNN_MAX_D];
+    for (int s = 0; s < VIPER_N_SLOTS; s++) {
+        const float* x = obs + V2_OWN_DIM + s * V2_ENT_DIM;
+        valid[s] = x[E_VALID] > 0.5f; any |= valid[s];
+        if (!valid[s]) { memset(E[s], 0, sizeof(float) * (size_t)d); continue; }
+        int type = 0;
+        for (int t = 1; t < VNN_TYPES; t++) if (x[E_TYPE + t] > x[E_TYPE + type]) type = t;
+        matvec(nn->tw + (size_t)type * di * V2_ENT_DIM, nn->tb + type * di, x, a, di, V2_ENT_DIM); silu(a, di);
+        matvec(nn->l1w, nn->l1b, a, b, d, di); silu(b, d);
+        matvec(nn->l2w, nn->l2b, b, E[s], d, d);
+        for (int k = 0; k < d; k++) E[s][k] += nn->temb[type * d + k];
+    }
+    if (nn->s.self_attn && any) {
+        float Q[VIPER_N_SLOTS][VNN_MAX_D], K[VIPER_N_SLOTS][VNN_MAX_D], V[VIPER_N_SLOTS][VNN_MAX_D], out[VIPER_N_SLOTS][VNN_MAX_D];
+        for (int s = 0; s < VIPER_N_SLOTS; s++) if (valid[s]) { matvec(nn->sqw, 0, E[s], Q[s], d, d); matvec(nn->skw, 0, E[s], K[s], d, d); matvec(nn->svw, 0, E[s], V[s], d, d); }
+        const int hd = d / 2;
+        for (int s = 0; s < VIPER_N_SLOTS; s++) {
+            if (!valid[s]) continue;
+            float cat[VNN_MAX_D];
+            for (int hh = 0; hh < 2; hh++) {
+                float w[VIPER_N_SLOTS];
+                for (int t = 0; t < VIPER_N_SLOTS; t++) w[t] = valid[t] ? dotf(Q[s] + hh * hd, K[t] + hh * hd, hd) / sqrtf((float)hd) : 0.0f;
+                softmax_masked(w, valid, VIPER_N_SLOTS);
+                for (int k = 0; k < hd; k++) { float v = 0.0f; for (int t = 0; t < VIPER_N_SLOTS; t++) if (valid[t]) v += w[t] * V[t][hh * hd + k]; cat[hh * hd + k] = v; }
             }
-            softmax(scores, SLOTS); for (int k = 0; k < D; k++) agg[k] = 0.0f;
-            for (int j = 0; j < SLOTS; j++) if (valid[j])
-                for (int k = 0; k < D; k++) agg[k] += scores[j] * vtok[j * D + k];
-            lin(&n->self_out, agg, tmp);
-            for (int k = 0; k < D; k++) tokens[s * D + k] += tmp[k];
+            matvec(nn->sow, nn->sob, cat, out[s], d, d);
         }
+        for (int s = 0; s < VIPER_N_SLOTS; s++) if (valid[s]) for (int k = 0; k < d; k++) E[s][k] += out[s][k];
     }
-    lin(&n->query, head, query);
-    if (nv) {
-        for (int s = 0; s < SLOTS; s++) {
-            if (!valid[s]) { scores[s] = -1e30f; continue; }
-            lin(&n->cross_key, tokens + s * D, ktok + s * D);
-            lin(&n->cross_value, tokens + s * D, vtok + s * D);
-            float dot = 0.0f; for (int k = 0; k < D; k++) dot += query[k] * ktok[s * D + k];
-            scores[s] = dot / sqrtf((float)D);
+    float o1[VNN_MAX_O], ov[VNN_MAX_O + VNN_MAX_H], x[VNN_MAX_O + VNN_MAX_D];
+    matvec(nn->o1w, nn->o1b, own, o1, o, V2_OWN_DIM); silu(o1, o);
+    matvec(nn->o2w, nn->o2b, o1, ov, o, o); silu(ov, o);
+    memcpy(ov + o, h, sizeof(float) * (size_t)H);
+    float q[VNN_MAX_D], ctx[VNN_MAX_D], c[VNN_MAX_D];
+    matvec(nn->qw, nn->qb, ov, q, d, o + H);
+    memset(c, 0, sizeof(float) * (size_t)d);
+    if (any) {
+        float K[VIPER_N_SLOTS][VNN_MAX_D], V[VIPER_N_SLOTS][VNN_MAX_D];
+        for (int s = 0; s < VIPER_N_SLOTS; s++) if (valid[s]) { matvec(nn->kw, 0, E[s], K[s], d, d); matvec(nn->vw, 0, E[s], V[s], d, d); }
+        const int hd = d / 4;
+        for (int hh = 0; hh < 4; hh++) {
+            float w[VIPER_N_SLOTS];
+            for (int t = 0; t < VIPER_N_SLOTS; t++) w[t] = valid[t] ? dotf(q + hh * hd, K[t] + hh * hd, hd) / sqrtf((float)hd) : 0.0f;
+            softmax_masked(w, valid, VIPER_N_SLOTS);
+            for (int k = 0; k < hd; k++) { float v = 0.0f; for (int t = 0; t < VIPER_N_SLOTS; t++) if (valid[t]) v += w[t] * V[t][hh * hd + k]; ctx[hh * hd + k] = v; }
         }
-        softmax(scores, SLOTS); for (int k = 0; k < D; k++) pooled[k] = 0.0f;
-        for (int s = 0; s < SLOTS; s++) if (valid[s])
-            for (int k = 0; k < D; k++) pooled[k] += scores[s] * vtok[s * D + k];
-    } else for (int k = 0; k < D; k++) pooled[k] = 0.0f;
-    lin(&n->out, pooled, ctx); for (int k = 0; k < C; k++) ctx[k] = silu(ctx[k]);
-    memcpy(cat, head, sizeof(float) * HEAD); memcpy(cat + HEAD, ctx, sizeof(float) * C);
-    lin(&n->f1, cat, x2); layernorm_silu(x2, T, n->ln1w, n->ln1b);
-    lin(&n->f2, x2, x); layernorm_silu(x, T, n->ln2w, n->ln2b);
-    lin(&n->task_router, x, tw); softmax(tw, n->task_experts);
-    for (int e = 0; e < n->task_experts; e++) {
-        lin(&n->task_l1[e], x, expert); layernorm_silu(expert, T, n->task_lnw[e], n->task_lnb[e]);
-        lin(&n->task_l2[e], expert, x2);
-        for (int k = 0; k < T; k++) mix[k] += tw[e] * x2[k];
+        matvec(nn->ow, nn->ob, ctx, c, d, d);
     }
-    for (int k = 0; k < T; k++) x[k] += mix[k];
-}
+    /* GRU cell (torch convention: gates r, z, n) */
+    memcpy(x, ov, sizeof(float) * (size_t)o); memcpy(x + o, c, sizeof(float) * (size_t)d);
+    float gi[3 * VNN_MAX_H], gh[3 * VNN_MAX_H], hn[VNN_MAX_H];
+    matvec(nn->gih, nn->gbih, x, gi, 3 * H, o + d);
+    matvec(nn->ghh, nn->gbhh, h, gh, 3 * H, H);
+    for (int k = 0; k < H; k++) {
+        float r = sigm(gi[k] + gh[k]), z = sigm(gi[H + k] + gh[H + k]);
+        float n = tanhf(gi[2 * H + k] + r * gh[2 * H + k]);
+        hn[k] = (1.0f - z) * n + z * h[k];
+    }
+    memcpy(h, hn, sizeof(float) * (size_t)H);
 
-void viper_nn_step(const ViperNN* n, const float* obs, float* h, float* logits_out, int32_t* act_out) {
-    const int H = n->hidden, D = n->d, C = n->ctx, T = n->trunk;
-    float gate[128], t1[128], e[128], mean[128], mx[128], cat[256], ctx[256], x[512], x2[512];
-    float gi[3 * VNN_MAX_H], gh[3 * VNN_MAX_H], h2[VNN_MAX_H], lg[VNN_N_LOGITS];
-    const float* head = obs;
-    if (n->arch == 2) nn_features_v2(n, obs, x);
-    else {
-        lin(&n->gate, head, gate);
-        for (int k = 0; k < D; k++) gate[k] = sigm(gate[k]);
-        int nv = 0;
-        for (int k = 0; k < D; k++) { mean[k] = 0.0f; mx[k] = -1e30f; }
-        for (int s = 0; s < SLOTS; s++) {
-            const float* sl = obs + HEAD + s * SLOT;
-            if (!(sl[0] > 0.5f)) continue;
-            lin(&n->m1, sl, t1); for (int k = 0; k < D; k++) t1[k] = silu(t1[k]);
-            lin(&n->m2, t1, e);
-            for (int k = 0; k < D; k++) { e[k] = silu(e[k]) * gate[k]; mean[k] += e[k]; if (e[k] > mx[k]) mx[k] = e[k]; }
-            nv++;
+    /* pointer target head, then the autoregressive heads */
+    float logits[VIPER_N_LOGITS];
+    float ptr[VNN_MAX_D];
+    matvec(nn->pw, 0, hn, ptr, d, H);
+    for (int s = 0; s < VIPER_N_SLOTS; s++) logits[s] = dotf(ptr, E[s], d) / sqrtf((float)d);
+    logits[VIPER_NONE_SLOT] = dotf(nn->nullw, hn, H);
+    int32_t act[VIPER_ACT_BRANCHES];
+    int tgt = VIPER_NONE_SLOT; float best = -1e30f;
+    for (int s = 0; s < VIPER_N_TGT; s++) if (mask[VM_TGT + s] && logits[s] > best) { best = logits[s]; tgt = s; }
+    act[A_TGT] = tgt;
+    float u[VNN_MAX_H + VNN_MAX_D + VNN_PREFIX];
+    memcpy(u, hn, sizeof(float) * (size_t)H);
+    memcpy(u + H, tgt < VIPER_N_SLOTS ? E[tgt] : nn->nulle, sizeof(float) * (size_t)d);
+    float* pre = u + H + d;
+    memset(pre, 0, sizeof(float) * VNN_PREFIX);
+    static const int BINS[VIPER_ACT_BRANCHES] = { VIPER_N_TGT, VIPER_N_WPN, VIPER_N_REF, VIPER_N_DAZ, VIPER_N_DEL, VIPER_N_GFRAC, VIPER_N_SPEED,
+                                                  VIPER_N_FLOOR, VIPER_N_CM, VIPER_N_RADAR, VIPER_N_COMMIT };
+    int off = 0;
+    const int uw = H + d + VNN_PREFIX;
+    for (int bch = 1; bch < VIPER_ACT_BRANCHES; bch++) {
+        int n = BINS[bch], pick = 0; best = -1e30f;
+        for (int k = 0; k < n; k++) {
+            float v = dotf(nn->hw + (size_t)(off + k) * uw, u, uw) + nn->hb[off + k];
+            logits[VIPER_N_TGT + off + k] = v;
+            int legal = 1;
+            if (bch == A_WPN) legal = mask[VM_WPN + tgt * VIPER_N_WPN + k];
+            else if (bch == A_REF) legal = mask[VM_REF + tgt * VIPER_N_REF + k];
+            else if (bch == A_SPEED) legal = mask[VM_SPEED + k];
+            else if (bch == A_CM) legal = mask[VM_CM + k];
+            if (legal && v > best) { best = v; pick = k; }
         }
-        for (int k = 0; k < D; k++) {
-            if (nv) { cat[k] = mean[k] / (float)nv; cat[D + k] = mx[k]; } else { cat[k] = 0.0f; cat[D + k] = 0.0f; }
-        }
-        lin(&n->out, cat, ctx); for (int k = 0; k < C; k++) ctx[k] = silu(ctx[k]);
-        memcpy(x, head, sizeof(float) * HEAD); memcpy(x + HEAD, ctx, sizeof(float) * C);
-        lin(&n->f1, x, x2); layernorm_silu(x2, T, n->ln1w, n->ln1b);
-        lin(&n->f2, x2, x); layernorm_silu(x, T, n->ln2w, n->ln2b);
+        if ((bch == A_RADAR && !(nn->flags & 2u)) || (bch == A_COMMIT && !(nn->flags & 4u))) pick = 0;
+        act[bch] = pick;
+        if (off + pick < VNN_PREFIX) pre[off + pick] = 1.0f;
+        off += n;
     }
-    if (n->use_gru) {
-        for (int o = 0; o < 3 * H; o++) {
-            float si = n->bih[o], sh = n->bhh[o]; const float* wi = n->wih + (size_t)o * T; const float* wh = n->whh + (size_t)o * H;
-            for (int i = 0; i < T; i++) si += wi[i] * x[i];
-            for (int i = 0; i < H; i++) sh += wh[i] * h[i];
-            gi[o] = si; gh[o] = sh;
-        }
-        for (int k = 0; k < H; k++) {
-            float r = sigm(gi[k] + gh[k]), z = sigm(gi[H + k] + gh[H + k]);
-            float nn = tanhf(gi[2 * H + k] + r * gh[2 * H + k]);
-            h2[k] = (1.0f - z) * nn + z * h[k];
-        }
-    } else {
-        lin(&n->head_proj, x, h2); for (int k = 0; k < H; k++) h2[k] = silu(h2[k]);
-    }
-    memcpy(h, h2, sizeof(float) * H);
-    lin(&n->actor, h, lg);
-    if (logits_out) memcpy(logits_out, lg, sizeof(lg));
-    if (act_out) {
-        int o = 0;
-        for (int b = 0; b < 7; b++) { int best = 0; for (int k = 1; k < BR[b]; k++) if (lg[o + k] > lg[o + best]) best = k; act_out[b] = best; o += BR[b]; }
-    }
+    if (logits_out) memcpy(logits_out, logits, sizeof(logits));
+    if (act_out) memcpy(act_out, act, sizeof(act));
 }

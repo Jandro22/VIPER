@@ -1,27 +1,39 @@
-/* viper_nn.h - dependency-free C99 forward pass of exported ViperNet actors (VNN1 DeepSets and VNN2 token/soft-MoE). */
+/* viper_nn.h - dependency-free C99 forward pass of the exported tactical brain (design doc section 7):
+ * type-specific entity projections -> shared MLP + type embedding -> [self-attention] -> ownship cross-attention -> GRU ->
+ * pointer target head and autoregressive masked heads.  One policy, one .bin; the file carries the interface schema hash and
+ * loading fails loudly on a mismatch. */
 #ifndef VIPER_NN_H
 #define VIPER_NN_H
 #include <stdint.h>
+#include "viper_iface.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define VNN_OBS 289
-#define VNN_ACT_BRANCHES 7
-#define VNN_N_LOGITS 45
-#define VNN_MAX_H 128
+#define VNN_VERSION 3
+#define VNN_TYPES 8
+#define VNN_PREFIX (VIPER_N_LOGITS - VIPER_N_TGT - VIPER_N_COMMIT)      /* one-hot of earlier choices: 63 */
+#define VNN_HEAD_BINS (VIPER_N_LOGITS - VIPER_N_TGT)                    /* 66 */
+#define VNN_MAX_D 128
+#define VNN_MAX_H 256
+#define VNN_MAX_O 256
 #ifdef _WIN32
 #define VNN_API __declspec(dllexport)
 #else
 #define VNN_API
 #endif
 typedef struct ViperNN ViperNN;
-/* Load weights written by train/export_c99.py. Returns NULL on failure. */
+typedef struct { uint32_t d_in, d, o, h, self_attn; } ViperNNShape;
+
+/* Load weights written by train/export_c99.py.  Returns NULL on failure (message on stderr: bad magic / schema / size). */
 VNN_API ViperNN* viper_nn_load(const char* path);
+VNN_API ViperNN* viper_nn_random(ViperNNShape shape, uint32_t seed);    /* random weights (compute benchmark) */
 VNN_API void viper_nn_free(ViperNN* nn);
 VNN_API int viper_nn_hidden(const ViperNN* nn);
-/* One decision: obs[289], h[hidden] (in/out, zero it at episode start). Optionally writes the 45 logits and the argmax of the
-   7 factorised branches (act_out[7]). */
-VNN_API void viper_nn_step(const ViperNN* nn, const float* obs, float* h, float* logits_out, int32_t* act_out);
+VNN_API long viper_nn_params(const ViperNN* nn);
+VNN_API long viper_nn_macs(const ViperNN* nn);
+/* One decision: obs[V2_OBS_DIM], mask[VIPER_MASK_DIM], h[hidden] (in/out, zero it at episode start).  Writes the greedy
+ * action (VIPER_ACT_BRANCHES) and optionally all VIPER_N_LOGITS raw logits (target head first, then the AR heads). */
+VNN_API void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mask, float* h, float* logits_out, int32_t* act_out);
 #ifdef __cplusplus
 }
 #endif
