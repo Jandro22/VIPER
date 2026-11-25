@@ -8,7 +8,7 @@
 static void arm(JetState* j, int team, int amraam, int aim9, int harm, int bomb) {
     j->team = (uint8_t)team; j->health = 1.0f; j->radar_on = 1; j->target = ENT_NONE;
     j->n_amraam = (int16_t)amraam; j->n_aim9 = (int16_t)aim9; j->n_harm = (int16_t)harm; j->n_bomb = (int16_t)bomb;
-    j->gun_rounds = 511; j->cm_charges = 30; j->cm_timer = 0.0f;
+    j->gun_rounds = 511; j->cm_charges = 30; j->cm_timer = 0.0f; j->wpn_cd = 0.0f; j->sel_t = 0.0f; j->sel_w = 0;
     j->n_stores = (uint8_t)(amraam + aim9 + harm + bomb);
     j->stores_kg = 110.0f * (amraam + aim9) + 360.0f * harm + 230.0f * bomb + 200.0f;
     j->mass = F16_M_EMPTY + j->fuel_kg + j->stores_kg;

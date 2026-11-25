@@ -33,6 +33,6 @@ cli_dr_start: 0.0
 cli_dr_end: 1.0
 cli_dr_step: 0.1
 cli_dr_thresh: 0.65
-cli_dr_window: 2000
+cli_dr_window: 512        # = 2 fresh-seed evals of 256 episodes (the curriculum reads the fresh-seed eval, not training rollouts)
 cli_dr_cooldown: 20
 cli_log_every: 10

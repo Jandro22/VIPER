@@ -27,7 +27,7 @@ def _lib():
         d.viper_cuda_env_teacher.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_set_curriculum.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         d.viper_cuda_terrain_query.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        d.viper_cuda_env_set_dr_scale.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_void_p]
+        d.viper_cuda_env_set_dr_scale.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_void_p]
         d.viper_cuda_env_set_substeps.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         d.viper_cuda_env_log.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         d.viper_cuda_env_red_obs.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
@@ -128,9 +128,11 @@ class GpuVecEnv:
     def set_curriculum(self, level):
         self._chk(_lib().viper_cuda_env_set_curriculum(self.envs.data_ptr(), self.n, int(level), ctypes.c_void_p(self.stream)))
 
-    def set_dr_scale(self, x):
-        """continuous domain-randomisation scale (0 = exact flat legacy world, 1 = full DR); takes effect from each env's next episode."""
-        self._chk(_lib().viper_cuda_env_set_dr_scale(self.envs.data_ptr(), self.n, float(x), ctypes.c_void_p(self.stream)))
+    def set_dr_scale(self, x, reset=False):
+        """continuous domain-randomisation scale (0 = exact flat legacy world, 1 = full DR). By default it takes effect from each env's NEXT episode;
+        reset=True restarts every env now (as the CPU binding's set_dr_scale(reset=1) does). Envs are constructed at dr_scale 1, so a fresh env's FIRST
+        episode is a full-DR episode unless it is reset - evaluations and training starts must pass reset=True."""
+        self._chk(_lib().viper_cuda_env_set_dr_scale(self.envs.data_ptr(), self.n, float(x), 1 if reset else 0, ctypes.c_void_p(self.stream)))
 
     def set_substeps(self, sub):
         """physics ticks per decision: 10 = 10 Hz AI (default), 20 = 5 Hz AI."""

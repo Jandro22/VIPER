@@ -20,6 +20,7 @@ from gpu_env import GpuVecEnv
 from models.entity_attention import sample_actions, evaluate_actions, bc_loss, padded_logp
 from plr import PrioritizedLevelReplay
 from telemetry import JsonlLogger, probe_routing, inject_config_defaults
+from fresh_eval import FreshEval
 
 
 def build_net(init, fast, dev, mlp=False, legacy=False, router_std=0.02, expert_noise=0.03):
@@ -55,7 +56,12 @@ def main():
     ap.add_argument("--kl-refresh-iters", type=int, default=0, help="move the KL anchor to the current policy every N iterations when the rolling win rate improved")
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
     ap.add_argument("--critic-warmup-iters", type=int, default=None)
-    ap.add_argument("--no-plr", action="store_true", help="disable prioritized randomized episode replay")
+    ap.add_argument("--no-plr", action="store_true", help="disable prioritized randomized episode replay (no replay at all: every episode is a fresh seed)")
+    ap.add_argument("--plr-replay-prob", type=float, default=0.5, help="cap on the share of episodes that replay a stored seed (>= 1 - this are always fresh unseen seeds)")
+    ap.add_argument("--eval-every", type=int, default=None, help="iterations between fresh-seed greedy evaluations that GATE the dr_scale/level curriculum and the best-checkpoint saver "
+                    "(default 30 when a dr curriculum is active, else 0 = gate on training rollouts). 0 disables")
+    ap.add_argument("--eval-episodes", type=int, default=256, help="envs (= first-episode evaluations) per fresh-seed evaluation")
+    ap.add_argument("--eval-steps", type=int, default=1800, help="max decision steps per fresh-seed evaluation (unfinished episodes count as failures)")
     ap.add_argument("--router-lr-mult", type=float, default=1.0, help="LR multiplier for the token/task router weights (3 = unchain MoE specialisation)")
     ap.add_argument("--router-init-std", type=float, default=0.02, help="std of the router init when a legacy checkpoint is upgraded to Soft-MoE")
     ap.add_argument("--expert-noise", type=float, default=0.03, help="relative perturbation of the cloned token experts on upgrade (symmetry breaking)")
@@ -72,11 +78,14 @@ def main():
     level = int(c.get("curriculum_start", 0)); max_level = int(c.get("curriculum_max", 6))
     env = GpuVecEnv(N, c.get("scenario", "traffic"), level, seed=int(c.get("seed", 0)) + 3)
     drc = DrCurriculum.from_args(a)
+    eval_every = a.eval_every if a.eval_every is not None else (30 if drc is not None else 0)
+    fe = FreshEval(c.get("scenario", "traffic"), a.eval_episodes, seed=int(c.get("seed", 0)) + 424242) if eval_every > 0 else None
+    eval_hist = []; ev_rate = None
     if drc is not None:
-        env.set_dr_scale(drc.scale); print(f"dr_scale curriculum: {drc.scale:.2f} -> {drc.end:.2f} step {drc.step} (advance at >{drc.thresh:.0%} over {drc.window} episodes)", flush=True)
+        env.set_dr_scale(drc.scale, reset=True); print(f"dr_scale curriculum: {drc.scale:.2f} -> {drc.end:.2f} step {drc.step} (advance at >{drc.thresh:.0%} over {drc.window} episodes)", flush=True)
     if a.ai_hz == 5: env.set_substeps(20)
     use_plr = bool(c.get("plr", True)) and not a.no_plr
-    plr = PrioritizedLevelReplay(int(c.get("plr_capacity", 8192)), float(c.get("plr_new_fraction", 0.4)),
+    plr = PrioritizedLevelReplay(int(c.get("plr_capacity", 8192)), max(float(c.get("plr_new_fraction", 0.4)), 1.0 - a.plr_replay_prob),
                                  int(c.get("seed", 0)) + 17, float(c.get("plr_solved_retest", 0.1))) if use_plr else None
     seen_episodes = env.episode_info()[0][:, 0].copy() if plr is not None else None
     if plr is not None and a.init:
@@ -386,12 +395,22 @@ def main():
         if league and it % 10 == 0:
             archive.append({k: v.detach().cpu().clone() for k, v in net.state_dict().items()}); archive = archive[-64:]
             net_h.load_state_dict(archive[int(torch.randint(len(archive), (1,)))])        # rotate the historical VRAM slot
+        if fe is not None and it % eval_every == 0:
+            _t = time.time(); _bal, _aux = net.last_balance_loss, net.last_aux_prediction
+            def _ev_act(obs, h):
+                with torch.autocast("cuda", dtype=torch.bfloat16): lg_, h_ = net.step(obs, h)
+                return sample_actions(lg_, True)[0].int(), h_
+            w_, d_, n_ = fe.run(lambda n: net.initial_state(n, dev), _ev_act, lambda h, dn: h * (1 - dn), level, drc.scale if drc is not None else 1.0, a.eval_steps)
+            net.last_balance_loss, net.last_aux_prediction = _bal, _aux
+            eval_hist.append((n_, w_)); eval_hist = eval_hist[-2:]; ev_rate = w_ / n_
+            if drc is not None: drc.observe(n_, w_)
+            print(f"  [fresh-seed eval] {w_}/{n_} wins ({ev_rate:.1%}, {d_} finished, lvl {level}{f', dr {drc.scale:.2f}' if drc is not None else ''}) {time.time() - _t:.1f}s", flush=True)
         if it % 10 == 0 or it == 1:
             cur = env.log(); dE, dS = cur[0] - last[0], cur[1] - last[1]; last = cur
             hist.append((dE, dS)); hist = hist[-6:]
             te, ts = sum(x[0] for x in hist), sum(x[1] for x in hist); rate = ts / max(1, te); cur_rate = rate
             if drc is not None:
-                drc.observe(dE, dS)
+                if fe is None: drc.observe(dE, dS)          # with a fresh-seed eval the curriculum never reads PLR-biased training rollouts
                 pre_rate = drc.rate; nd = drc.maybe_advance(it)
                 if nd is not None:
                     env.set_dr_scale(nd); best_rate = 0.0          # new frontier: the KL-anchor "best rate" restarts (harder DR worlds have lower raw win rates)
@@ -410,12 +429,14 @@ def main():
                         succ_rate=rate, ent=ent.mean().item(), kl=None if kl_last is None else kl_last.item(),
                         aux_loss=None if aux_last is None else aux_last.item(),
                         moe_bal_loss=None if net.last_balance_loss is None or net.architecture != "token_moe" else float(net.last_balance_loss.detach()),
-                        lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te,
+                        lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te, eval_rate=ev_rate,
                         **probe_routing(net, obs_b[0]))
-            if drc is not None and te >= a.min_best_episodes and (drc.scale, rate) > best_key:
-                best_key = (drc.scale, rate); save_ckpt(out, {"best": {"dr_scale": drc.scale, "rate": rate, "it": it, "episodes": te}}); best_saved = True
-            if te >= min_eps and rate >= up and level < max_level:
-                level += 1; env.set_curriculum(level); hist = []; best_rate = 0.0; print(f"  >>> curriculum -> level {level}", flush=True)
+            g_eps, g_rate = (sum(x[0] for x in eval_hist), sum(x[1] for x in eval_hist) / max(1, sum(x[0] for x in eval_hist))) if fe is not None else (te, rate)
+            if drc is not None and ((fe is not None and drc.episodes >= a.min_best_episodes) or (fe is None and te >= a.min_best_episodes)) and (drc.scale, drc.rate if fe is not None else rate) > best_key:
+                best_rate_key = drc.rate if fe is not None else rate
+                best_key = (drc.scale, best_rate_key); save_ckpt(out, {"best": {"dr_scale": drc.scale, "rate": best_rate_key, "it": it, "gate": "fresh-seed eval" if fe is not None else "training rollouts"}}); best_saved = True
+            if g_eps >= min(min_eps, 512 if fe is not None else min_eps) and g_rate >= up and level < max_level:
+                level += 1; env.set_curriculum(level); hist = []; eval_hist = []; best_rate = 0.0; print(f"  >>> curriculum -> level {level}", flush=True)
     final_path = os.path.splitext(out)[0] + "_final.pt"
     save_ckpt(final_path, {"final": True})
     if not best_saved: save_ckpt(out, {"final": True})             # no curriculum / never enough episodes: --out is the final policy (unchanged behaviour)

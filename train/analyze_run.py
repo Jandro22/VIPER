@@ -148,7 +148,7 @@ def probe_checkpoint(path, scenarios, steps=60, envs=512, dr=0.0, seed=5):
     mats = {k: np.zeros((len(scenarios), len(v))) for k, v in cols.items()}
     ents = {k: np.zeros(len(scenarios)) for k in cols}
     for si, sc in enumerate(scenarios):
-        env = GpuVecEnv(envs, sc, PROBE_LEVELS.get(sc, 2), seed=seed + si); env.set_dr_scale(float(dr))
+        env = GpuVecEnv(envs, sc, PROBE_LEVELS.get(sc, 2), seed=seed + si); env.set_dr_scale(float(dr), reset=True)
         n = 0
         if kind == "gate":
             hs = [e.initial_state(envs, dev) for e in experts]

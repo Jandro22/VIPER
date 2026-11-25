@@ -121,30 +121,49 @@ static void gun_burst(ViperEnv* e, int jet) {
     }
 }
 
+/* Launch envelope. A missile needs a valid sensor track, the target inside the seeker/launch cone and a ripple interval since this jet's
+   previous launch, so button-mashing cannot dump the whole rack in the first second at whatever happens to be in front. */
+#define OFFAXIS_AMRAAM 0.785f   /* 45 deg */
+#define OFFAXIS_AIM9X  0.520f   /* 30 deg */
+#define OFFAXIS_HARM   0.785f   /* 45 deg */
+#define CD_AMRAAM 2.0f
+#define CD_AIM9X  1.5f
+#define CD_HARM   2.5f
+
+static float off_axis(const JetState* j, Vec3 p) {
+    Vec3 d = v3sub(p, j->rb.pos); float r = v3len(d);
+    if (r < 1.0f) return 0.0f;
+    return acosf(vclampf(v3dot(d, qrot(j->rb.q, v3(1, 0, 0))) / r, -1.0f, 1.0f));
+}
+
 void viper_weapon_fire(ViperEnv* e, int jet, int weapon) {
     JetState* j = &e->jets[jet];
     if (!j->alive || weapon == WPN_NONE) return;
     switch (weapon) {
     case WPN_GUN: gun_burst(e, jet); break;
     case WPN_AMRAAM: {
-        if (j->n_amraam <= 0) break;
+        if (j->n_amraam <= 0 || j->wpn_cd > 0.0f) break;
         int t = -1;
         if (j->target >= 0 && j->target < ENT_SAM0 && j->target != jet && e->jets[(int)j->target].alive &&
-            e->jets[(int)j->target].team != j->team && ((e->trk_team[j->team & 1] >> j->target) & 1)) t = j->target;
-        else t = nearest_enemy_jet(e, jet, 80000.0f, 1.2f);
+            e->jets[(int)j->target].team != j->team && ((e->trk_team[j->team & 1] >> j->target) & 1) &&
+            off_axis(j, e->jets[(int)j->target].rb.pos) < OFFAXIS_AMRAAM) t = j->target;
+        else t = nearest_enemy_jet(e, jet, 80000.0f, OFFAXIS_AMRAAM);
         if (t < 0) break;
-        j->n_amraam--; spawn_missile(e, jet, MSL_AMRAAM, t, v3(0, 0, 0));
+        j->n_amraam--; j->wpn_cd = CD_AMRAAM; spawn_missile(e, jet, MSL_AMRAAM, t, v3(0, 0, 0));
     } break;
     case WPN_AIM9X: {
-        if (j->n_aim9 <= 0) break;
-        int t = nearest_enemy_jet(e, jet, 12000.0f, 1.0f);
+        if (j->n_aim9 <= 0 || j->wpn_cd > 0.0f) break;
+        int t = nearest_enemy_jet(e, jet, 12000.0f, OFFAXIS_AIM9X);
         if (t < 0) break;
-        j->n_aim9--; spawn_missile(e, jet, MSL_AIM9X, t, v3(0, 0, 0));
+        j->n_aim9--; j->wpn_cd = CD_AIM9X; spawn_missile(e, jet, MSL_AIM9X, t, v3(0, 0, 0));
     } break;
     case WPN_HARM_BOMB: {
         int s = (j->n_harm > 0) ? pick_sam(e, jet) : -1;
         if (s >= 0) {
-            j->n_harm--; spawn_missile(e, jet, MSL_HARM, s, e->sams[s - ENT_SAM0].pos);
+            /* HARM homes on an emitting radar: the battery must be tracked (radar on) and inside the launch cone */
+            if (j->wpn_cd > 0.0f || !(((e->trk_own[jet] | e->trk_team[j->team & 1]) >> s) & 1) ||
+                off_axis(j, e->sams[s - ENT_SAM0].pos) >= OFFAXIS_HARM) break;
+            j->n_harm--; j->wpn_cd = CD_HARM; spawn_missile(e, jet, MSL_HARM, s, e->sams[s - ENT_SAM0].pos);
         } else if (j->n_bomb > 0) {
             j->n_bomb--; j->n_stores = (uint8_t)(j->n_stores > 0 ? j->n_stores - 1 : 0);
             j->stores_kg -= 230.0f; if (j->stores_kg < 0) j->stores_kg = 0;

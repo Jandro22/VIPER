@@ -87,7 +87,7 @@ def main(argv=None):
     N, H = a.envs, a.horizon
     env = GpuVecEnv(N, a.scenario, a.level, seed=a.seed + 11)
     lo, hi = a.dr_scale[0], a.dr_scale[-1]
-    env.set_dr_scale(float(lo))
+    env.set_dr_scale(float(lo), reset=True)
     net = build_student(a, dev)
     n_params = sum(p.numel() for p in net.parameters())
     opt = torch.optim.Adam(net.parameters(), lr=a.lr_hi, eps=1e-5, fused=True)

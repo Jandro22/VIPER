@@ -6,6 +6,7 @@ Checkpoint kinds (auto-detected):
                             (note: the router keeps one GRU state per specialist slot, so state is not carried across a specialist switch)
   random | zero             policy-independent floors (uniform-random / all-zero actions)
   <dir>                     C99 router directory (traffic/bvr/wvr/sead/cas .bin, optional gate.vgt)
+Protocol: one env per episode, each scores only its first finished episode (no short-episode bias).
 usage: python train/eval_matrix.py CKPT [--dr 0 0.5 1] [--modes traffic bvr wvr sead cas mixed] [--seeds 3] [--episodes 120]
 Needs the built Python extension (viper_binding) - searched in bindings/puffer, then $VIPER_BINDINGS."""
 import argparse
@@ -76,21 +77,27 @@ class Agent:
             self.h[self.torch.from_numpy(mask).to(self.dev)] = 0.0       # the router resets itself when the episode tick goes backwards
 
 
-def run_cell(agent, scenario, dr, seed, episodes, n_envs):
+def run_cell(path, scenario, dr, seed, episodes, n_envs=None):
+    """FIRST-EPISODE protocol: `episodes` envs run in parallel and each contributes exactly its first finished episode.
+    (The previous protocol - first N completions among 64 envs - over-represented short episodes: quick wins finished first, long losses/timeouts were
+    still running when the counter hit N. For WVR it read 80.6% for a policy whose unbiased win rate is ~51%.)"""
     from common import ViperVecEnv
     import viper_binding as vb
+    n_envs = episodes
+    agent = Agent(path, n_envs)
     env = ViperVecEnv(n_envs, 1, scenario, LEVELS[scenario], seed=seed)
     env.reset(); vb.set_dr_scale(env._h, float(dr), 1)
     agent.reset()
-    n = win = 0
-    while n < episodes:
+    done = np.zeros(n_envs, bool); win = np.zeros(n_envs, bool)
+    for _ in range(6000):
         o, r, t, tr = env.step(agent.step_actions(env))
-        d = (t | tr).astype(bool)
-        for i in np.nonzero(d)[0]:
-            n += 1; win += int(r[i] > 0.5 and not tr[i])
+        d = (t | tr).astype(bool); fin = d & ~done
+        win |= fin & (r > 0.5) & ~tr.astype(bool); done |= fin
         agent.done(d)
+        if done.all(): break
     env.close()
-    return win / n
+    if agent.tmp: shutil.rmtree(agent.tmp, ignore_errors=True)
+    return float(win.sum()) / n_envs
 
 
 def main():
@@ -101,16 +108,15 @@ def main():
     ap.add_argument("--modes", nargs="+", default=["traffic", "bvr", "wvr", "sead", "cas", "mixed"], choices=list(LEVELS))
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--episodes", type=int, default=120, help="episodes per (mode, dr, seed) cell")
-    ap.add_argument("--envs", type=int, default=64)
+    ap.add_argument("--envs", type=int, default=64, help="(ignored: the first-episode protocol runs one env per episode)")
     ap.add_argument("--seed-base", type=int, default=1000)
     ap.add_argument("--mixed-level", type=int, default=None, help="override the mixed scenario level for this evaluation")
     a = ap.parse_args()
     if a.mixed_level is not None: LEVELS["mixed"] = a.mixed_level
-    agent = Agent(a.checkpoint, a.envs)
     t0 = time.time(); table = {}
     for dr in a.dr:
         for m in a.modes:
-            vals = [run_cell(agent, m, dr, a.seed_base + 17 * s, a.episodes, a.envs) for s in range(a.seeds)]
+            vals = [run_cell(a.checkpoint, m, dr, a.seed_base + 17 * s, a.episodes) for s in range(a.seeds)]
             table[(m, dr)] = vals
             print(f"  dr {dr:.2f} {m:8s}: " + " ".join(f"{100 * v:5.1f}" for v in vals), file=sys.stderr, flush=True)
     print(f"\n`{a.checkpoint}` - success %, mean ± std over {a.seeds} seeds x {a.episodes} episodes (levels {LEVELS}), {time.time() - t0:.0f} s\n")
@@ -122,7 +128,6 @@ def main():
             v = 100.0 * np.array(table[(m, d)])
             cells.append(f"{v.mean():5.1f} ± {v.std(ddof=1) if len(v) > 1 else 0.0:4.1f}")
         print(f"| {m} | " + " | ".join(cells) + " |")
-    if agent.tmp: shutil.rmtree(agent.tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

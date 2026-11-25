@@ -470,7 +470,11 @@ void viper_env_step(ViperEnv* e) {
             }
         }
         a->radar_toggle_prev = (uint8_t)cm[i];
-        if (wpn[i]) viper_weapon_fire(e, i, wpn[i]);
+        /* launch consent: a missile needs the same weapon commanded continuously for VIPER_LAUNCH_DWELL (master-arm / uncage dwell), so a
+           policy that mashes random buttons cannot ripple its rack; guns and bomb release (a narrow CCIP window) are exempt */
+        if (wpn[i] != WPN_NONE && wpn[i] == (int)j->sel_w) j->sel_t += VIPER_PHYS_DT * (float)(e->substeps ? e->substeps : VIPER_SUBSTEPS);
+        else { j->sel_w = (uint8_t)wpn[i]; j->sel_t = 0.0f; }
+        if (wpn[i] && (wpn[i] == WPN_GUN || (wpn[i] == WPN_HARM_BOMB && j->n_harm <= 0) || j->sel_t >= VIPER_LAUNCH_DWELL - 1e-3f)) viper_weapon_fire(e, i, wpn[i]);
     }
 
     /* physics: 10 sub-steps of 100 Hz; missiles at 50 ms */
@@ -483,7 +487,10 @@ void viper_env_step(ViperEnv* e) {
     }
     viper_traffic_step(e, dtd);
     viper_defenses_step(e, dtd);
-    for (int i = 0; i < e->n_jets; i++) if (e->jets[i].cm_timer > 0.0f) e->jets[i].cm_timer -= dtd;
+    for (int i = 0; i < e->n_jets; i++) {
+        if (e->jets[i].cm_timer > 0.0f) e->jets[i].cm_timer -= dtd;
+        if (e->jets[i].wpn_cd > 0.0f) e->jets[i].wpn_cd -= dtd;
+    }
 
     /* jet-jet collisions */
     for (int a = 0; a < e->n_jets; a++)

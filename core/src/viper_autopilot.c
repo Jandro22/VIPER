@@ -258,7 +258,7 @@ static void pursue(ViperEnv* e, int i, const JetState* t, ViperCmd* c, int* weap
     /* weapon employment */
     int fire = WPN_NONE;
     if (r < 900.0f && ang < 0.04f && j->gun_rounds >= 10) fire = WPN_GUN;
-    else if (r < 8000.0f && ang < 0.8f && j->n_aim9 > 0) fire = WPN_AIM9X;
+    else if (r < 8000.0f && ang < 0.5f && j->n_aim9 > 0) fire = WPN_AIM9X;
     else if (r > 12000.0f && r < 40000.0f && ang < 0.5f && j->n_amraam > 0 && !amraam_in_flight(e, i)) fire = WPN_AMRAAM;
     if (a->intent.roe == 0 && !(e->trk_team[j->team & 1] >> (int)(t - e->jets) & 1)) fire = WPN_NONE;
     *weapon = fire;
@@ -370,9 +370,14 @@ void viper_autopilot_cmd(ViperEnv* e, int i, ViperCmd* c, int* weapon, int* cm) 
             if (fabsf(rel_body.y) > 25.0f) a->evade_dir = (rel_body.y > 0.0f) ? -1 : 1;
             else a->evade_dir = ((i + (launch_m >= 0 ? launch_m : lock_jet)) & 1) ? 1 : -1;
         }
-        float bank = (e->scenario_cur == SCEN_WVR ? (launch_m >= 0 ? 100.0f : 65.0f) : (launch_m >= 0 ? 55.0f : 38.0f)) * DEG2RAD * (float)a->evade_dir;
+        float bank = (e->scenario_cur == SCEN_WVR ? (launch_m >= 0 ? 100.0f : 65.0f) : (launch_m >= 0 ? 80.0f : 38.0f)) * DEG2RAD * (float)a->evade_dir;
         c->roll = vclampf(2.5f * (bank - j->roll) - 0.8f * j->rb.omega.x, -1.0f, 1.0f);
         c->pitch = (launch_m >= 0) ? (j->V < 200.0f ? 4.0f : 6.0f) : 3.0f;
+        if (launch_m >= 0 && e->scenario_cur == SCEN_BVR) {
+            /* beam/notch: bank first, then pull just enough to hold altitude (a 55 deg pull climbed ~4 km and wasted the break) */
+            float cr = fmaxf(cosf(j->roll), 0.17f);
+            c->pitch = (fabsf(j->roll) > 50.0f * DEG2RAD) ? vclampf(1.1f / cr - 12.0f * fmaxf(j->pitch, 0.0f), 0.3f, 6.5f) : 1.0f;
+        }
         c->throttle = 1.0f; c->ab = 1.0f; c->gear = 0; c->speedbrake = 0.0f;
     } else {
         a->evade_dir = 0;

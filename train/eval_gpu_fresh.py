@@ -13,7 +13,7 @@ a = ap.parse_args(); dev = device()
 sd = torch.load(a.ckpt, map_location=dev, weights_only=False); sd = sd["model"] if "model" in sd else sd
 net = ViperNet.from_state_dict(sd).to(dev); net.load_state_dict(sd); net.eval()
 for dr in a.dr:
-    env = GpuVecEnv(a.envs, a.scenario, a.level, seed=a.seed); env.set_dr_scale(dr); h = net.initial_state(a.envs, dev); l0 = env.log()
+    env = GpuVecEnv(a.envs, a.scenario, a.level, seed=a.seed); env.set_dr_scale(dr, reset=True); h = net.initial_state(a.envs, dev); l0 = env.log()
     for _ in range(a.steps):
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16): lg, h = net.step(env.obs, h)
         env.act.copy_(sample_actions(lg, not a.sample)[0].int()); env.step(); h = h * (1 - ((env.term | env.trunc) > 0).float()).unsqueeze(-1)

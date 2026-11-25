@@ -149,9 +149,11 @@ __global__ void k_sub(ViperEnv* envs, int n, int sub) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) envs[i].substeps = (uint8_t)sub;
 }
-__global__ void k_dr(ViperEnv* envs, int n, float dr) {
+__global__ void k_dr(ViperEnv* envs, int n, float dr, int reset) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) envs[i].dr_scale = dr;
+    if (i >= n) return;
+    envs[i].dr_scale = dr;
+    if (reset) { viper_env_reset(&envs[i]); viper_env_write_obs(&envs[i]); envs[i].tick = 0; }   // same semantics as the CPU binding's set_dr_scale(reset=1)
 }
 __global__ void k_log(ViperEnv* envs, int n, int32_t* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -192,8 +194,8 @@ __global__ void k_terrain_query(int slot, float x0, float y0, float sc, int n, c
 VEXPORT int viper_cuda_terrain_query(int slot, float x0, float y0, float sc, int n, const void* q, void* out, void* stream) {
     k_terrain_query<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>(slot, x0, y0, sc, n, (const float*)q, (float*)out); return (int)cudaGetLastError();
 }
-VEXPORT int viper_cuda_env_set_dr_scale(void* envs, int n, float dr, void* stream) {
-    k_dr<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, dr); return (int)cudaGetLastError();
+VEXPORT int viper_cuda_env_set_dr_scale(void* envs, int n, float dr, int reset, void* stream) {
+    k_dr<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, dr, reset); return (int)cudaGetLastError();
 }
 VEXPORT int viper_cuda_env_log(void* envs, int n, void* out, void* stream) {
     k_log<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (int32_t*)out); return (int)cudaGetLastError();

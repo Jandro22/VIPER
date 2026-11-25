@@ -145,6 +145,9 @@ typedef VIPER_ALIGN_PRE struct {
     int16_t gun_rounds, n_amraam, n_aim9, n_harm, n_bomb;
     float cm_timer;               /* s remaining of chaff/flare decoy effect */
     uint8_t cm_charges;
+    float wpn_cd;                 /* s until this jet may launch another missile (ripple interval) */
+    float sel_t;                  /* s the same weapon has been continuously commanded (launch consent dwell) */
+    uint8_t sel_w;
 } VIPER_ALIGN_POST JetState;
 
 /* ---- M2 entity types (declared now so ViperEnv layout is stable) ---- */

@@ -40,6 +40,7 @@ int  viper_radar_sees(const ViperEnv* e, int jet, Vec3 tpos, Vec3 tvel, float rc
 /* weapons */
 enum { WPN_NONE = 0, WPN_GUN, WPN_AMRAAM, WPN_AIM9X, WPN_HARM_BOMB };
 void viper_weapon_fire(ViperEnv* e, int jet, int weapon);
+#define VIPER_LAUNCH_DWELL 0.4f   /* s of continuous weapon selection before a missile leaves the rail (training env; live/human path fires on request) */
 void viper_weapons_step(ViperEnv* e, float dt);      /* missiles, bombs */
 void viper_defenses_step(ViperEnv* e, float dt);      /* SAM state machines, AAA (10 Hz) */
 void viper_jet_damage(ViperEnv* e, int jet, float dmg, int shooter);

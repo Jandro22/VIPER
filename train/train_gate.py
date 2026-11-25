@@ -18,6 +18,7 @@ from models.entity_attention import sample_actions, evaluate_actions
 from plr import PrioritizedLevelReplay
 from dr_curriculum import DrCurriculum, add_args as add_dr_args
 from telemetry import JsonlLogger, gate_summary, inject_config_defaults
+from fresh_eval import FreshEval
 
 
 class GateNet(nn.Module):
@@ -59,6 +60,10 @@ def main():
     ap.add_argument("--no-plr", action="store_true")
     add_dr_args(ap)
     ap.add_argument("--log-every", type=int, default=10)
+    ap.add_argument("--plr-replay-prob", type=float, default=0.5, help="cap on the share of episodes that replay a stored seed (>= 1 - this are fresh unseen seeds)")
+    ap.add_argument("--eval-every", type=int, default=None, help="iterations between fresh-seed greedy evaluations gating the dr_scale curriculum and the best saver (default 30 with a dr curriculum)")
+    ap.add_argument("--eval-episodes", type=int, default=256)
+    ap.add_argument("--eval-steps", type=int, default=1800)
     ap.add_argument("--log-jsonl", default=None, help="append one JSON line per log interval (gate specialist weights / entropy included)")
     inject_config_defaults(ap)
     a = ap.parse_args()
@@ -71,7 +76,7 @@ def main():
     level = int(cfg.get("curriculum_start", 2)); max_level = int(cfg.get("curriculum_max", 10))
     env = GpuVecEnv(N, cfg.get("scenario", "mixed"), level, seed=int(cfg.get("seed", 0)) + 71)
     drc = DrCurriculum.from_args(a)
-    if drc is not None: env.set_dr_scale(drc.scale)
+    if drc is not None: env.set_dr_scale(drc.scale, reset=True)
     paths = [a.traffic, a.bvr, a.wvr, a.sead, a.cas]
     experts = [load_expert(p, dev) for p in paths]
     hs = [net.initial_state(N, dev) for net in experts]
@@ -81,7 +86,7 @@ def main():
     clip = float(cfg.get("clip", 0.2)); ent_coef = float(cfg.get("gate_entropy_coef", 0.002))
     vf_coef = float(cfg.get("vf_coef", 0.5)); n_minibatches = max(1, int(a.minibatches))
     use_plr = bool(cfg.get("plr", True)) and not a.no_plr
-    plr = PrioritizedLevelReplay(int(cfg.get("plr_capacity", 8192)), float(cfg.get("plr_new_fraction", 0.4)),
+    plr = PrioritizedLevelReplay(int(cfg.get("plr_capacity", 8192)), max(float(cfg.get("plr_new_fraction", 0.4)), 1.0 - a.plr_replay_prob),
                                  int(cfg.get("seed", 0)) + 93, float(cfg.get("plr_solved_retest", 0.1))) if use_plr else None
     seen_episodes = env.episode_info()[0][:, 0].copy() if plr is not None else None
     out = a.out or os.path.join(ROOT, "train", "checkpoints", "soft_gate.pt")
@@ -95,6 +100,9 @@ def main():
     fobs_b = torch.zeros(T, N, 289, device=dev)
     tel = JsonlLogger(a.log_jsonl, meta={"tool": "train_gate", "config": a.config, "args": vars(a)}); tel_prev = (0, 0)
     best_key, best_saved = (-1.0, -1.0), False
+    eval_every = a.eval_every if a.eval_every is not None else (30 if drc is not None else 0)
+    fe = FreshEval(cfg.get("scenario", "mixed"), a.eval_episodes, seed=int(cfg.get("seed", 0)) + 424242) if eval_every > 0 else None
+    ev_rate = None
 
     def save_gate(path, extra):
         torch.save({"model": gate.state_dict(), "steps": steps, "level": level, "specialists": paths,
@@ -164,6 +172,23 @@ def main():
                 ent_last = gate_ent.detach(); w_last = w.detach(); kl_last = ((ratio - 1) - torch.log(ratio)).mean().detach(); ent_pol = ent.mean().detach()
         torch.cuda.synchronize(); tm['update'] += time.time() - _t0
         steps += N * T; it += 1
+        if fe is not None and it % eval_every == 0:
+            _t = time.time()
+            def _ev_act(obs, hs_):
+                lg_ = []
+                with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                    for k_, net_ in enumerate(experts):
+                        l_, hs_[k_] = net_.step(obs, hs_[k_]); lg_.append(l_.float())
+                    gl_, _ = gate(obs)
+                    mixed_ = (torch.stack(lg_, 1) * torch.softmax(gl_.float(), -1).unsqueeze(-1)).sum(1)
+                return sample_actions(mixed_, True)[0].int(), hs_
+            def _ev_reset(hs_, dn):
+                return [h_ * (1 - dn) for h_ in hs_]
+            gate.eval()
+            w_, d_, n_ = fe.run(lambda n: [e_.initial_state(n, dev) for e_ in experts], _ev_act, _ev_reset, level, drc.scale if drc is not None else 1.0, a.eval_steps)
+            ev_rate = w_ / n_
+            if drc is not None: drc.observe(n_, w_)
+            print(f"  [fresh-seed eval] {w_}/{n_} wins ({ev_rate:.1%}, {d_} finished, lvl {level}) {time.time() - _t:.1f}s", flush=True)
         if it % a.log_every == 0 or it == 1:
             wins = env.log(); plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
             print(f"gate it {it:4d} steps {steps/1e6:.2f}M level {level} successes {wins[1]}{plr_txt} "
@@ -175,7 +200,7 @@ def main():
                         aux_loss=None, moe_bal_loss=None, lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None,
                         gate_entropy=ent_last.item(), route_gate=gate_summary(w_last))
             if drc is not None:
-                drc.observe_cumulative(wins[0], wins[1])
+                if fe is None: drc.observe_cumulative(wins[0], wins[1])
                 pre_rate = drc.rate; nd = drc.maybe_advance(it)
                 if nd is not None:
                     env.set_dr_scale(nd)

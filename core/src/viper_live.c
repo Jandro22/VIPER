@@ -67,7 +67,10 @@ static void decide(ViperEnv* e) {
 static void frame_end(ViperEnv* e) {
     viper_traffic_step(e, VIPER_AI_DT);
     viper_defenses_step(e, VIPER_AI_DT);
-    for (int i = 0; i < e->n_jets; i++) if (e->jets[i].cm_timer > 0.0f) e->jets[i].cm_timer -= VIPER_AI_DT;
+    for (int i = 0; i < e->n_jets; i++) {
+        if (e->jets[i].cm_timer > 0.0f) e->jets[i].cm_timer -= VIPER_AI_DT;
+        if (e->jets[i].wpn_cd > 0.0f) e->jets[i].wpn_cd -= VIPER_AI_DT;
+    }
     for (int a = 0; a < e->n_jets; a++)
         for (int b = a + 1; b < e->n_jets; b++) {
             JetState *ja = &e->jets[a], *jb = &e->jets[b];
