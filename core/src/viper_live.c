@@ -47,7 +47,7 @@ static void decide(ViperEnv* e) {
         e->live_wpn[i] = 0; e->live_cm[i] = 0;
         if (!j->alive) { viper_cmd_neutral(&e->live_cmd[i]); continue; }
         if (i == e->player_jet) continue;                         /* player commands are applied every tick */
-        if (e->ai_hook && j->team == 0) { e->ai_hook(e, i, &e->live_cmd[i], &e->live_wpn[i], &e->live_cm[i], e->ai_user); }
+        if (e->ai_hook && j->team == 0) { int w = 0, c = 0; e->ai_hook(e, i, &e->live_cmd[i], &w, &c, e->ai_user); e->live_wpn[i] = (int8_t)w; e->live_cm[i] = (int8_t)c; }   /* the hook writes ints: never hand it int8_t slots (it overran live_wpn/live_cm) */
         else { int w, c; viper_autopilot_cmd(e, i, &e->live_cmd[i], &w, &c); e->live_wpn[i] = (int8_t)w; e->live_cm[i] = (int8_t)c; }
     }
     if (e->player_jet < e->n_jets) {

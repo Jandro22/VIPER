@@ -55,13 +55,16 @@ def main():
     ap.add_argument("--update-graph", action="store_true", help="capture the minibatch update + Adam step in a 2nd CUDA graph (reactive --mlp-net only; no target_kl / lr decay)")
     ap.add_argument("--kl-refresh-iters", type=int, default=0, help="move the KL anchor to the current policy every N iterations when the rolling win rate improved")
     ap.add_argument("--league", action="store_true", help="GPU-resident PFSP league: 50%% current, 30%% historical (VRAM slot), 20%% scripted exploiters")
-    ap.add_argument("--critic-warmup-iters", type=int, default=None)
+    ap.add_argument("--critic-warmup-iters", type=int, default=None, help="value-only iterations after loading a (BC) checkpoint: the actor, encoder, MoE, GRU and aux head receive NO gradient "
+                    "(no aux/balance/policy loss), only the critic + privileged encoder train, so advantages are meaningful before actor gradients turn on")
+    ap.add_argument("--critic-lr-mult", type=float, default=1.0, help="LR multiplier of the critic + privileged encoder (a cold critic needs a larger step than the BC-tuned actor)")
+    ap.add_argument("--snp-every", type=int, default=None, help="shrink-and-perturb period in iterations (0 = off); default: config shrink_perturb_every")
     ap.add_argument("--no-plr", action="store_true", help="disable prioritized randomized episode replay (no replay at all: every episode is a fresh seed)")
     ap.add_argument("--plr-replay-prob", type=float, default=0.5, help="cap on the share of episodes that replay a stored seed (>= 1 - this are always fresh unseen seeds)")
     ap.add_argument("--eval-every", type=int, default=None, help="iterations between fresh-seed greedy evaluations that GATE the dr_scale/level curriculum and the best-checkpoint saver "
-                    "(default 30 when a dr curriculum is active, else 0 = gate on training rollouts). 0 disables")
+                    "(default 80 when a dr curriculum is active, else 0 = gate on training rollouts). 0 disables")
     ap.add_argument("--eval-episodes", type=int, default=256, help="envs (= first-episode evaluations) per fresh-seed evaluation")
-    ap.add_argument("--eval-steps", type=int, default=1800, help="max decision steps per fresh-seed evaluation (unfinished episodes count as failures)")
+    ap.add_argument("--eval-steps", type=int, default=3100, help="max decision steps per fresh-seed evaluation (unfinished episodes count as failures)")
     ap.add_argument("--router-lr-mult", type=float, default=1.0, help="LR multiplier for the token/task router weights (3 = unchain MoE specialisation)")
     ap.add_argument("--router-init-std", type=float, default=0.02, help="std of the router init when a legacy checkpoint is upgraded to Soft-MoE")
     ap.add_argument("--expert-noise", type=float, default=0.03, help="relative perturbation of the cloned token experts on upgrade (symmetry breaking)")
@@ -78,7 +81,7 @@ def main():
     level = int(c.get("curriculum_start", 0)); max_level = int(c.get("curriculum_max", 6))
     env = GpuVecEnv(N, c.get("scenario", "traffic"), level, seed=int(c.get("seed", 0)) + 3)
     drc = DrCurriculum.from_args(a)
-    eval_every = a.eval_every if a.eval_every is not None else (30 if drc is not None else 0)
+    eval_every = a.eval_every if a.eval_every is not None else (80 if drc is not None else 0)
     fe = FreshEval(c.get("scenario", "traffic"), a.eval_episodes, seed=int(c.get("seed", 0)) + 424242) if eval_every > 0 else None
     eval_hist = []; ev_rate = None
     if drc is not None:
@@ -100,8 +103,11 @@ def main():
         for p_ in anchor.parameters(): p_.requires_grad_(False)
     base_lr = float(c.get("lr", 1e-4))
     r_params = [p_ for n_, p_ in net.named_parameters() if "router" in n_]
-    o_params = [p_ for n_, p_ in net.named_parameters() if "router" not in n_]
-    groups = [{"params": o_params, "lr": base_lr, "lr_mult": 1.0}] + ([{"params": r_params, "lr": base_lr * a.router_lr_mult, "lr_mult": a.router_lr_mult}] if r_params else [])
+    k_params = [p_ for n_, p_ in net.named_parameters() if n_.startswith(("critic.", "priv."))]
+    k_ids = {id(p_) for p_ in k_params}
+    o_params = [p_ for n_, p_ in net.named_parameters() if "router" not in n_ and id(p_) not in k_ids]
+    groups = [{"params": o_params, "lr": base_lr, "lr_mult": 1.0}] + ([{"params": r_params, "lr": base_lr * a.router_lr_mult, "lr_mult": a.router_lr_mult}] if r_params else []) \
+             + [{"params": k_params, "lr": base_lr * a.critic_lr_mult, "lr_mult": a.critic_lr_mult}]
     opt = torch.optim.Adam(groups, lr=base_lr, eps=1e-5, fused=True, capturable=bool(a.update_graph))
     ug = {"graph": None}
     gamma, lam = float(c.get("gamma", 0.995)), float(c.get("gae_lambda", 0.95))
@@ -121,12 +127,12 @@ def main():
     initial_weights = {k: v.detach().clone() for k, v in net.state_dict().items()}
     aux_coef = float(c.get("aux_coef", 0.02))
     moe_balance_coef = float(c.get("moe_balance_coef", 0.01))
-    plasticity_every = int(c.get("shrink_perturb_every", 250))
+    plasticity_every = a.snp_every if a.snp_every is not None else int(c.get("shrink_perturb_every", 250))
     plasticity_shrink = float(c.get("shrink_perturb", 0.001))
     plasticity_noise = float(c.get("perturb_std", 0.0001))
     lr0 = opt.param_groups[0]["lr"]
     tel = JsonlLogger(a.log_jsonl, meta={"tool": "train_gpu_ppo", "config": a.config, "args": vars(a), "net": net.architecture})
-    aux_last = kl_last = None
+    aux_last = kl_last = None; ev_first = None; ev_mc_first = None; ev_hist = []
     best_key, best_saved = (-1.0, -1.0), False
 
     def save_ckpt(path, extra):
@@ -289,6 +295,21 @@ def main():
             last_a = delta + gamma * lam * (1 - done_b[t]) * last_a
             adv[t] = last_a
         ret = adv + val_b
+        ev_t = 1.0 - (ret - val_b).var() / ret.var().clamp_min(1e-8)          # SB3-style EV vs the GAE target (target contains the critic's own values: optimistic)
+        # bias-free critic check: exact Monte-Carlo discounted return for every step whose episode TERMINATES inside this rollout (no bootstrap, no truncation)
+        g_mc = torch.zeros_like(rew_b); ok_mc = torch.zeros_like(rew_b, dtype=torch.bool)
+        for t_ in reversed(range(T)):
+            tm_ = term_b[t_] > 0
+            nxt_g = g_mc[t_ + 1] if t_ + 1 < T else torch.zeros(N, device=dev); nxt_ok = ok_mc[t_ + 1] if t_ + 1 < T else torch.zeros(N, dtype=torch.bool, device=dev)
+            cont = (done_b[t_] <= 0)
+            g_mc[t_] = rew_b[t_] + torch.where(cont, gamma * nxt_g, torch.zeros_like(nxt_g))
+            ok_mc[t_] = tm_ | (cont & nxt_ok)
+        if bool(ok_mc.any()):
+            gm, vm = g_mc[ok_mc], val_b[ok_mc]
+            ev_mc_t = 1.0 - (gm - vm).var() / gm.var().clamp_min(1e-8); n_mc = int(ok_mc.sum())
+        else:
+            ev_mc_t = torch.zeros(()); n_mc = 0
+        if it == 0: ev_first = float(ev_t); ev_mc_first = float(ev_mc_t)
         torch.cuda.synchronize(); t_gae = time.time() - t_g
 
         t_u = time.time(); net.train()
@@ -366,7 +387,7 @@ def main():
                                 loss = loss + kl_coef * (kl_t * mk).sum() / (mk.sum() * kl_t.shape[0]).clamp(min=1.0)
                     else:
                         loss = vf_c * vl
-                    if net.last_aux_prediction is not None:
+                    if pg_on and net.last_aux_prediction is not None:
                         aux_l_ = (net.last_aux_prediction.float() - aux_b[:, mb]).square().mean(); aux_last = aux_l_.detach()
                         loss = loss + aux_coef * aux_l_
                     kl_last = ((ratio - 1) - torch.log(ratio)).mean().detach()
@@ -378,6 +399,8 @@ def main():
                     stop = True; break
         torch.cuda.synchronize(); t_upd = time.time() - t_u
         steps += N * T; it += 1
+        if warm > 0 and it == warm:
+            print(f"  [critic warm-up done after {warm} value-only iterations] explained variance: Monte-Carlo (terminating segments, n={n_mc}) {ev_mc_first:.3f} (iteration 1) -> {float(ev_mc_t):.3f}; GAE-target EV {ev_first:.3f} -> {float(ev_t):.3f}; actor gradients on from the next iteration", flush=True)
         if plasticity_every > 0 and it % plasticity_every == 0 and (plasticity_shrink > 0.0 or plasticity_noise > 0.0):
             with torch.no_grad():
                 for name, p in net.named_parameters():
@@ -400,7 +423,7 @@ def main():
             def _ev_act(obs, h):
                 with torch.autocast("cuda", dtype=torch.bfloat16): lg_, h_ = net.step(obs, h)
                 return sample_actions(lg_, True)[0].int(), h_
-            w_, d_, n_ = fe.run(lambda n: net.initial_state(n, dev), _ev_act, lambda h, dn: h * (1 - dn), level, drc.scale if drc is not None else 1.0, a.eval_steps)
+            w_, d_, n_ = fe.run_net(net, level, drc.scale if drc is not None else 1.0, a.eval_steps)
             net.last_balance_loss, net.last_aux_prediction = _bal, _aux
             eval_hist.append((n_, w_)); eval_hist = eval_hist[-2:]; ev_rate = w_ / n_
             if drc is not None:
@@ -424,7 +447,7 @@ def main():
             torch.cuda.synchronize(); prof['env'] = (time.time() - _t) * 1000.0
             tot = t_roll + t_post + t_gae + t_upd
             plr_txt = f" PLR {plr.size}/{plr.capacity}" if plr is not None else ""
-            print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ent {ent.mean().item():.2f}{plr_txt}{f' dr {drc.scale:.2f}' if drc is not None else ''} "
+            print(f"it {it:4d} steps {steps/1e6:7.2f}M lvl {level} succ {rate:5.1%} (eps {te}) ev {float(ev_t):.2f}/mc {float(ev_mc_t):.2f} ent {ent.mean().item():.2f}{plr_txt}{f' dr {drc.scale:.2f}' if drc is not None else ''} "
                   f"env_ms {prof.get('env', 0):.0f} rollout_infer_ms {max(0.0, t_roll*1000 - prof.get('env', 0)):.0f} (rollout total {t_roll*1000:.0f}) post_ms {t_post*1000:.0f} gae_ms {t_gae*1000:.0f} "
                   f"update_ms {t_upd*1000:.0f} total_ms {tot*1000:.0f} sps {N*T/tot/1000:.0f}k [{(time.time()-t_start)/60:.1f} min]", flush=True)
             if tel.f is not None:
@@ -432,7 +455,7 @@ def main():
                         succ_rate=rate, ent=ent.mean().item(), kl=None if kl_last is None else kl_last.item(),
                         aux_loss=None if aux_last is None else aux_last.item(),
                         moe_bal_loss=None if net.last_balance_loss is None or net.architecture != "token_moe" else float(net.last_balance_loss.detach()),
-                        lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te, eval_rate=ev_rate,
+                        lr=opt.param_groups[0]["lr"], plr_size=plr.size if plr is not None else None, episodes=te, eval_rate=ev_rate, explained_var=float(ev_t), explained_var_mc=float(ev_mc_t),
                         **probe_routing(net, obs_b[0]))
             g_eps, g_rate = (sum(x[0] for x in eval_hist), sum(x[1] for x in eval_hist) / max(1, sum(x[0] for x in eval_hist))) if fe is not None else (te, rate)
             if drc is not None and fe is None and te >= a.min_best_episodes and (drc.scale, rate) > best_key:
