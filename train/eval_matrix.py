@@ -202,6 +202,8 @@ def check_rung(prereg, rung, arm_name, arms):
     for key, rule in cfg.items():
         if not key.startswith(rung + "_") or not isinstance(rule, str) or not re.search(r">=|==", rule):
             continue
+        if not re.match(r"\s*(S\(|mean\(|\w+_dr\d\.)", rule):                 # prose rule (probe, Elo, ...): checked by hand
+            results.append((key, rule[:58], None, "manual check, not evaluated here")); continue
         for cond in rule.split(" and "):
             m = re.fullmatch(r"\s*(.+?)\s*(>=|==)\s*(.+?)\s*", cond)
             if not m:

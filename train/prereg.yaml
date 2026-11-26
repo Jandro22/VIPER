@@ -155,3 +155,112 @@ dev_crank_refs_masked_by_default: true
 dev_bomb_cross_tolerance_m: 20
 dev_takeoff_needs_military_power: true
 dev_executive_limits: roll-rate scheduling and slew, 85 percent pull floor while rolling, Nz onset limit, post-excursion Nz cap, measured-load limiter
+
+# ---- reference values and derived thresholds (written by train/make_refs.py) ----
+# evaluation seed base 8200019, 500 episodes per cell
+ref_v1_floor_traffic_dr1_win: 0.000000
+ref_v1_script_traffic_dr1_win: 0.786000
+ref_v1_floor_traffic_dr1_exchange_ratio: 0.000000
+ref_v1_script_traffic_dr1_exchange_ratio: 0.000000
+ref_v1_floor_traffic_dr1_objective_completion: 0.000000
+ref_v1_script_traffic_dr1_objective_completion: 0.786000
+ref_v1_floor_bvr_dr0_win: 0.018000
+ref_v1_script_bvr_dr0_win: 0.216000
+ref_v1_floor_bvr_dr0_exchange_ratio: 0.000000
+ref_v1_script_bvr_dr0_exchange_ratio: 2.204082
+ref_v1_floor_bvr_dr0_objective_completion: 0.018000
+ref_v1_script_bvr_dr0_objective_completion: 0.216000
+ref_v1_floor_bvr_dr1_win: 0.038000
+ref_v1_script_bvr_dr1_win: 0.134000
+ref_v1_floor_bvr_dr1_exchange_ratio: 0.000000
+ref_v1_script_bvr_dr1_exchange_ratio: 0.864407
+ref_v1_floor_bvr_dr1_objective_completion: 0.038000
+ref_v1_script_bvr_dr1_objective_completion: 0.134000
+ref_v1_floor_wvr_dr1_win: 0.066000
+ref_v1_script_wvr_dr1_win: 0.150000
+ref_v1_floor_wvr_dr1_exchange_ratio: 0.000000
+ref_v1_script_wvr_dr1_exchange_ratio: 0.206349
+ref_v1_floor_wvr_dr1_objective_completion: 0.066000
+ref_v1_script_wvr_dr1_objective_completion: 0.150000
+ref_v1_floor_sead_dr1_win: 0.014000
+ref_v1_script_sead_dr1_win: 0.958000
+ref_v1_floor_sead_dr1_sam_kill_frac: 0.027668
+ref_v1_script_sead_dr1_sam_kill_frac: 0.967062
+ref_v1_floor_sead_dr1_exchange_ratio: 0.000000
+ref_v1_script_sead_dr1_exchange_ratio: 0.000000
+ref_v1_floor_sead_dr1_objective_completion: 0.028000
+ref_v1_script_sead_dr1_objective_completion: 0.970000
+ref_v1_floor_cas_dr1_win: 0.000000
+ref_v1_script_cas_dr1_win: 0.000000
+ref_v1_floor_cas_dr1_armor_kill_frac: 0.333333
+ref_v1_script_cas_dr1_armor_kill_frac: 0.494000
+ref_v1_floor_cas_dr1_exchange_ratio: 0.000000
+ref_v1_script_cas_dr1_exchange_ratio: 0.000000
+ref_v1_floor_cas_dr1_objective_completion: 0.333333
+ref_v1_script_cas_dr1_objective_completion: 0.494000
+ref_v1_floor_mixed_dr1_win: 0.032000
+ref_v1_script_mixed_dr1_win: 0.390000
+ref_v1_floor_mixed_dr1_sam_kill_frac: 0.013333
+ref_v1_script_mixed_dr1_sam_kill_frac: 0.880000
+ref_v1_floor_mixed_dr1_armor_kill_frac: 0.333333
+ref_v1_script_mixed_dr1_armor_kill_frac: 0.398485
+ref_v1_floor_mixed_dr1_exchange_ratio: 0.000000
+ref_v1_script_mixed_dr1_exchange_ratio: 0.077778
+ref_v1_floor_mixed_dr1_objective_completion: 0.099333
+ref_v1_script_mixed_dr1_objective_completion: 0.478667
+ref_v2_floor_traffic_dr1_win: 0.000000
+ref_v2_script_traffic_dr1_win: 0.960000
+ref_v2_floor_traffic_dr1_exchange_ratio: 0.000000
+ref_v2_script_traffic_dr1_exchange_ratio: 0.000000
+ref_v2_floor_traffic_dr1_objective_completion: 0.000000
+ref_v2_script_traffic_dr1_objective_completion: 0.960000
+ref_v2_floor_bvr_dr0_win: 0.000000
+ref_v2_script_bvr_dr0_win: 0.380000
+ref_v2_floor_bvr_dr0_exchange_ratio: 0.000000
+ref_v2_script_bvr_dr0_exchange_ratio: 0.976077
+ref_v2_floor_bvr_dr0_objective_completion: 0.000000
+ref_v2_script_bvr_dr0_objective_completion: 0.380000
+ref_v2_floor_bvr_dr1_win: 0.020000
+ref_v2_script_bvr_dr1_win: 0.226000
+ref_v2_floor_bvr_dr1_exchange_ratio: 0.028409
+ref_v2_script_bvr_dr1_exchange_ratio: 0.647059
+ref_v2_floor_bvr_dr1_objective_completion: 0.020000
+ref_v2_script_bvr_dr1_objective_completion: 0.226000
+ref_v2_floor_wvr_dr1_win: 0.010000
+ref_v2_script_wvr_dr1_win: 0.286000
+ref_v2_floor_wvr_dr1_exchange_ratio: 0.012788
+ref_v2_script_wvr_dr1_exchange_ratio: 0.698492
+ref_v2_floor_wvr_dr1_objective_completion: 0.010000
+ref_v2_script_wvr_dr1_objective_completion: 0.286000
+ref_v2_floor_sead_dr1_win: 0.524000
+ref_v2_script_sead_dr1_win: 0.970000
+ref_v2_floor_sead_dr1_sam_kill_frac: 0.563900
+ref_v2_script_sead_dr1_sam_kill_frac: 0.978920
+ref_v2_floor_sead_dr1_exchange_ratio: 0.000000
+ref_v2_script_sead_dr1_exchange_ratio: 0.000000
+ref_v2_floor_sead_dr1_objective_completion: 0.590000
+ref_v2_script_sead_dr1_objective_completion: 0.981000
+ref_v2_floor_cas_dr1_win: 0.000000
+ref_v2_script_cas_dr1_win: 0.956000
+ref_v2_floor_cas_dr1_armor_kill_frac: 0.333333
+ref_v2_script_cas_dr1_armor_kill_frac: 0.989333
+ref_v2_floor_cas_dr1_exchange_ratio: 0.000000
+ref_v2_script_cas_dr1_exchange_ratio: 0.000000
+ref_v2_floor_cas_dr1_objective_completion: 0.333333
+ref_v2_script_cas_dr1_objective_completion: 0.989333
+ref_v2_floor_mixed_dr1_win: 0.130000
+ref_v2_script_mixed_dr1_win: 0.636000
+ref_v2_floor_mixed_dr1_sam_kill_frac: 0.513333
+ref_v2_script_mixed_dr1_sam_kill_frac: 0.860000
+ref_v2_floor_mixed_dr1_armor_kill_frac: 0.333333
+ref_v2_script_mixed_dr1_armor_kill_frac: 0.631818
+ref_v2_floor_mixed_dr1_exchange_ratio: 0.012766
+ref_v2_script_mixed_dr1_exchange_ratio: 0.560440
+ref_v2_floor_mixed_dr1_objective_completion: 0.197333
+ref_v2_script_mixed_dr1_objective_completion: 0.649000
+thr_1a_sead: 0.8114          # from win >= 0.78 on sead_dr1, v1 scale
+thr_1b_sead: 0.8644          # from win >= 0.83 on sead_dr1, v1 scale
+thr_1b_cas: 0.5230          # from win >= 0.5 on cas_dr1, v2 scale
+thr_1b_bvr: 0.7895          # from win >= 0.3 on bvr_dr0, v2 scale
+thr_1a_margin: 0.1059        # from a 0.10 win margin over rung 0
+thr_traffic_slack: 0.0254    # from a 0.02 win slack
