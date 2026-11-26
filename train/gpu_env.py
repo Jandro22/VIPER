@@ -134,7 +134,7 @@ class GpuVecEnv:
         return self.aux
 
     def metrics(self):
-        """[N, 16] metrics of each env's last finished episode (iface.METRIC_NAMES)."""
+        """[N, N_METRICS] metrics of each env's last finished episode (iface.METRIC_NAMES)."""
         self._chk(_lib().viper_cuda_env_metrics(self._ptr(), self.n, self._metrics.data_ptr(), self.stream))
         return self._metrics
 

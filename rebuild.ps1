@@ -16,4 +16,6 @@ if ($LASTEXITCODE -ne 0) { throw "extension build failed" }
 if (-not (Get-ChildItem $ext -Filter "viper_binding*.pyd")) { throw "no .pyd produced" }
 python -c "import sys; sys.path.insert(0,'.'); import viper_binding as v; print('FRESH BUILD OK  build_id =', v.build_id(), ' OBS_DIM =', v.OBS_DIM)"
 if ($LASTEXITCODE -ne 0) { throw "extension does not import" }
+python (Join-Path $PSScriptRoot "tests\test_iface_pin.py")
+if ($LASTEXITCODE -ne 0) { throw "interface pins drifted (viper_iface.h / iface.py / prereg.yaml)" }
 Set-Location $PSScriptRoot

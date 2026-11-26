@@ -26,7 +26,7 @@ foreach(t test_weapons test_a2a_smoke test_fpec test_fcc test_l0_golden test_dlz
 endforeach()
 find_package(OpenMP)
 if(OpenMP_C_FOUND)
-  foreach(t test_scenarios test_missions test_dlz_drift)
+  foreach(t test_scenarios test_missions test_dlz_drift test_a2a_smoke)
     target_link_libraries(${t} OpenMP::OpenMP_C)
   endforeach()
 endif()

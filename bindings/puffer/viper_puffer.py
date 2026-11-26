@@ -26,7 +26,8 @@ N_BRANCH = vb.ACT_BRANCHES
 SCHEMA_HASH = vb.SCHEMA_HASH
 SCENARIOS = {"traffic": 0, "bvr": 1, "wvr": 2, "sead": 3, "cas": 4, "mixed": 5, "a2a": 6, "sead_cas": 7}
 METRIC_NAMES = ("success", "survived", "crash_reason", "gcas", "shots", "waste", "dup_harm", "fallback", "aam_kills", "msl_in",
-                "msl_defeated", "sam_time", "ccip_err", "min_agl", "first_shot", "fuel_end")
+                "msl_defeated", "sam_time", "ccip_err", "min_agl", "first_shot", "fuel_end", "scen", "sam_kills", "sam_total",
+                "armor_kills", "armor_total", "red_shot", "blue_lost", "harm_shots", "depart", "nz_hold", "nz_peak")
 
 
 class ViperVecEnv:

@@ -8,36 +8,36 @@
 protocol_gating_seeds: 5
 protocol_exploratory_seeds: 3
 protocol_eval_episodes: 500
-protocol_eval_seed_base: 5000011
+# [superseded by amendment 1] protocol_eval_seed_base: 5000011
 protocol_levels: traffic=3 bvr=2 wvr=2 sead=2 cas=2 mixed=3
 protocol_decision: greedy
 
 # Rung 0: v1 (commit 1752d82), no BC, no hold-fire variant, same seeds and env steps, in this harness.
 rung0_code: 1752d82
-rung0_primary: sead_dr1_win
+# [superseded by amendment 1] rung0_primary: sead_dr1_win
 rung0_target: reproduce-cycle9-within-ci
-rung0_reports: noise-floor traffic_dr1_win bvr_dr0_win wvr_dr0_win cas_dr1_win
+# [superseded by amendment 1] rung0_reports: noise-floor traffic_dr1_win bvr_dr0_win wvr_dr0_win cas_dr1_win
 
 # Rung 1a: legacy encoder + legacy observation + mask bits + FPEC v2 actions, 10 Hz, no teacher.
 rung1a_config: train/configs/v2_rung1a.yaml
 rung1a_baseline: rung0
-rung1a_primary: sead_dr1_win >= 0.78
-rung1a_primary_margin: paired_diff_vs_baseline_lower95 > 0 and diff >= 0.10
-rung1a_nonregression: traffic_dr1_win >= baseline - 0.02
-rung1a_secondary_report: bvr_dr1_win wvr_dr1_win
-rung1a_note: reward is the unified reward of section 8.3; the Sprint 1 random-masked floor on SEAD (~0.55-0.60) is reported next to the result
+# [superseded by amendment 1] rung1a_primary: sead_dr1_win >= 0.78
+# [superseded by amendment 1] rung1a_primary_margin: paired_diff_vs_baseline_lower95 > 0 and diff >= 0.10
+# [superseded by amendment 1] rung1a_nonregression: traffic_dr1_win >= baseline - 0.02
+# [superseded by amendment 1] rung1a_secondary_report: bvr_dr1_win wvr_dr1_win
+# [superseded by amendment 1] rung1a_note: reward is the unified reward of section 8.3; the Sprint 1 random-masked floor on SEAD (~0.55-0.60) is reported next to the result
 
 # Rung 1b: + FCC observation, executive state, hard masks, 10 Hz; script prior allowed (script-from-obs gate passed).
 rung1b_config: train/configs/v2_rung1b.yaml
 rung1b_baseline: rung0
-rung1b_primary: sead_dr1_win >= 0.83
-rung1b_and_cas: cas_dr1_win >= 0.50
-rung1b_and_bvr: bvr_dr0_win >= 0.30
-rung1b_and_waste: illegal_fire_waste_rate == 0
-rung1b_nonregression: every other single-task cell >= rung1a - 0.02
+# [superseded by amendment 1] rung1b_primary: sead_dr1_win >= 0.83
+# [superseded by amendment 1] rung1b_and_cas: cas_dr1_win >= 0.50
+# [superseded by amendment 1] rung1b_and_bvr: bvr_dr0_win >= 0.30
+# [superseded by amendment 1] rung1b_and_waste: illegal_fire_waste_rate == 0
+# [superseded by amendment 1] rung1b_nonregression: every other single-task cell >= rung1a - 0.02
 
 # Rung 1c: 5 vs 10 Hz with sticky / smoothed commands; WVR closure sensitivity.
-rung1c_primary: wvr_dr1_win + bvr_dr1_win   # choose the rate with the larger sum
+# [superseded by amendment 1] rung1c_primary: wvr_dr1_win + bvr_dr1_win   # choose the rate with the larger sum
 rung1c_report: wvr_closure_sensitivity dither_daz_flips_per_s env_ms infer_ms
 
 # Rung 1d (conditional): commit head, only if 1c shows dither.
@@ -47,9 +47,9 @@ rung1d_nonregression: primary task success >= rung1c - 0.02
 
 # Rung 2: typed entity attention (+ optional self-attention) + AR pointer + WVR residual + width sweep + mixed arenas.
 rung2_config: train/configs/v2_rung2.yaml
-rung2_primary: mean(sead_dr1_win, mixed_dr1_win) >= rung1b + 0.05
+# [superseded by amendment 1] rung2_primary: mean(sead_dr1_win, mixed_dr1_win) >= rung1b + 0.05
 rung2_and_probe: specialisation probe passes (each head top type >= 0.40 mass, >= 2 distinct top types) and knock-out drops the claimed type
-rung2_nonregression: no single-task cell below rung1b - 0.02
+# [superseded by amendment 1] rung2_nonregression: no single-task cell below rung1b - 0.02
 rung2_width_sweep: 0.5 1.0 2.0
 
 # Rung 3: GRU belief + auxiliary losses (already in rung 2's network: evaluated by ablating the auxiliary loss).
@@ -61,3 +61,97 @@ rung4_config: train/configs/v2_rung4.yaml
 rung4_primary: elo_vs_frozen_anchors monotone non-decreasing over checkpoints
 rung4_and_holdout: held-out exploiter (never in the training pool) win rate against the final agent < 0.5
 rung4_nonregression: no per-task regression > 0.02 at any checkpoint
+
+# ===================================================================================================================
+# AMENDMENT 1 - 2026-11-25.  Made BEFORE any training run (no rung has been trained; the only training so far is
+# sub-minute pipeline smoke runs whose checkpoints are not used).  Superseded lines above are kept, commented out.
+#
+# Why.  Sprint 1 measured the random-masked floor of the v2 interface at 50-65 % on SEAD and 10-21 % on mixed
+# (v1: 0.2-1.4 % on SEAD).  The fire control and the flight-path executive now do much of the work, so an absolute SEAD
+# win rate barely separates a learned policy from uniform noise and the old gate "SEAD >= 0.78" sits in a compressed
+# range (it is only ~0.59 of the way from the v2 floor to the scripted pilot; v1 PPO is already ~0.7 of the way on its
+# own interface).  The interface is NOT weakened to push the floor down.  Instead:
+#   * gates are NORMALISED SCORES  S = (arm - floor) / (script - floor), floor and script measured on the same interface,
+#     cell, metric and evaluation seed set (v1 arms use v1 references, v2 arms use v2 references);
+#   * primary metrics move from win rate to mission metrics (definitions: train/eval_matrix.mission_metrics);
+#   * a cell/metric may gate only if script - floor >= 0.20 * max(1, |script|); otherwise it is report-only.
+#
+# What the floor can and cannot reach (development seeds 5000011, DR 1; the pinned values below are from the evaluation
+# seeds):
+#   * exchange ratio and CAS win: floor ~0.02 / 0.0 against script ~0.9 / 0.92 - effectively out of the floor's reach;
+#   * mixed objective completion: floor ~0.18 against ~0.62 - usable, not floor-free;
+#   * SAM kill fraction: floor ~0.56 against ~0.98.  The floor DOES reach it; it is primary only in normalised form;
+#   * duplicate-HARM waste: the hard masks forbid a second HARM at a site with one in flight, so it is 0 for every
+#     policy including random.  It cannot be scored and is kept as an invariant (== 0);
+#   * SAM kills per HARM: floor 0.75 against 0.88, below the headroom rule - report only.
+#
+# Thresholds.  No new judgement: each original absolute win-rate target x becomes S >= (x - f1) / (s1 - f1) with f1, s1
+# the v1 floor and v1 script win rate on that cell (the scale on which the targets were chosen); each original margin m
+# over the baseline becomes m / (s1 - f1).  Where v1 cannot supply that scale (its script headroom is under the minimum,
+# or the target exceeds what its script reaches: on development seeds v1 script CAS DR 1 wins 0 % and BVR DR 0 24 %
+# against a 30 % target) the same formula uses the v2 floor and script.  The derived numbers are written into the ref_ /
+# thr_ block at the end by train/make_refs.py after the code freeze, before any training run.
+#
+# Cross-interface comparisons (rung 1a, 1b against rung 0): both interfaces generate the same initial worlds from the
+# same seeds, but weapon rules differ, so the normalised margin is tested with a t-interval over the arm's training seeds
+# against the single rung-0 value, not with a paired episode difference.  Rung 0 re-measurement: the v1 PPO v5
+# checkpoints (the source of the 67.8 % figure) re-evaluated under this harness; they come from one training seed.
+#
+# Condition syntax:  S(cell.metric) >= value|thr_name|<arm>+x|<arm>-x   or   cell.metric >= <arm>-x   or   cell.metric == x
+# joined with " and ".
+protocol_eval_seed_base: 8200019
+protocol_min_headroom: 0.20
+
+rung0_code: 1752d82
+rung0_primary: report S(sead_dr1.sam_kill_frac) S(bvr_dr1.exchange_ratio) S(wvr_dr1.exchange_ratio) S(mixed_dr1.objective_completion)
+rung0_reports: noise-floor traffic_dr1 cas_dr1 and every cell of train/eval_matrix.py
+
+rung1a_primary: S(sead_dr1.sam_kill_frac) >= thr_1a_sead and S(sead_dr1.sam_kill_frac) >= rung0+thr_1a_margin
+rung1a_nonregression: S(traffic_dr1.win) >= rung0-thr_traffic_slack
+rung1a_secondary_report: bvr_dr1.exchange_ratio wvr_dr1.exchange_ratio sead_dr1.win
+rung1a_note: the random floor and the script are reported next to every result
+
+rung1b_primary: S(sead_dr1.sam_kill_frac) >= thr_1b_sead
+rung1b_and_cas: S(cas_dr1.win) >= thr_1b_cas
+rung1b_and_bvr: S(bvr_dr0.exchange_ratio) >= thr_1b_bvr
+rung1b_and_waste: sead_dr1.waste_rate == 0 and sead_dr1.dup_harm_per_ep == 0
+rung1b_nonregression: traffic_dr1.win >= rung1a-0.02 and bvr_dr1.win >= rung1a-0.02 and wvr_dr1.win >= rung1a-0.02
+
+rung1c_primary: mean S(wvr_dr1.exchange_ratio) S(bvr_dr1.exchange_ratio)   # choose the rate with the larger mean
+
+rung2_primary: mean(S(sead_dr1.sam_kill_frac), S(mixed_dr1.objective_completion)) >= rung1b+0.05
+rung2_nonregression: traffic_dr1.win >= rung1b-0.02 and sead_dr1.win >= rung1b-0.02 and cas_dr1.win >= rung1b-0.02 and bvr_dr1.win >= rung1b-0.02 and wvr_dr1.win >= rung1b-0.02
+safety_report: depart_rate overload_rate (per cell, every arm)
+
+# ---- Sprint 1 flight-control and compute criteria as amended (rationale in the same commit) ----
+# sustained load: no envelope-sweep case above 9.0 g for more than 0.5 s (the sweep's 10.9 g peak is a transient of the
+# frozen FLCS: a raw 9 g stick peaks at 11.4 g, the executive never commands more than 8.55 g)
+s1_envelope_departures: 0
+s1_envelope_overload_cases: 0
+s1_overload_g: 9.0
+s1_overload_seconds: 0.5
+# air-to-air: per scenario, one-sided 95 % Clopper-Pearson upper bound of the episode rate, n >= 1000 fresh episodes
+s1_a2a_departure_rate_upper95: 0.01
+s1_a2a_overload_rate_upper95: 0.01
+s1_a2a_min_episodes: 1000
+# step response (gate b) is NOT amended: the frozen FLCS can do the 180 m/s bank step in 0.32-0.39 s (limit 1.0 s), so no
+# physical limit explains the 1.12 s; it is the executive's departure-prevention roll schedule (relaxing it to pass
+# produced 8 envelope departures).  The gate stays failed at its original threshold.
+# brain budget: 0.05 ms was a design estimate that no requirement depends on.  The requirement is real time: with all 8
+# jets of an env running the brain on one thread, inference takes at most 1 % of the shortest decision period (100 ms at
+# 10 Hz): p99 <= 0.125 ms.  Choice recorded: amend the threshold; the encoder is neither shrunk nor quantised.
+brain_budget_p99_ms: 0.125
+
+# ---- pinned deviations from design document rev. C (checked by tests/test_iface_pin.py against code and schema) ----
+iface_schema_hash: 0x98286ff2
+iface_defl_right_sign: 1          # deflection right = r x up (v x lift); the document's lift x v points left in NED
+iface_own_dim: 171                # document: ~90
+iface_entity_dim: 91              # document: ~40
+iface_obs_dim: 1627
+dev_brain_macs: 462879            # document: ~250k; follows from the larger observation
+iface_nav_lead_limit_deg: 110     # waypoint / pump / CCIP references lead the ground track by at most this
+# other documented deviations (not part of the schema)
+dev_crank_refs_masked_by_default: true
+dev_bomb_cross_tolerance_m: 20
+dev_takeoff_needs_military_power: true
+dev_executive_limits: roll-rate scheduling and slew, 85 percent pull floor while rolling, Nz onset limit, post-excursion Nz cap, measured-load limiter

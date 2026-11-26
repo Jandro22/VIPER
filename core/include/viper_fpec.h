@@ -60,6 +60,12 @@
 #ifndef FPEC_ONSET_FREE_G
 #define FPEC_ONSET_FREE_G  2.5f     /* g: commands up to here are never onset limited (gentle tracking, bomb runs) */
 #endif
+#ifndef FPEC_NZ_SOFT
+#define FPEC_NZ_SOFT       8.6f     /* g measured: above this the command is trimmed (the frozen FLCS settles above its command) */
+#define FPEC_NZ_TRIM_KI    6.0f     /* 1/s */
+#define FPEC_NZ_TRIM_KP    0.0f
+#define FPEC_NZ_TRIM_MAX   1.6f     /* g */
+#endif
 #define FPEC_K_FF          0.6f
 #ifndef FPEC_NZ_ONSET
 #define FPEC_NZ_ONSET      12.0f     /* g/s: Nz onset limit; large steps excite a pitch limit cycle in the frozen FLCS */

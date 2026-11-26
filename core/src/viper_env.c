@@ -25,7 +25,9 @@ uint32_t viper_schema_hash(void) {
         VIPER_N_SPEED, VIPER_N_FLOOR, VIPER_N_CM, VIPER_N_RADAR, VIPER_N_COMMIT, VIPER_MASK_DIM, V2_OWN_DIM, V2_ENT_DIM,
         VIPER_N_SLOTS, VIPER_PRIV_DIM, VIPER_AUX_DIM, O_KEAS, O_GRAV, O_ES, O_FPV, O_FAN, O_INV, O_FIRE, O_RADAR, O_ROE, O_ATC,
         O_ILSV, O_WPSIN, O_NONEWPN, O_NONEREF, O_PREV_REF, O_PMASK_SPD, O_RIPPLE, E_TYPE, E_LOS, E_SRC, E_EMODE, E_PK_AAM, E_RN,
-        E_CCIPA, E_TTI, E_NOTCHL, E_CRANKL, E_WPNMASK, E_REFMASK };
+        E_CCIPA, E_TTI, E_NOTCHL, E_CRANKL, E_WPNMASK, E_REFMASK,
+        /* pinned deviations: observation size, deflection-frame handedness, navigation lead limit */
+        VIPER_OBS_DIM, (uint32_t)(VIPER_DEFL_RIGHT_SIGN + 1), VIPER_NAV_LEAD_LIMIT_DEG };
     uint32_t h = 2166136261u;
     for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) { h ^= v[i]; h *= 16777619u; }
     return h;
@@ -583,6 +585,8 @@ void viper_env_reset(ViperEnv* e) {
     e->m_gcas = e->m_shots = e->m_waste = e->m_dup_harm = e->m_fallback = e->m_aam_shots = e->m_aam_kills = 0;
     e->m_msl_in = e->m_msl_defeated = e->m_bombs = e->m_ccip_n = 0;
     e->m_sam_time = 0.0f; e->m_ccip_err_sum = 0.0f; e->m_min_agl = 1e9f; e->m_first_shot_s = -1.0f;
+    e->m_harm_shots = e->m_dep_mask = 0; e->m_nz_hold = 0.0f; e->m_nz_peak = 0.0f;
+    memset(e->m_nz_run, 0, sizeof(e->m_nz_run));
     for (int i = e->n_agents; i < e->n_jets; i++) {          /* exploiter / opponent profiles */
         AgentState* a = &e->agent[i];
         if (e->jets[i].team != 1) continue;
@@ -722,6 +726,13 @@ void viper_env_substep(ViperEnv* e, int k) {
         else viper_fpec_track(&e->fpec[i], j, &e->world, &e->runway, &cmd, VIPER_PHYS_DT);
         viper_jet_step(j, &cmd, &e->world, VIPER_PHYS_DT);
         viper_fcc_substep(e, i, VIPER_PHYS_DT);
+        if (j->alive && !j->wow) {
+            if (j->alpha > VIPER_DEP_ALPHA_HI || j->alpha < VIPER_DEP_ALPHA_LO || fabsf(j->beta) > VIPER_DEP_BETA ||
+                fabsf(j->rb.omega.x) > VIPER_DEP_P) e->m_dep_mask |= (uint16_t)(1u << i);
+            if (j->nz > VIPER_NZ_LIMIT) { e->m_nz_run[i] += VIPER_PHYS_DT; if (e->m_nz_run[i] > e->m_nz_hold) e->m_nz_hold = e->m_nz_run[i]; }
+            else e->m_nz_run[i] = 0.0f;
+            if (j->nz > e->m_nz_peak) e->m_nz_peak = j->nz;
+        }
     }
     if ((k % 5) == 4) viper_weapons_step(e, 0.05f);
 }
@@ -917,6 +928,16 @@ void viper_env_step(ViperEnv* e) {
             m[6] = e->m_dup_harm; m[7] = e->m_fallback; m[8] = e->m_aam_kills; m[9] = e->m_msl_in; m[10] = e->m_msl_defeated;
             m[11] = e->m_sam_time; m[12] = e->m_ccip_n ? e->m_ccip_err_sum / (float)e->m_ccip_n : -1.0f;
             m[13] = e->m_min_agl < 1e8f ? e->m_min_agl : -1.0f; m[14] = e->m_first_shot_s; m[15] = j->fuel_kg / F16_FUEL_INIT;
+            int red_shot = 0, blue_lost = 0;
+            for (int k = 0; k < e->n_jets; k++) {
+                if (e->jets[k].team == j->team) blue_lost += !e->jets[k].alive;
+                else red_shot += !e->jets[k].alive && e->jets[k].crash_reason == CRASH_SHOT;
+            }
+            m[VM_SCEN] = e->scenario_cur;
+            m[VM_SAM_KILLS] = (float)(e->sams_total - sams_alive); m[VM_SAM_TOTAL] = e->sams_total;
+            m[VM_ARMOR_KILLS] = (float)(e->armor_total - armor_alive); m[VM_ARMOR_TOTAL] = e->armor_total;
+            m[VM_RED_SHOT] = (float)red_shot; m[VM_BLUE_LOST] = (float)blue_lost; m[VM_HARM_SHOTS] = e->m_harm_shots;
+            m[VM_DEPART] = e->m_dep_mask != 0; m[VM_NZ_HOLD] = e->m_nz_hold; m[VM_NZ_PEAK] = e->m_nz_peak;
         }
         e->log.n_episodes++;
         e->log.last_crash = e->jets[0].crash_reason; e->log.last_mode = e->agent[0].intent.mode;

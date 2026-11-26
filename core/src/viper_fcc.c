@@ -527,11 +527,11 @@ void viper_fcc_masks(const ViperEnv* e, int i, int legacy, unsigned char* m) {
 }
 
 /* ---------------------------------------------------------------- references */
-/* navigation-type references are flown as level turns: while more than 110 deg off, lead the aircraft around horizontally
+/* navigation-type references are flown as level turns: while more than VIPER_NAV_LEAD_LIMIT_DEG off, lead the aircraft around horizontally
  * (an exact reversal handed to the turn law would be pulled through the lift plane, i.e. a half loop) */
 static float level_turn(const JetState* j, float want) {
     float trk = ctrack(j), d = cwrap(want - trk);
-    float lim = 110.0f * CD2R;
+    float lim = (float)VIPER_NAV_LEAD_LIMIT_DEG * CD2R;
     if (fabsf(d) <= lim) return want;
     float side = fabsf(d) > 170.0f * CD2R ? (j->roll >= 0.0f ? 1.0f : -1.0f) : (d >= 0.0f ? 1.0f : -1.0f);
     return trk + side * lim;
@@ -551,7 +551,7 @@ void viper_fcc_ref(const ViperEnv* e, int i, int ref, int slot, FpecRef* out) {
         float gam = vclampf((in->des_alt - (-j->rb.pos.z)) * 0.00012f, -0.25f, 0.22f);
         float dx = w.x - j->rb.pos.x, dy = w.y - j->rb.pos.y, d2 = dx * dx + dy * dy;
         out->r = chead(level_turn(j, brg), gam);
-        if (d2 > 1.0f && fabsf(cwrap(brg - ctrack(j))) < 110.0f * CD2R) {
+        if (d2 > 1.0f && fabsf(cwrap(brg - ctrack(j))) < (float)VIPER_NAV_LEAD_LIMIT_DEG * CD2R) {
             float bd = (dx * -j->rb.vel.y - dy * -j->rb.vel.x) / d2;           /* bearing rate */
             out->rdot = v3scale(v3(-sinf(brg), cosf(brg), 0.0f), vclampf(bd, -0.2f, 0.2f));
         }
@@ -644,6 +644,7 @@ static void note_launch(ViperEnv* e, int i, int code, int wpn, float pk) {
         if (e->m_first_shot_s < 0.0f) e->m_first_shot_s = e->time_s;
         if (wpn == VWPN_AAM || wpn == VWPN_IR) e->m_aam_shots++;
         if (wpn == VWPN_HARM) {
+            e->m_harm_shots++;
             int n = 0;
             for (int m = 0; m < VIPER_MAX_MISSILES; m++)
                 if (e->missiles[m].active && e->missiles[m].type == MSL_HARM && e->missiles[m].target == code) n++;

@@ -1,6 +1,6 @@
 """test_random_floor.py - random-masked floor gate (design doc 9.1): a uniform policy over the LEGAL actions must not win
 more than 10 % of any cell.  Uses the first-episode protocol of train/eval_matrix.py on the GPU environment.
-usage: python tests/test_random_floor.py [n=500]"""
+usage: python tests/test_random_floor.py [n=500] [seed base=5000011]"""
 import os
 import sys
 
@@ -10,7 +10,8 @@ from eval_matrix import evaluate_arm  # noqa: E402
 
 LIMIT = 0.10
 n = int(sys.argv[1]) if len(sys.argv) > 1 else 500
-cells = evaluate_arm("random", ["traffic", "bvr", "wvr", "sead", "cas", "mixed"], [0.0, 1.0], n, 5000011, 5, 1, verbose=False)[0]
+seed = int(sys.argv[2]) if len(sys.argv) > 2 else 5000011
+cells = evaluate_arm("random", ["traffic", "bvr", "wvr", "sead", "cas", "mixed"], [0.0, 1.0], n, seed, 5, 1, verbose=False)[0]
 fails = 0
 for name, s in cells.items():
     ok = s["win"] <= LIMIT

@@ -1,7 +1,13 @@
 /* test_a2a_smoke.c - Sprint 1 BVR / WVR smoke check: the scripted tactician against the scripted Red (the same tactician on
  * the same stack) must use the manoeuvres the control law matters for - crank during support, notch against an inbound
- * missile, a yo-yo in the merge - without departing or flying into the ground.  Mid-air collisions are reported, not gated.
- * usage: test_a2a_smoke [episodes=60] */
+ * missile, a yo-yo in the merge - without flying into the ground, and the RATES of departures and overloads must be bounded.
+ *
+ * Both rates are judged at physics rate over every jet (VM_DEPART, VM_NZ_HOLD of viper_env.h); the unit is the episode.
+ *   departure : any airborne jet beyond alpha 30 / -16 deg, |beta| 25 deg or |p| 5.5 rad/s
+ *   overload  : any jet above 9.0 g for more than 0.5 s without a break
+ * Criterion, per scenario: the one-sided 95 % Clopper-Pearson upper bound of each rate is at most RATE_LIMIT, on at least
+ * MIN_EPISODES episodes.  Mid-air collisions are reported, not gated.
+ * usage: test_a2a_smoke [episodes per scenario = 1000] [seed base = 880000]   (build with /openmp) */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,43 +18,84 @@
 #include "viper_fcc.h"
 #include "viper_dlz_lut.h"
 
-static ViperEnv E;
-static float OBS[VIPER_OBS_DIM], REW[1]; static unsigned char MASK[VIPER_MASK_DIM], TERM[1], TRUNC[1]; static int32_t ACT[VIPER_ACT_BRANCHES];
+#define RATE_LIMIT    0.01     /* 1 % of episodes */
+#define MIN_EPISODES  1000
+#define OVERLOAD_S    0.5f
+
+typedef struct { int win, to, terr, mid, dep, ovl, crank, notch, yoyo, shots; float nz_peak; } Res;
+
+static void run(ViperEnv* e, int sc, int k, uint32_t seed0, Res* r) {
+    float obs[VIPER_OBS_DIM], rew[1]; unsigned char mask[VIPER_MASK_DIM], term[1], trunc[1]; int32_t act[VIPER_ACT_BRANCHES];
+    memset(e, 0, sizeof(*e)); memset(r, 0, sizeof(*r));
+    e->observations = obs; e->masks = mask; e->actions = act; e->rewards = rew; e->terminals = term; e->truncations = trunc;
+    viper_env_init(e, 31u + k, 1, sc, 2);
+    e->dr_scale = (k & 1) ? 1.0f : 0.0f; e->next_episode_seed = seed0 + 7919u * k; e->next_episode_level = 2; viper_env_reset(e); viper_env_write_obs(e);
+    float agl = 0.0f;
+    for (int s = 0; s < 4000; s++) {
+        viper_tactician(obs, mask, 0, act);
+        const JetState* j = &e->jets[0];
+        if (j->alive) agl = j->agl;
+        int tg = act[A_TGT];
+        if (tg < 16 && e->fcc[0].own_msl_n > 0 && act[A_REF] == REF_TARGET_LOS && abs(act[A_DAZ] - VIPER_DAZ_ZERO) == 3) r->crank = 1;
+        if (act[A_REF] == REF_NOTCH_L || act[A_REF] == REF_NOTCH_R) r->notch = 1;
+        if (act[A_REF] == REF_LEAD && act[A_DEL] != VIPER_DEL_ZERO) r->yoyo = 1;
+        viper_env_step(e);
+        if (term[0] || trunc[0]) break;
+    }
+    const float* m = e->last_metrics;
+    r->win = e->last_episode_success; r->to = trunc[0]; r->shots = (int)m[VM_SHOTS];
+    r->dep = m[VM_DEPART] > 0.5f; r->ovl = m[VM_NZ_HOLD] > OVERLOAD_S; r->nz_peak = m[VM_NZ_PEAK];
+    int cause = (int)m[VM_CRASH_REASON];
+    if (cause == CRASH_HULL && agl > 300.0f) r->mid = 1;                 /* hull contact well above the ground: a collision */
+    else if (cause == CRASH_HULL || cause == CRASH_SINK) r->terr = 1;
+}
+
+/* one-sided 95 % Clopper-Pearson upper bound: the p at which seeing k or fewer events in n trials has probability 0.05 */
+static double upper95(int k, int n) {
+    if (k >= n) return 1.0;
+    double lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 60; it++) {
+        double p = 0.5 * (lo + hi), term = n * log1p(-p), sum = exp(term);
+        for (int i = 1; i <= k; i++) { term += log((double)(n - i + 1) / i) + log(p) - log1p(-p); sum += exp(term); }
+        if (sum > 0.05) lo = p; else hi = p;
+    }
+    return hi;
+}
 
 int main(int argc, char** argv) {
-    int n = argc > 1 ? atoi(argv[1]) : 60, fail = 0;
+    int n = argc > 1 ? atoi(argv[1]) : MIN_EPISODES, fail = 0;
+    uint32_t seed0 = argc > 2 ? (uint32_t)atoi(argv[2]) : 880000u;
     if (!viper_dlz_load("core/data/dlz_lut.bin")) { printf("DLZ table missing\n"); return 1; }
     viper_terrain_pool_init();
+    Res* res = (Res*)malloc(sizeof(Res) * (size_t)n);
+    printf("air-to-air smoke: %d episodes per scenario, seed base %u, rate limit %.1f%% (95%% upper bound)\n", n, seed0, 100.0 * RATE_LIMIT);
     for (int sc = SCEN_BVR; sc <= SCEN_WVR; sc++) {
-        int wins = 0, to = 0, terr = 0, mid = 0, dep = 0, crank = 0, notch = 0, yoyo = 0, shots = 0;
-        for (int k = 0; k < n; k++) {
-            memset(&E, 0, sizeof(E));
-            E.observations = OBS; E.masks = MASK; E.actions = ACT; E.rewards = REW; E.terminals = TERM; E.truncations = TRUNC;
-            viper_env_init(&E, 31u + k, 1, sc, 2);
-            E.dr_scale = (k & 1) ? 1.0f : 0.0f; E.next_episode_seed = 880000u + 7919u * k; E.next_episode_level = 2; viper_env_reset(&E); viper_env_write_obs(&E);
-            int cr = 0, nt = 0, yy = 0, dp = 0; float agl = 0.0f;
-            for (int s = 0; s < 4000; s++) {
-                viper_tactician(OBS, MASK, 0, ACT);
-                const JetState* j = &E.jets[0];
-                if (j->alive && !j->wow && (j->alpha > 30.0f * 0.01745f || fabsf(j->beta) > 25.0f * 0.01745f)) dp = 1;
-                if (j->alive) agl = j->agl;
-                int tg = ACT[A_TGT];
-                if (tg < 16 && E.fcc[0].own_msl_n > 0 && ACT[A_REF] == REF_TARGET_LOS && abs(ACT[A_DAZ] - VIPER_DAZ_ZERO) == 3) cr = 1;
-                if (ACT[A_REF] == REF_NOTCH_L || ACT[A_REF] == REF_NOTCH_R) nt = 1;
-                if (ACT[A_REF] == REF_LEAD && ACT[A_DEL] != VIPER_DEL_ZERO) yy = 1;
-                viper_env_step(&E);
-                if (TERM[0] || TRUNC[0]) break;
-            }
-            wins += E.last_episode_success; to += TRUNC[0]; crank += cr; notch += nt; yoyo += yy; dep += dp; shots += (int)E.last_metrics[VM_SHOTS];
-            int cause = (int)E.last_metrics[VM_CRASH_REASON];
-            if (cause == CRASH_HULL && agl > 300.0f) mid++;                 /* hull contact well above the ground: a collision */
-            else if (cause == CRASH_HULL || cause == CRASH_SINK) terr++;
+        #pragma omp parallel
+        {
+            ViperEnv* e = (ViperEnv*)malloc(sizeof(ViperEnv));
+            int k;
+            #pragma omp for schedule(dynamic, 1)
+            for (k = 0; k < n; k++) run(e, sc, k, seed0, &res[k]);
+            free(e);
         }
-        int ok = notch > n / 4 && dep == 0 && terr <= n / 50 && shots > n / 4 && (sc == SCEN_BVR ? crank > n / 8 : yoyo > n / 8);
-        printf("%s  episodes %d  wins %d  timeouts %d  terrain %d  mid-air %d | episodes using crank %d, notch %d, yo-yo %d | launches %d | departures %d  %s\n",
-               sc == SCEN_BVR ? "BVR" : "WVR", n, wins, to, terr, mid, crank, notch, yoyo, shots, dep, ok ? "ok" : "FAIL");
-        fail += !ok;
+        Res t; memset(&t, 0, sizeof(t));
+        for (int k = 0; k < n; k++) {
+            const Res* r = &res[k];
+            t.win += r->win; t.to += r->to; t.terr += r->terr; t.mid += r->mid; t.dep += r->dep; t.ovl += r->ovl;
+            t.crank += r->crank; t.notch += r->notch; t.yoyo += r->yoyo; t.shots += r->shots; if (r->nz_peak > t.nz_peak) t.nz_peak = r->nz_peak;
+        }
+        double ud = upper95(t.dep, n), uo = upper95(t.ovl, n);
+        int use = t.notch > n / 4 && t.terr <= n / 50 && t.shots > n / 4 && (sc == SCEN_BVR ? t.crank > n / 8 : t.yoyo > n / 8);
+        const char* nm = sc == SCEN_BVR ? "BVR" : "WVR";
+        printf("%s  wins %d  timeouts %d  terrain %d  mid-air %d | episodes using crank %d, notch %d, yo-yo %d | launches %d  %s\n",
+               nm, t.win, t.to, t.terr, t.mid, t.crank, t.notch, t.yoyo, t.shots, use ? "ok" : "FAIL");
+        printf("%s  departure rate %d/%d = %.2f%% (upper %.2f%%) %s | overload rate %d/%d = %.2f%% (upper %.2f%%) %s | peak load %.1f g\n",
+               nm, t.dep, n, 100.0 * t.dep / n, 100.0 * ud, ud <= RATE_LIMIT ? "ok" : "FAIL",
+               t.ovl, n, 100.0 * t.ovl / n, 100.0 * uo, uo <= RATE_LIMIT ? "ok" : "FAIL", t.nz_peak);
+        fail += !use || ud > RATE_LIMIT || uo > RATE_LIMIT || n < MIN_EPISODES;
     }
+    free(res);
+    if (n < MIN_EPISODES) printf("fewer than %d episodes per scenario: not a gate run\n", MIN_EPISODES);
     printf("A2A SMOKE: %s\n", fail ? "FAIL" : "PASS");
     return fail ? 1 : 0;
 }

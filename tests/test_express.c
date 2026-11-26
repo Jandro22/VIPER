@@ -17,6 +17,7 @@
 #define R2D 57.29578f
 
 static ViperEnv E;
+static unsigned g_seed = 0;          /* episode-seed offset (argv[1]) for confirmation runs */
 static float OBS[VIPER_OBS_DIM], REW[1]; static unsigned char MASK[VIPER_MASK_DIM], TERM[1], TRUNC[1]; static int32_t ACT[VIPER_ACT_BRANCHES];
 
 static void world(int frame, float alt, float V, float bandit_x, float bandit_y) {
@@ -199,7 +200,7 @@ static Res ccip_pass(int frame) {
         memset(&E, 0, sizeof(E));
         E.observations = OBS; E.masks = MASK; E.actions = ACT; E.rewards = REW; E.terminals = TERM; E.truncations = TRUNC;
         viper_env_init(&E, 500u + k, 1, SCEN_CAS, 2);
-        E.frame_cfg = (uint8_t)frame; E.dr_scale = (k & 1) ? 1.0f : 0.0f; E.next_episode_seed = 600000u + 7919u * k; E.next_episode_level = 2; viper_env_reset(&E); viper_env_write_obs(&E);
+        E.frame_cfg = (uint8_t)frame; E.dr_scale = (k & 1) ? 1.0f : 0.0f; E.next_episode_seed = 600000u + g_seed + 7919u * k; E.next_episode_level = 2; viper_env_reset(&E); viper_env_write_obs(&E);
         for (int s = 0; s < 4000; s++) { viper_tactician(OBS, MASK, 0, ACT); viper_env_step(&E); if (TERM[0] || TRUNC[0]) break; }
         hits += E.last_episode_success;
         if (E.last_metrics[VM_CCIP_ERR] >= 0) { err += E.last_metrics[VM_CCIP_ERR]; ne++; }
@@ -216,7 +217,7 @@ static Res valley(int frame) {
         memset(&E, 0, sizeof(E));
         E.observations = OBS; E.masks = MASK; E.actions = ACT; E.rewards = REW; E.terminals = TERM; E.truncations = TRUNC;
         viper_env_init(&E, 900u + k, 1, SCEN_SEAD, 2);
-        E.frame_cfg = (uint8_t)frame; E.dr_scale = 1.0f; E.next_episode_seed = 700000u + 7919u * k; E.next_episode_level = 2; viper_env_reset(&E);
+        E.frame_cfg = (uint8_t)frame; E.dr_scale = 1.0f; E.next_episode_seed = 700000u + g_seed + 7919u * k; E.next_episode_level = 2; viper_env_reset(&E);
         for (int s = 0; s < VIPER_MAX_SAMS; s++) E.sams[s].missiles = 0;
         JetState* j = &E.jets[0];
         Vec3 threat = E.sams[0].pos; threat.z -= 12.0f;
@@ -254,7 +255,8 @@ static Res valley(int frame) {
     return r;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+    if (argc > 1) g_seed = (unsigned)strtoul(argv[1], 0, 10);
     if (!viper_dlz_load("core/data/dlz_lut.bin")) { printf("DLZ table missing\n"); return 1; }
     viper_terrain_pool_init();
     static const char* NAME[] = { "CCIP pass", "40 deg crank (TARGET_LOS +-40)", "crank (CRANK refs, 50 deg)", "notch", "high yo-yo", "low yo-yo", "Immelmann", "Split-S", "full loop", "valley-masked ingress" };

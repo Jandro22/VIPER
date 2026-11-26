@@ -25,7 +25,7 @@ class FreshEval:
 
     @torch.no_grad()
     def run(self, act_fn, dr, max_seconds=620.0, check_every=25, collect=True):
-        """act_fn(env, done_prev) fills env.act.  Returns a dict: win (bool [n]), done, metrics [n, 16], dither [n]
+        """act_fn(env, done_prev) fills env.act.  Returns a dict: win (bool [n]), done, metrics [n, N_METRICS], dither [n]
         (d_az sign flips per second) and the pass-through scenario name."""
         env = self.env
         dev = env.obs.device

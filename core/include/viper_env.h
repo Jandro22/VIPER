@@ -10,9 +10,17 @@
 extern "C" {
 #endif
 
-#define VIPER_METRICS 16
+#define VIPER_METRICS 27
 enum { VM_SUCCESS = 0, VM_SURVIVED, VM_CRASH_REASON, VM_GCAS, VM_SHOTS, VM_WASTE, VM_DUP_HARM, VM_FALLBACK, VM_AAM_KILLS,
-       VM_MSL_IN, VM_MSL_DEFEATED, VM_SAM_TIME, VM_CCIP_ERR, VM_MIN_AGL, VM_FIRST_SHOT, VM_FUEL_END };
+       VM_MSL_IN, VM_MSL_DEFEATED, VM_SAM_TIME, VM_CCIP_ERR, VM_MIN_AGL, VM_FIRST_SHOT, VM_FUEL_END,
+       VM_SCEN, VM_SAM_KILLS, VM_SAM_TOTAL, VM_ARMOR_KILLS, VM_ARMOR_TOTAL, VM_RED_SHOT, VM_BLUE_LOST, VM_HARM_SHOTS,
+       VM_DEPART, VM_NZ_HOLD, VM_NZ_PEAK };
+/* departure (any jet, airborne, judged every physics tick) and structural load limit used by VM_DEPART / VM_NZ_HOLD */
+#define VIPER_DEP_ALPHA_HI  (30.0f * 0.017453293f)
+#define VIPER_DEP_ALPHA_LO  (-16.0f * 0.017453293f)
+#define VIPER_DEP_BETA      (25.0f * 0.017453293f)
+#define VIPER_DEP_P         5.5f       /* rad/s */
+#define VIPER_NZ_LIMIT      9.0f       /* g */
 
 /* Initialise (once) and reset. n_agents = RL-controlled blue jets (1..4); scenario = SCEN_*; curriculum 0..10.
  * Host buffers (set before init): observations [n_agents, VIPER_OBS_DIM], actions [n_agents, VIPER_ACT_BRANCHES], rewards,

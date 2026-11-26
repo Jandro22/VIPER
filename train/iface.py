@@ -1,6 +1,6 @@
 """iface.py - Python mirror of core/include/viper_iface.h.  The schema hash is checked against the loaded library, so a
 drifted copy fails loudly at start-up."""
-SCHEMA_HASH = 0x33C50A85
+SCHEMA_HASH = 0x98286FF2
 
 ACT_BINS = (17, 6, 11, 13, 11, 5, 6, 4, 4, 3, 3)          # tgt wpn ref d_az d_el g_frac speed floor cm radar commit
 ACT_NAMES = ("tgt", "wpn", "ref", "d_az", "d_el", "g_frac", "speed", "floor", "cm", "radar", "commit")
@@ -20,8 +20,11 @@ OBS_DIM = OWN_DIM + N_SLOTS * ENT_DIM                     # 1627
 E_VALID, E_TYPE, N_TYPES = 0, 1, 8
 LEGACY_BASE_DIM = 289
 LEGACY_OBS_DIM = LEGACY_BASE_DIM + MASK_DIM               # 605
-PRIV_DIM, AUX_DIM, N_METRICS = 220, 82, 16
+PRIV_DIM, AUX_DIM, N_METRICS = 220, 82, 27
 METRIC_NAMES = ("success", "survived", "crash_reason", "gcas", "shots", "waste", "dup_harm", "fallback", "aam_kills", "msl_in",
-                "msl_defeated", "sam_time", "ccip_err", "min_agl", "first_shot", "fuel_end")
+                "msl_defeated", "sam_time", "ccip_err", "min_agl", "first_shot", "fuel_end", "scen", "sam_kills", "sam_total",
+                "armor_kills", "armor_total", "red_shot", "blue_lost", "harm_shots", "depart", "nz_hold", "nz_peak")
+# pinned deviations from the design document (core/include/viper_iface.h; also in train/prereg.yaml)
+DEFL_RIGHT_SIGN, NAV_LEAD_LIMIT_DEG = 1, 110
 SCENARIOS = {"traffic": 0, "bvr": 1, "wvr": 2, "sead": 3, "cas": 4, "mixed": 5, "a2a": 6, "sead_cas": 7}
 LEVELS = {"traffic": 3, "bvr": 2, "wvr": 2, "sead": 2, "cas": 2, "mixed": 3, "a2a": 2, "sead_cas": 2}

@@ -1,9 +1,12 @@
 /* test_fpec.c - Sprint 1 flight-control gates for the two-rate FPEC (no RL, no FCC):
- *   a) envelope sweep   : speed x altitude x bank x AoA x Nz command, 0 departures / stalls
+ *   a) envelope sweep   : speed x altitude x bank x AoA x Nz command, 0 departures / stalls, and no load factor above
+ *                        9.0 g held for more than 0.5 s
  *   b) step responses   : bank, flight-path and speed steps (rise / overshoot / settle)
  *   c) ceiling          : FPEC through its discrete bins vs the best raw-stick optimiser, >= 95 % on six metrics
  *   d) pathological     : exact reversal, pole, masked reference, NaN cue, GCAS mid-loop
- * usage: test_fpec [a|b|c|d|all]   exit code 0 = every requested gate passed. */
+ * usage: test_fpec [a|b|c|d|all] [frame] [samples]   exit code 0 = every requested gate passed.
+ * Confirmation pass (constants frozen): GRID=1 moves every envelope-sweep axis to values between the development grid
+ * points; OPTSEED=n reseeds the raw-stick / interface optimiser of gate c. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,18 +59,29 @@ static void fpec_tick(JetState* j, FpecState* f, const FpecRef* ref, int frame, 
 }
 
 /* ------------------------------------------------------------------ a) envelope sweep */
+#define NZ_LIMIT     9.0f     /* structural limit (g) */
+#define NZ_SUSTAIN_S 0.5f     /* longest continuous time allowed above it */
 static int gate_a(void) {
     printf("[gate a: envelope sweep]\n");
-    static const float spd[6] = { 120.0f, 150.0f, 190.0f, 230.0f, 280.0f, 330.0f };     /* EAS m/s */
-    static const float alt[4] = { 800.0f, 3000.0f, 7000.0f, 11000.0f };
-    static const float bank[6] = { 0.0f, 45.0f, 90.0f, 135.0f, 180.0f, -90.0f };
-    static const float dalpha[3] = { 0.0f, 7.0f, 14.0f };
+    static float spd[6] = { 120.0f, 150.0f, 190.0f, 230.0f, 280.0f, 330.0f };     /* EAS m/s */
+    static float alt[4] = { 800.0f, 3000.0f, 7000.0f, 11000.0f };
+    static float bank[6] = { 0.0f, 45.0f, 90.0f, 135.0f, 180.0f, -90.0f };
+    static float dalpha[3] = { 0.0f, 7.0f, 14.0f };
+    if (getenv("GRID") && atoi(getenv("GRID"))) {                       /* offset grid: between the development points */
+        static const float s2[6] = { 135.0f, 170.0f, 210.0f, 255.0f, 305.0f, 345.0f }, a2[4] = { 1900.0f, 5000.0f, 9000.0f, 12000.0f };
+        static const float b2[6] = { 22.0f, 68.0f, 112.0f, 158.0f, -45.0f, -135.0f }, d2[3] = { 3.5f, 10.5f, 12.5f };
+        memcpy(spd, s2, sizeof(spd)); memcpy(alt, a2, sizeof(alt)); memcpy(bank, b2, sizeof(bank)); memcpy(dalpha, d2, sizeof(dalpha));
+        printf("  offset grid\n");
+    }
     static const int daz[8] = { 6, 11, 1, 6, 6, 12, 6, 9 };
     static const int del[8] = { 5, 5, 5, 10, 0, 7, 8, 1 };
     long cases = 0, departures = 0, stalls = 0, crashes = 0, nan = 0;
     static long by_s[6][2], by_h[4][2], by_b[6][2], by_a[3][2], by_g[5][2], by_m[8][2];
     float max_alpha = -90, min_alpha = 90, max_beta = 0, max_nz = -9, min_nz = 9, max_p = 0;
     int base = getenv("BASE") ? atoi(getenv("BASE")) : 0;
+    /* load-factor record: cases that exceed the limit at all, cases that hold it too long, the longest hold, and the state at the peak */
+    long over_cases = 0, held_cases = 0; float worst_hold = 0.0f, pk_cmd = 0, pk_nzc = 0, pk_alpha = 0, pk_t = 0, pk_eas = 0, peak_cmd_all = -9.0f;
+    float peak_nz = -9.0f;
     for (int frame = 0; frame < 2; frame++)
     for (int si = 0; si < 6; si++) for (int hi = 0; hi < 4; hi++) for (int bi = 0; bi < 6; bi++) for (int ai = 0; ai < 3; ai++)
     for (int g = 0; g < VIPER_N_GFRAC; g++) for (int m = 0; m < 8; m++) {
@@ -80,7 +94,7 @@ static int gate_a(void) {
         int tr = 0;
         if (getenv("ONE")) { int a0, a1, a2, a3, a4, a5, a6; sscanf(getenv("ONE"), "%d,%d,%d,%d,%d,%d,%d", &a0, &a1, &a2, &a3, &a4, &a5, &a6);
             if (!((int)spd[si] == a0 && (int)alt[hi] == a1 && (int)bank[bi] == a2 && (int)dalpha[ai] == a3 && g == a4 && m == a5 && frame == a6)) continue; tr = 1; }
-        int dep = 0, stall_t = 0;
+        int dep = 0, stall_t = 0, over_t = 0, over_max = 0, over_any = 0;
         FpecCmd cm = mk_cmd(REF_OWN_VEL, daz[m], del[m], g, 1 + (m % 5), 1);
         for (int k = 0; k < 800 && !j.crashed; k++) {
             if (k % 20 == 0) {                                     /* 5 Hz brain; the command pattern alternates mid-run */
@@ -93,9 +107,14 @@ static int gate_a(void) {
             else {                                                  /* attribution control: raw stick from the same initial condition */
                 ViperCmd rc; viper_cmd_neutral(&rc); rc.throttle = 1.0f; rc.ab = 1.0f;
                 if (base == 2) { rc.pitch = 9.0f; rc.roll = (k / 200) % 2 ? -3.84f : 3.84f; }
+                if (base == 3) { rc.pitch = 9.0f; }
                 viper_jet_step(&j, &rc, &W, VIPER_PHYS_DT);
             }
             float a = j.alpha * R2D, b = fabsf(j.beta) * R2D;
+            /* the load factor is judged from the first tick; the departure checks below skip the first 0.2 s */
+            if (j.nz > NZ_LIMIT) { over_any = 1; if (++over_t > over_max) over_max = over_t; } else over_t = 0;
+            if (base == 0 && f.nz_ceiling > peak_cmd_all) peak_cmd_all = f.nz_ceiling;
+            if (j.nz > peak_nz) { peak_nz = j.nz; pk_cmd = base == 0 ? f.nz_ceiling : 9.0f; pk_nzc = j.flcs_nzc; pk_alpha = a; pk_t = k * VIPER_PHYS_DT; pk_eas = viper_eas(&j); }
             static char hist[80][220]; static int traced = 0, skip = 0;
             if (getenv("FIRSTDEP") && !traced && k % 10 == 0)
                 sprintf(hist[(k / 10) % 80], "    t %4.2f V %5.1f EAS %5.1f alpha %6.1f beta %5.1f p %5.0f nz %5.2f nzcmd %5.2f gl %4.1f be %6.1f push %d ep %d fl %d gam %5.1f roll %6.1f stick %.2f %.2f", k * 0.01f, j.V, viper_eas(&j), a, j.beta * R2D, j.rb.omega.x * R2D, j.nz, f.nz_ceiling, f.g_lim, f.bank_err * R2D, f.push, f.energy_protect, f.floor_active, asinf(vclampf(-j.rb.vel.z / j.V, -1, 1)) * R2D, j.roll * R2D, j.flcs_nzc, j.flcs_pc * R2D);
@@ -115,6 +134,10 @@ static int gate_a(void) {
             }
         }
         departures += dep;
+        over_cases += over_any;
+        float hold = over_max * VIPER_PHYS_DT;
+        if (hold > worst_hold) worst_hold = hold;
+        if (hold > NZ_SUSTAIN_S) held_cases++;
         if (getenv("DIAG")) {
             int bad = dep || stall_t > 50 || j.crashed;
             by_s[si][0]++; by_s[si][1] += bad; by_h[hi][0]++; by_h[hi][1] += bad; by_b[bi][0]++; by_b[bi][1] += bad;
@@ -134,7 +157,10 @@ static int gate_a(void) {
     printf("  cases=%ld departures=%ld stalls=%ld NaN=%ld terrain_impacts=%ld\n", cases, departures, stalls, nan, crashes);
     printf("  envelope seen: alpha [%.1f, %.1f] deg, |beta| <= %.1f deg, nz [%.2f, %.2f], |p| <= %.0f deg/s\n",
            min_alpha, max_alpha, max_beta, min_nz, max_nz, max_p * R2D);
-    int ok = departures == 0 && stalls == 0 && nan == 0 && crashes == 0;
+    printf("  load factor: peak %.2f g (at t=%.2f s, EAS %.0f, AoA %.1f; FPEC command %.2f g, FLCS slewed command %.2f g; largest FPEC command anywhere %.2f g)\n",
+           peak_nz, pk_t, pk_eas, pk_alpha, pk_cmd, pk_nzc, peak_cmd_all);
+    printf("  above %.1f g: %ld cases at all, %ld cases for more than %.1f s, longest continuous %.2f s\n", NZ_LIMIT, over_cases, held_cases, NZ_SUSTAIN_S, worst_hold);
+    int ok = departures == 0 && stalls == 0 && nan == 0 && crashes == 0 && held_cases == 0;
     printf("  gate a: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -367,6 +393,7 @@ static float optimise(int metric, int use_fpec, float alt, float V0, int frame, 
 }
 
 static int gate_c(int frame, int samples) {
+    if (getenv("OPTSEED")) { rs = (uint32_t)strtoul(getenv("OPTSEED"), 0, 10) | 1u; printf("  optimiser seed %u\n", rs); }
     printf("[gate c: ceiling, FPEC (frame %s) vs raw-stick optimiser, 4 x %d samples each]\n", frame ? "HORIZON_BLEND" : "LIFT", samples);
     static const float alts[2] = { 3000.0f, 6000.0f };
     static const float eas[2] = { 180.0f, 235.0f };

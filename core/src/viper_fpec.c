@@ -7,6 +7,7 @@
 #include "viper_math.h"
 #include "viper_dynamics.h"
 #include "viper_fpec.h"
+#include "viper_iface.h"
 
 #define FD2R 0.017453293f
 #define FPI  3.14159265f
@@ -99,7 +100,7 @@ void viper_frame_basis(Vec3 r, Vec3 lift, int frame, Vec3* right, Vec3* up, floa
         }
     }
     *up = u;
-    *right = fnorm(v3cross(r, u), v3(0.0f, 1.0f, 0.0f));      /* r x up = right in NED (north x up = east) */
+    *right = v3scale(fnorm(v3cross(r, u), v3(0.0f, 1.0f, 0.0f)), (float)VIPER_DEFL_RIGHT_SIGN);   /* r x up = right in NED (north x up = east) */
     if (w_pole) *w_pole = (frame == FRAME_HORIZON_BLEND) ? wp : 0.0f;
 }
 
@@ -493,6 +494,10 @@ void viper_fpec_track(FpecState* f, const JetState* j, const ViperWorld* w, cons
         float onset = FPEC_NZ_ONSET + (FPEC_NZ_ONSET_HI - FPEC_NZ_ONSET) * vsmooth(FPEC_ONSET_EAS_LO, FPEC_ONSET_EAS_HI, viper_eas(j));
         nz = fminf(nz, fmaxf(fmaxf(f->nz_prev, 0.0f) + onset * dt, FPEC_ONSET_FREE_G));
         if (f->cool_t > 0.0f) nz = fminf(nz, fmaxf(1.0f, FPEC_COOL_FRAC * viper_g_avail(j, w)));
+        /* measured-load limiter: integrate the excess over the soft limit into a reduction of the command ceiling */
+        float over = j->nz - FPEC_NZ_SOFT;
+        f->nz_trim = vclampf(f->nz_trim + FPEC_NZ_TRIM_KI * (over > 0.0f ? over : 0.25f * over) * dt, 0.0f, FPEC_NZ_TRIM_MAX);
+        if (f->nz_trim > 0.0f || over > 0.0f) nz = fminf(nz, F16_NZ_MAX - 0.45f - f->nz_trim - FPEC_NZ_TRIM_KP * fmaxf(over, 0.0f));
     }
     f->cool_t = fmaxf(f->cool_t - dt, 0.0f);
     f->nz_prev = nz;

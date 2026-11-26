@@ -7,6 +7,12 @@
 
 #define VIPER_IFACE_VERSION 2
 
+/* ---- pinned deviations from the design document (rev. C).  Each value is used by the code, folded into viper_schema_hash()
+ * and mirrored in train/prereg.yaml; tests/test_iface_pin.py fails if any of the three drifts. ---- */
+#define VIPER_DEFL_RIGHT_SIGN   1     /* deflection "right" = SIGN * (r x up).  +1 is v x lift, the true right in NED; the
+                                         document's lift x v would be -1 (it points left) */
+#define VIPER_NAV_LEAD_LIMIT_DEG 110  /* waypoint / pump / CCIP references lead the ground track by at most this heading */
+
 /* ---- action heads, autoregressive order ---- */
 #define VIPER_ACT_BRANCHES 11
 enum { A_TGT = 0, A_WPN, A_REF, A_DAZ, A_DEL, A_GFRAC, A_SPEED, A_FLOOR, A_CM, A_RADAR, A_COMMIT };
