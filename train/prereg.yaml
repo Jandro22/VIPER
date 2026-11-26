@@ -255,53 +255,53 @@ ref_v2_floor_traffic_dr1_exchange_ratio: 0.000000
 ref_v2_script_traffic_dr1_exchange_ratio: 0.000000
 ref_v2_floor_traffic_dr1_objective_completion: 0.000000
 ref_v2_script_traffic_dr1_objective_completion: 0.960000
-ref_v2_floor_bvr_dr0_win: 0.000000
-ref_v2_script_bvr_dr0_win: 0.380000
-ref_v2_floor_bvr_dr0_exchange_ratio: 0.000000
-ref_v2_script_bvr_dr0_exchange_ratio: 0.976077
-ref_v2_floor_bvr_dr0_objective_completion: 0.000000
-ref_v2_script_bvr_dr0_objective_completion: 0.380000
-ref_v2_floor_bvr_dr1_win: 0.020000
+ref_v2_floor_bvr_dr0_win: 0.002000
+ref_v2_script_bvr_dr0_win: 0.370000
+ref_v2_floor_bvr_dr0_exchange_ratio: 0.002105
+ref_v2_script_bvr_dr0_exchange_ratio: 0.894273
+ref_v2_floor_bvr_dr0_objective_completion: 0.002000
+ref_v2_script_bvr_dr0_objective_completion: 0.370000
+ref_v2_floor_bvr_dr1_win: 0.014000
 ref_v2_script_bvr_dr1_win: 0.226000
-ref_v2_floor_bvr_dr1_exchange_ratio: 0.028409
-ref_v2_script_bvr_dr1_exchange_ratio: 0.647059
-ref_v2_floor_bvr_dr1_objective_completion: 0.020000
+ref_v2_floor_bvr_dr1_exchange_ratio: 0.020057
+ref_v2_script_bvr_dr1_exchange_ratio: 0.559585
+ref_v2_floor_bvr_dr1_objective_completion: 0.014000
 ref_v2_script_bvr_dr1_objective_completion: 0.226000
 ref_v2_floor_wvr_dr1_win: 0.010000
-ref_v2_script_wvr_dr1_win: 0.286000
-ref_v2_floor_wvr_dr1_exchange_ratio: 0.012788
-ref_v2_script_wvr_dr1_exchange_ratio: 0.698492
+ref_v2_script_wvr_dr1_win: 0.318000
+ref_v2_floor_wvr_dr1_exchange_ratio: 0.012887
+ref_v2_script_wvr_dr1_exchange_ratio: 0.680180
 ref_v2_floor_wvr_dr1_objective_completion: 0.010000
-ref_v2_script_wvr_dr1_objective_completion: 0.286000
-ref_v2_floor_sead_dr1_win: 0.524000
-ref_v2_script_sead_dr1_win: 0.970000
-ref_v2_floor_sead_dr1_sam_kill_frac: 0.563900
+ref_v2_script_wvr_dr1_objective_completion: 0.318000
+ref_v2_floor_sead_dr1_win: 0.548000
+ref_v2_script_sead_dr1_win: 0.968000
+ref_v2_floor_sead_dr1_sam_kill_frac: 0.591568
 ref_v2_script_sead_dr1_sam_kill_frac: 0.978920
 ref_v2_floor_sead_dr1_exchange_ratio: 0.000000
 ref_v2_script_sead_dr1_exchange_ratio: 0.000000
-ref_v2_floor_sead_dr1_objective_completion: 0.590000
+ref_v2_floor_sead_dr1_objective_completion: 0.617000
 ref_v2_script_sead_dr1_objective_completion: 0.981000
 ref_v2_floor_cas_dr1_win: 0.000000
-ref_v2_script_cas_dr1_win: 0.956000
+ref_v2_script_cas_dr1_win: 0.940000
 ref_v2_floor_cas_dr1_armor_kill_frac: 0.333333
-ref_v2_script_cas_dr1_armor_kill_frac: 0.989333
+ref_v2_script_cas_dr1_armor_kill_frac: 0.987000
 ref_v2_floor_cas_dr1_exchange_ratio: 0.000000
 ref_v2_script_cas_dr1_exchange_ratio: 0.000000
 ref_v2_floor_cas_dr1_objective_completion: 0.333333
-ref_v2_script_cas_dr1_objective_completion: 0.989333
-ref_v2_floor_mixed_dr1_win: 0.130000
-ref_v2_script_mixed_dr1_win: 0.636000
-ref_v2_floor_mixed_dr1_sam_kill_frac: 0.513333
-ref_v2_script_mixed_dr1_sam_kill_frac: 0.860000
+ref_v2_script_cas_dr1_objective_completion: 0.987000
+ref_v2_floor_mixed_dr1_win: 0.108000
+ref_v2_script_mixed_dr1_win: 0.626000
+ref_v2_floor_mixed_dr1_sam_kill_frac: 0.466667
+ref_v2_script_mixed_dr1_sam_kill_frac: 0.853333
 ref_v2_floor_mixed_dr1_armor_kill_frac: 0.333333
-ref_v2_script_mixed_dr1_armor_kill_frac: 0.631818
-ref_v2_floor_mixed_dr1_exchange_ratio: 0.012766
-ref_v2_script_mixed_dr1_exchange_ratio: 0.560440
-ref_v2_floor_mixed_dr1_objective_completion: 0.197333
-ref_v2_script_mixed_dr1_objective_completion: 0.649000
+ref_v2_script_mixed_dr1_armor_kill_frac: 0.636364
+ref_v2_floor_mixed_dr1_exchange_ratio: 0.016064
+ref_v2_script_mixed_dr1_exchange_ratio: 0.500000
+ref_v2_floor_mixed_dr1_objective_completion: 0.190333
+ref_v2_script_mixed_dr1_objective_completion: 0.638000
 thr_1a_sead: 0.8114          # from win >= 0.78 on sead_dr1, v1 scale
 thr_1b_sead: 0.8644          # from win >= 0.83 on sead_dr1, v1 scale
-thr_1b_cas: 0.5230          # from win >= 0.5 on cas_dr1, v2 scale
-thr_1b_bvr: 0.7895          # from win >= 0.3 on bvr_dr0, v2 scale
+thr_1b_cas: 0.5319          # from win >= 0.5 on cas_dr1, v2 scale
+thr_1b_bvr: 0.8098          # from win >= 0.3 on bvr_dr0, v2 scale
 thr_1a_margin: 0.1059        # from a 0.10 win margin over rung 0
 thr_traffic_slack: 0.0254    # from a 0.02 win slack
