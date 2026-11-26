@@ -21,6 +21,7 @@ enum { VM_SUCCESS = 0, VM_SURVIVED, VM_CRASH_REASON, VM_GCAS, VM_SHOTS, VM_WASTE
 #define VIPER_DEP_BETA      (25.0f * 0.017453293f)
 #define VIPER_DEP_P         5.5f       /* rad/s */
 #define VIPER_NZ_LIMIT      9.0f       /* g */
+#define VIPER_NZ_SUSTAIN_S  0.5f       /* s: longer than this above the limit is an overload */
 
 /* Initialise (once) and reset. n_agents = RL-controlled blue jets (1..4); scenario = SCEN_*; curriculum 0..10.
  * Host buffers (set before init): observations [n_agents, VIPER_OBS_DIM], actions [n_agents, VIPER_ACT_BRANCHES], rewards,

@@ -121,6 +121,7 @@ void viper_fpec_reset(FpecState* f, const JetState* j) {
     f->l_prev = f->n_latch;
     f->v_prev = vh;
     f->nz_ceiling = 1.0f; f->nz_prev = vclampf(j->nz, 1.0f, F16_NZ_MAX); f->g_lim = 1.0f;
+    f->nz_meas = j->nz; f->p_meas = j->rb.omega.x;
     f->v_tgt = j->V; f->thr_i = 0.0f;
     f->gcas_age = 1000.0f; f->res_scale = 1.0f;
     f->cmd.tgt = VIPER_NONE_SLOT; f->cmd.ref = REF_OWN_VEL; f->cmd.daz = VIPER_DAZ_ZERO; f->cmd.del = VIPER_DEL_ZERO;
@@ -264,6 +265,14 @@ void viper_fpec_guidance(FpecState* f, const JetState* j, const ViperWorld* w, c
             g_lim *= 1.0f - 0.5f * k;
         }
     }
+    if (!j->wow && !gear_mode && !f->terminal) {                  /* overspeed: bring a dive up to level before the structural speed */
+        float k = vsmooth(FPEC_EAS_MAX - 25.0f, FPEC_EAS_MAX, viper_eas(j));
+        float h = sqrtf(d.x * d.x + d.y * d.y);
+        if (k > 0.0f && d.z > 0.0f && h > 1e-3f) {
+            Vec3 level = v3(d.x / h, d.y / h, 0.0f);
+            d = fnorm(v3add(v3scale(d, 1.0f - k), v3scale(level, k)), level);
+        }
+    }
     g_lim = fmaxf(g_lim, 0.8f);
     f->d_hat = d;
     f->g_lim = g_lim;
@@ -354,7 +363,7 @@ void viper_fpec_guidance(FpecState* f, const JetState* j, const ViperWorld* w, c
 
 /* ---------------------------------------------------------------- tracker */
 static void speed_control(FpecState* f, const JetState* j, ViperCmd* out, float dt, int terminal_laws) {
-    if (f->cmd.speed == SPD_MAXAB) { out->throttle = 1.0f; out->ab = 1.0f; f->ab_on = 1; f->brake_on = 0; return; }
+    if (f->cmd.speed == SPD_MAXAB && viper_eas(j) <= FPEC_EAS_MAX) { out->throttle = 1.0f; out->ab = 1.0f; f->ab_on = 1; f->brake_on = 0; return; }
     float ev = f->v_tgt - j->V;
     if (terminal_laws) {
         out->throttle = vclampf(0.35f + 0.06f * ev, 0.0f, 1.0f);
@@ -378,6 +387,10 @@ static void speed_control(FpecState* f, const JetState* j, ViperCmd* out, float 
     if (!f->brake_on && ev < -25.0f && u < 0.15f) f->brake_on = 1;
     if (f->brake_on && ev > -8.0f) f->brake_on = 0;
     out->speedbrake = f->brake_on ? 1.0f : 0.0f;
+    /* overspeed protection: past the structural speed the frozen FLCS pitch loop diverges, so power comes off and the brake out */
+    float eas = viper_eas(j);
+    if (eas > FPEC_EAS_MAX) { out->ab = 0.0f; f->ab_on = 0; out->throttle = vclampf(1.0f - (eas - FPEC_EAS_MAX) / 20.0f, 0.0f, 1.0f); }
+    if (eas > FPEC_EAS_MAX + 15.0f) out->speedbrake = 1.0f;
 }
 
 void viper_fpec_track(FpecState* f, const JetState* j, const ViperWorld* w, const Airfield* rw, ViperCmd* out, float dt) {
@@ -445,9 +458,14 @@ void viper_fpec_track(FpecState* f, const JetState* j, const ViperWorld* w, cons
     float groll = vsmooth(0.08f, 0.20f, fm / VIPER_G0);
     /* departure prevention: sustained full-rate rolls at low dynamic pressure or high AoA couple into the pitch and yaw axes
      * faster than the frozen FLCS can hold them, so the roll-rate authority is scheduled on EAS, AoA and sideslip */
-    float p_lim = FPEC_P_MAX * vclampf((viper_eas(j) - 60.0f) / (FPEC_ROLL_FULL_EAS - 60.0f), FPEC_ROLL_MIN_FRAC, 1.0f);
+    /* the schedule is steeper below about 200 m/s, where the airframe takes the faster roll; above it the same slope overshoots */
+    float eas_now = viper_eas(j);
+    float full_eas = FPEC_ROLL_LOW_FULL + (FPEC_ROLL_FULL_EAS - FPEC_ROLL_LOW_FULL) * vsmooth(FPEC_ROLL_BLEND_LO, FPEC_ROLL_BLEND_HI, eas_now);
+    float p_lim = FPEC_P_MAX * vclampf((eas_now - 60.0f) / (full_eas - 60.0f), FPEC_ROLL_MIN_FRAC, 1.0f);
     p_lim *= 1.0f - FPEC_ROLL_AOA_CUT * vsmooth(9.0f * FD2R, 18.0f * FD2R, fabsf(j->alpha));
     p_lim *= 1.0f - 0.8f * vsmooth(4.0f * FD2R, 10.0f * FD2R, fabsf(j->beta));
+    /* near 1 g the FLCS roll loop is at its most lively and overshoots a fast command: cap it there */
+    p_lim = fminf(p_lim, FPEC_P_LOWG + (FPEC_P_MAX - FPEC_P_LOWG) * vsmooth(2.0f, 4.0f, fm / VIPER_G0));
     /* lead compensation: the FLCS slews its roll command at 12 rad/s^2 behind actuator and airframe lags, so steer on the bank
      * error predicted FPEC_ROLL_LEAD seconds ahead (otherwise the loop limit-cycles) */
     float be_p = be;
@@ -471,6 +489,13 @@ void viper_fpec_track(FpecState* f, const JetState* j, const ViperWorld* w, cons
     f->p_cmd += vclampf(vclampf(pc, -p_lim, p_lim) - f->p_cmd, -FPEC_ROLL_SLEW * dt, FPEC_ROLL_SLEW * dt);
     out->roll = f->p_cmd;
     if (fabsf(pc) <= 0.052f) { out->roll = pc; f->p_cmd = pc; }
+    /* roll-rate guard: the FLCS can overshoot its roll command badly near 1 g, so oppose a measured excess directly */
+    float prate = (j->rb.omega.x - f->p_meas) / fmaxf(dt, 1e-3f);
+    f->p_meas = j->rb.omega.x;
+    f->p_rate += (prate - f->p_rate) * vclampf(dt / FPEC_P_RATE_TAU, 0.0f, 1.0f);
+    float p_pred = j->rb.omega.x + FPEC_P_LEAD * (f->p_rate * j->rb.omega.x > 0.0f ? f->p_rate : 0.0f);   /* only while it is building */
+    float pex = fabsf(p_pred) - FPEC_P_SOFT;
+    if (pex > 0.0f) out->roll = vclampf(out->roll - copysignf(FPEC_P_KD * pex, j->rb.omega.x), -FPEC_P_MAX, FPEC_P_MAX);
 
     /* thrust carries part of the path-normal force at high AoA; the FLCS regulates the aerodynamic load factor only */
     float tz = j->thrust * sinf(vclampf(j->alpha, -0.5f, 0.5f)) / (j->mass * VIPER_G0);
@@ -494,13 +519,25 @@ void viper_fpec_track(FpecState* f, const JetState* j, const ViperWorld* w, cons
         float onset = FPEC_NZ_ONSET + (FPEC_NZ_ONSET_HI - FPEC_NZ_ONSET) * vsmooth(FPEC_ONSET_EAS_LO, FPEC_ONSET_EAS_HI, viper_eas(j));
         nz = fminf(nz, fmaxf(fmaxf(f->nz_prev, 0.0f) + onset * dt, FPEC_ONSET_FREE_G));
         if (f->cool_t > 0.0f) nz = fminf(nz, fmaxf(1.0f, FPEC_COOL_FRAC * viper_g_avail(j, w)));
-        /* measured-load limiter: integrate the excess over the soft limit into a reduction of the command ceiling */
-        float over = j->nz - FPEC_NZ_SOFT;
-        f->nz_trim = vclampf(f->nz_trim + FPEC_NZ_TRIM_KI * (over > 0.0f ? over : 0.25f * over) * dt, 0.0f, FPEC_NZ_TRIM_MAX);
-        if (f->nz_trim > 0.0f || over > 0.0f) nz = fminf(nz, F16_NZ_MAX - 0.45f - f->nz_trim - FPEC_NZ_TRIM_KP * fmaxf(over, 0.0f));
     }
     f->cool_t = fmaxf(f->cool_t - dt, 0.0f);
     f->nz_prev = nz;
+    /* load governor: act on the predicted measured load factor, whatever the size of the command */
+    float rate = (j->nz - f->nz_meas) / fmaxf(dt, 1e-3f);
+    f->nz_meas = j->nz;
+    f->nz_rate += (rate - f->nz_rate) * vclampf(dt / 0.05f, 0.0f, 1.0f);
+    float over = j->nz + FPEC_NZ_LEAD * fmaxf(f->nz_rate, 0.0f) - FPEC_NZ_SOFT;
+    f->nz_trim = vclampf(f->nz_trim + (over > 0.0f ? FPEC_NZ_TRIM_KI * over : -FPEC_NZ_TRIM_REL) * dt, 0.0f, FPEC_NZ_TRIM_MAX);
+    if (!f->push && (f->nz_trim > 0.0f || over > 0.0f))
+        nz = fmaxf(fminf(nz, F16_NZ_MAX - 0.45f) - f->nz_trim - FPEC_NZ_TRIM_KP * fmaxf(over, 0.0f), FPEC_PULL_MIN_NZ);
+    /* pitch damper: a pitch rate far from the steady value for the present load is the start of the FLCS limit cycle */
+    float nz_level = -qrot(j->rb.q, v3(0.0f, 0.0f, -1.0f)).z;
+    float dq = j->rb.omega.y - VIPER_G0 * (j->nz - nz_level) / fmaxf(j->V, 80.0f);
+    if (fabsf(dq) > FPEC_Q_DEAD) nz -= FPEC_Q_KD * (dq - copysignf(FPEC_Q_DEAD, dq));
+    /* angle-of-attack guard */
+    float adeg = j->alpha / FD2R;
+    if (adeg > FPEC_AOA_HI) nz = fminf(nz, fmaxf(j->nz - FPEC_AOA_K * (adeg - FPEC_AOA_HI), 0.0f));
+    if (!f->push && adeg < FPEC_AOA_LO) nz = fmaxf(nz, 1.0f);
     f->nz_ceiling = nz;
     nz += f->res_pitch * f->res_scale * FPEC_RES_MAX;
     f->limiter_active = (uint8_t)(j->alpha > 17.0f * FD2R || nz > j->flcs_nz_hi + 0.05f);

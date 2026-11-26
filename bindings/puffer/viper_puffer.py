@@ -37,7 +37,8 @@ class ViperVecEnv:
         if isinstance(scenario, str):
             scenario = SCENARIOS[scenario]
         if num_threads is None:
-            num_threads = min(os.cpu_count() or 1, max(1, self.num_envs // 4))
+            # two logical processors stay free for the caller's process: filling every one halves throughput on Windows
+            num_threads = min(max(1, (os.cpu_count() or 1) - 2), max(1, self.num_envs // 4))
         n = self.total_agents
         self.observations = np.zeros((n, OBS_DIM), dtype=np.float32)
         self.masks = np.zeros((n, MASK_DIM), dtype=np.uint8)

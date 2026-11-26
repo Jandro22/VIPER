@@ -7,8 +7,8 @@ from setuptools import setup, Extension
 root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 core_src = sorted(glob.glob(os.path.join(root, "core", "src", "*.c")))
 if sys.platform == "win32":
-    cargs = ["/O2", "/arch:AVX2", "/fp:precise", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS"]
-    largs = []
+    cargs = ["/O2", "/GL", "/arch:AVX2", "/fp:precise", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS"]   # /GL: cross-module inlining
+    largs = ["/LTCG"]
 else:
     cargs = ["-O3", "-march=native", "-funroll-loops", "-fno-math-errno", "-std=c11"]
     largs = ["-lm", "-lpthread"]

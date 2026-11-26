@@ -28,7 +28,9 @@ typedef HANDLE thr_t_;
 #define CND_BCAST(c) WakeAllConditionVariable(c)
 #define CND_SIGNAL(c) WakeConditionVariable(c)
 #define CND_DESTROY(c) ((void)0)
+#define ATOMIC_ADD(p, v) ((int)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
 #else
+#define ATOMIC_ADD(p, v) __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
 #include <pthread.h>
 typedef pthread_mutex_t mtx_t_;
 typedef pthread_cond_t cnd_t_;
@@ -53,15 +55,35 @@ typedef struct {
     ViperAcmi acmi; int acmi_env; uint32_t acmi_last;
 } Vec;
 
+typedef struct { int next, end; char pad[56]; } HomeBlock;     /* one cache line each */
+typedef struct { Pool* pl; int id; } PoolArg;
+
 struct Pool {
     Vec* v;
     mtx_t_ m; cnd_t_ work, done;
-    int n_threads, generation, active, start, count, quit, next;
+    int n_threads, generation, active, quit;
     thr_t_* th;
+    PoolArg* args;
+    HomeBlock* home;
 };
 
 static void step_range_serial(Vec* v, int start, int count) {
     for (int i = start; i < start + count; i++) viper_env_step(&v->envs[i]);
+}
+
+/* Work distribution over [start, start+count): every thread has a home block of envs, stepped by the same thread each time
+ * (an env is large, so keeping it in one core's cache matters more than perfect balance), claimed in chunks with one atomic
+ * add so no lock is held while stepping; a thread that finishes early takes chunks from the other blocks. */
+static void pool_work(Pool* pl, int id) {
+    const int slots = pl->n_threads + 1;
+    for (int s = 0; s < slots; s++) {
+        HomeBlock* h = &pl->home[(id + s) % slots];
+        for (;;) {
+            const int lo = ATOMIC_ADD(&h->next, 4);
+            if (lo >= h->end) break;
+            step_range_serial(pl->v, lo, (lo + 4 > h->end ? h->end : lo + 4) - lo);
+        }
+    }
 }
 
 #ifdef _WIN32
@@ -70,7 +92,8 @@ static DWORD WINAPI pool_main(LPVOID p)
 static void* pool_main(void* p)
 #endif
 {
-    Pool* pl = (Pool*)p;
+    PoolArg* arg = (PoolArg*)p;
+    Pool* pl = arg->pl;
     int seen = 0;
     for (;;) {
         MTX_LOCK(&pl->m);
@@ -78,16 +101,7 @@ static void* pool_main(void* p)
         if (pl->quit) { MTX_UNLOCK(&pl->m); break; }
         seen = pl->generation;
         MTX_UNLOCK(&pl->m);
-        /* dynamic chunked work distribution over [start, start+count) */
-        const int chunk = 4;
-        for (;;) {
-            MTX_LOCK(&pl->m);
-            int lo = pl->next; pl->next += chunk;
-            MTX_UNLOCK(&pl->m);
-            if (lo >= pl->start + pl->count) break;
-            int hi = lo + chunk; if (hi > pl->start + pl->count) hi = pl->start + pl->count;
-            step_range_serial(pl->v, lo, hi - lo);
-        }
+        pool_work(pl, arg->id);
         MTX_LOCK(&pl->m);
         if (--pl->active == 0) CND_SIGNAL(&pl->done);
         MTX_UNLOCK(&pl->m);
@@ -104,11 +118,14 @@ static Pool* pool_create(Vec* v, int n) {
     pl->v = v; pl->n_threads = n;
     MTX_INIT(&pl->m); CND_INIT(&pl->work); CND_INIT(&pl->done);
     pl->th = (thr_t_*)calloc((size_t)n, sizeof(thr_t_));
+    pl->args = (PoolArg*)calloc((size_t)n, sizeof(PoolArg));
+    pl->home = (HomeBlock*)calloc((size_t)n + 1, sizeof(HomeBlock));
     for (int i = 0; i < n; i++) {
+        pl->args[i].pl = pl; pl->args[i].id = i;
 #ifdef _WIN32
-        pl->th[i] = CreateThread(0, 0, pool_main, pl, 0, 0);
+        pl->th[i] = CreateThread(0, 0, pool_main, &pl->args[i], 0, 0);
 #else
-        pthread_create(&pl->th[i], 0, pool_main, pl);
+        pthread_create(&pl->th[i], 0, pool_main, &pl->args[i]);
 #endif
     }
     return pl;
@@ -116,9 +133,17 @@ static Pool* pool_create(Vec* v, int n) {
 
 static void pool_run(Pool* pl, int start, int count) {
     MTX_LOCK(&pl->m);
-    pl->start = start; pl->count = count; pl->next = start; pl->active = pl->n_threads;
+    const int slots = pl->n_threads + 1;
+    for (int q = 0; q < slots; q++) {
+        pl->home[q].next = start + (int)((long long)count * q / slots);
+        pl->home[q].end = start + (int)((long long)count * (q + 1) / slots);
+    }
+    pl->active = pl->n_threads;
     pl->generation++;
     CND_BCAST(&pl->work);
+    MTX_UNLOCK(&pl->m);
+    pool_work(pl, pl->n_threads);                     /* the caller works too instead of only waiting */
+    MTX_LOCK(&pl->m);
     while (pl->active > 0) CND_WAIT(&pl->done, &pl->m);
     MTX_UNLOCK(&pl->m);
 }
@@ -133,7 +158,7 @@ static void pool_destroy(Pool* pl) {
         pthread_join(pl->th[i], 0);
 #endif
     }
-    free(pl->th); MTX_DESTROY(&pl->m); CND_DESTROY(&pl->work); CND_DESTROY(&pl->done); free(pl);
+    free(pl->th); free(pl->args); free(pl->home); MTX_DESTROY(&pl->m); CND_DESTROY(&pl->work); CND_DESTROY(&pl->done); free(pl);
 }
 
 /* ---------------------------------------------------------------- Python API */
@@ -203,7 +228,7 @@ static PyObject* py_create(PyObject* self, PyObject* args) {
         viper_env_init(e, seed * 2654435761u + (unsigned)i * 40503u + 1u, n_agents, scenario, curriculum);   /* staggers tick */
         viper_env_write_obs(e);
     }
-    if (n_threads > 1) v->pool = pool_create(v, n_threads);
+    if (n_threads > 1) v->pool = pool_create(v, n_threads - 1);   /* the calling thread is the n-th worker */
     return PyCapsule_New(v, "viper.vec", capsule_destructor);
 }
 

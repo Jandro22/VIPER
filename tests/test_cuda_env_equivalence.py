@@ -84,6 +84,10 @@ def run(scn, level=2, seed=11):
                 mask_bad += int((gpu.mask.cpu().numpy()[live] != cpu.masks[live]).sum())
             if first_o is None and mo > 3e-2:
                 first_o = s
+                if os.environ.get("DIAG"):
+                    d = np.abs(gpu.obs_full.cpu().numpy() - cpu.observations) * live[:, None]
+                    i, k = np.unravel_index(d.argmax(), d.shape)
+                    print(f"    decision {s}: env {i} obs[{k}] gpu {gpu.obs_full[i, k].item():.5f} cpu {cpu.observations[i, k]:.5f}")
         live &= ~ended
     cpu.close()
     return worst_s, worst_o, worst_r, mask_bad, n_cmp, first_o

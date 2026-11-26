@@ -587,6 +587,7 @@ void viper_env_reset(ViperEnv* e) {
     e->m_sam_time = 0.0f; e->m_ccip_err_sum = 0.0f; e->m_min_agl = 1e9f; e->m_first_shot_s = -1.0f;
     e->m_harm_shots = e->m_dep_mask = 0; e->m_nz_hold = 0.0f; e->m_nz_peak = 0.0f;
     memset(e->m_nz_run, 0, sizeof(e->m_nz_run));
+    memset(e->m_dep_info, 0, sizeof(e->m_dep_info)); memset(e->m_ovl_info, 0, sizeof(e->m_ovl_info));
     for (int i = e->n_agents; i < e->n_jets; i++) {          /* exploiter / opponent profiles */
         AgentState* a = &e->agent[i];
         if (e->jets[i].team != 1) continue;
@@ -716,6 +717,14 @@ void viper_env_tick_begin(ViperEnv* e) {
     }
 }
 
+/* diagnostics: the state at the first departure / overload of an episode (ViperEnv.m_dep_info / m_ovl_info) */
+static void record_excursion(const ViperEnv* e, int i, int k, int cause, float* out) {
+    const JetState* j = &e->jets[i];
+    out[0] = e->time_s + (float)k * VIPER_PHYS_DT + 0.001f; out[1] = (float)i; out[2] = (float)cause; out[3] = j->alpha * 57.29578f;
+    out[4] = j->beta * 57.29578f; out[5] = j->rb.omega.x; out[6] = viper_eas(j); out[7] = j->nz; out[8] = e->fpec[i].nz_ceiling;
+    out[9] = j->rb.omega.y; out[10] = j->health; out[11] = (float)e->fpec[i].push;
+}
+
 /* physics tick k (0..9) of the current FCC tick */
 void viper_env_substep(ViperEnv* e, int k) {
     for (int i = 0; i < e->n_jets; i++) {
@@ -727,10 +736,13 @@ void viper_env_substep(ViperEnv* e, int k) {
         viper_jet_step(j, &cmd, &e->world, VIPER_PHYS_DT);
         viper_fcc_substep(e, i, VIPER_PHYS_DT);
         if (j->alive && !j->wow) {
-            if (j->alpha > VIPER_DEP_ALPHA_HI || j->alpha < VIPER_DEP_ALPHA_LO || fabsf(j->beta) > VIPER_DEP_BETA ||
-                fabsf(j->rb.omega.x) > VIPER_DEP_P) e->m_dep_mask |= (uint16_t)(1u << i);
+            int cause = (j->alpha > VIPER_DEP_ALPHA_HI) | ((j->alpha < VIPER_DEP_ALPHA_LO) << 1) | ((fabsf(j->beta) > VIPER_DEP_BETA) << 2) |
+                        ((fabsf(j->rb.omega.x) > VIPER_DEP_P) << 3);
+            if (cause && !e->m_dep_mask) record_excursion(e, i, k, cause, e->m_dep_info);
+            if (cause) e->m_dep_mask |= (uint16_t)(1u << i);
             if (j->nz > VIPER_NZ_LIMIT) { e->m_nz_run[i] += VIPER_PHYS_DT; if (e->m_nz_run[i] > e->m_nz_hold) e->m_nz_hold = e->m_nz_run[i]; }
             else e->m_nz_run[i] = 0.0f;
+            if (e->m_nz_run[i] > VIPER_NZ_SUSTAIN_S && e->m_ovl_info[0] == 0.0f) record_excursion(e, i, k, 0, e->m_ovl_info);
             if (j->nz > e->m_nz_peak) e->m_nz_peak = j->nz;
         }
     }
@@ -938,6 +950,8 @@ void viper_env_step(ViperEnv* e) {
             m[VM_ARMOR_KILLS] = (float)(e->armor_total - armor_alive); m[VM_ARMOR_TOTAL] = e->armor_total;
             m[VM_RED_SHOT] = (float)red_shot; m[VM_BLUE_LOST] = (float)blue_lost; m[VM_HARM_SHOTS] = e->m_harm_shots;
             m[VM_DEPART] = e->m_dep_mask != 0; m[VM_NZ_HOLD] = e->m_nz_hold; m[VM_NZ_PEAK] = e->m_nz_peak;
+            memcpy(e->last_dep_info, e->m_dep_info, sizeof(e->last_dep_info));
+            memcpy(e->last_ovl_info, e->m_ovl_info, sizeof(e->last_ovl_info));
         }
         e->log.n_episodes++;
         e->log.last_crash = e->jets[0].crash_reason; e->log.last_mode = e->agent[0].intent.mode;

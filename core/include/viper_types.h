@@ -246,6 +246,8 @@ typedef struct {
     uint8_t gcas_active, limiter_active, energy_protect, floor_active, fallback, cue_invalid, terminal, gear_cmd, has_cmd;
     float nz_prev, cool_t;             /* last Nz command (onset limit); time left under the post-excursion Nz cap */
     float nz_trim;                     /* command reduction held while the measured load factor is at the limit */
+    float nz_meas, nz_rate;            /* measured load factor at the last tick and its filtered rate */
+    float p_meas, p_rate;              /* the same for the body roll rate */
 } FpecState;
 
 typedef struct {
@@ -369,6 +371,10 @@ typedef struct ViperEnv {
     float    m_sam_time, m_ccip_err_sum, m_min_agl, m_first_shot_s;
     uint16_t m_harm_shots, m_dep_mask;             /* HARMs fired by agent 0; bit per jet that departed */
     float    m_nz_run[VIPER_MAX_JETS], m_nz_hold, m_nz_peak;   /* current / longest continuous time above the load limit, peak */
+    float    last_dep_info[12], last_ovl_info[12]; /* the two records below, for the last finished episode */
+    float    m_dep_info[12], m_ovl_info[12];       /* state at the first departure / overload of the episode (diagnostics):
+                                                      time, jet, cause bits, alpha deg, beta deg, p, EAS, nz, FPEC Nz command, q,
+                                                      health, push */
     float    last_metrics[32];                     /* metrics of the last finished episode (see viper_env_metrics) */
 } ViperEnv;
 

@@ -6,8 +6,9 @@
  *   departure : any airborne jet beyond alpha 30 / -16 deg, |beta| 25 deg or |p| 5.5 rad/s
  *   overload  : any jet above 9.0 g for more than 0.5 s without a break
  * Criterion, per scenario: the one-sided 95 % Clopper-Pearson upper bound of each rate is at most RATE_LIMIT, on at least
- * MIN_EPISODES episodes.  Mid-air collisions are reported, not gated.
- * usage: test_a2a_smoke [episodes per scenario = 1000] [seed base = 880000]   (build with /openmp) */
+ * MIN_EPISODES episodes.  Mid-air collisions are reported, not gated.  The gate run uses GATE_EPISODES: at a true rate near
+ * 0.7 % a 1000-episode sample cannot resolve the 1 % bound.
+ * usage: test_a2a_smoke [episodes per scenario = 8000] [seed base = 880000]   (build with /openmp) */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,9 +21,16 @@
 
 #define RATE_LIMIT    0.01     /* 1 % of episodes */
 #define MIN_EPISODES  1000
+#define GATE_EPISODES 8000
 #define OVERLOAD_S    0.5f
 
-typedef struct { int win, to, terr, mid, dep, ovl, crank, notch, yoyo, shots; float nz_peak; } Res;
+typedef struct { int win, to, terr, mid, dep, ovl, crank, notch, yoyo, shots; float nz_peak; float dinfo[12], oinfo[12]; uint32_t seed; } Res;
+
+/* A2ATRACE=1: one line per departed / overloaded episode with the state at the first excursion (taken before the reset) */
+static void trace_line(const char* what, int k, const float* x) {
+    printf("  %s ep %d t %.2f jet %.0f cause %.0f alpha %.1f beta %.1f p %.2f eas %.0f nz %.2f cmd %.2f q %.2f hp %.2f push %.0f\n",
+           what, k, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11]);
+}
 
 static void run(ViperEnv* e, int sc, int k, uint32_t seed0, Res* r) {
     float obs[VIPER_OBS_DIM], rew[1]; unsigned char mask[VIPER_MASK_DIM], term[1], trunc[1]; int32_t act[VIPER_ACT_BRANCHES];
@@ -42,6 +50,7 @@ static void run(ViperEnv* e, int sc, int k, uint32_t seed0, Res* r) {
         viper_env_step(e);
         if (term[0] || trunc[0]) break;
     }
+    memcpy(r->dinfo, e->last_dep_info, sizeof(r->dinfo)); memcpy(r->oinfo, e->last_ovl_info, sizeof(r->oinfo));
     const float* m = e->last_metrics;
     r->win = e->last_episode_success; r->to = trunc[0]; r->shots = (int)m[VM_SHOTS];
     r->dep = m[VM_DEPART] > 0.5f; r->ovl = m[VM_NZ_HOLD] > OVERLOAD_S; r->nz_peak = m[VM_NZ_PEAK];
@@ -63,7 +72,7 @@ static double upper95(int k, int n) {
 }
 
 int main(int argc, char** argv) {
-    int n = argc > 1 ? atoi(argv[1]) : MIN_EPISODES, fail = 0;
+    int n = argc > 1 ? atoi(argv[1]) : GATE_EPISODES, fail = 0;
     uint32_t seed0 = argc > 2 ? (uint32_t)atoi(argv[2]) : 880000u;
     if (!viper_dlz_load("core/data/dlz_lut.bin")) { printf("DLZ table missing\n"); return 1; }
     viper_terrain_pool_init();
@@ -84,6 +93,11 @@ int main(int argc, char** argv) {
             t.win += r->win; t.to += r->to; t.terr += r->terr; t.mid += r->mid; t.dep += r->dep; t.ovl += r->ovl;
             t.crank += r->crank; t.notch += r->notch; t.yoyo += r->yoyo; t.shots += r->shots; if (r->nz_peak > t.nz_peak) t.nz_peak = r->nz_peak;
         }
+        if (getenv("A2ATRACE"))
+            for (int k = 0; k < n; k++) {
+                if (res[k].dep) trace_line("DEP", k, res[k].dinfo);
+                if (res[k].ovl) trace_line("OVL", k, res[k].oinfo);
+            }
         double ud = upper95(t.dep, n), uo = upper95(t.ovl, n);
         int use = t.notch > n / 4 && t.terr <= n / 50 && t.shots > n / 4 && (sc == SCEN_BVR ? t.crank > n / 8 : t.yoyo > n / 8);
         const char* nm = sc == SCEN_BVR ? "BVR" : "WVR";

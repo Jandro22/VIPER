@@ -102,7 +102,7 @@ static void wilson(int k, int n, float* lo, float* hi) {
 }
 
 int main(int argc, char** argv) {
-    int n = 500, scen_sel = -1, gate = 0, ndr = 0; float drs[8]; uint32_t seed0 = 100003u;
+    int n = 0, scen_sel = -1, gate = 0, ndr = 0; float drs[8]; uint32_t seed0 = 100003u;
     Opt o; o.policy = 0; o.hz = 5; o.frame = FRAME_HORIZON_BLEND; o.trace = 0; o.wind = o.mass = o.terrain = -1.0f; o.level = -1;
     int trace_ep = -1, fails_n = 0;
     for (int i = 1; i < argc; i++) {
@@ -122,6 +122,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "-fails")) fails_n = atoi(argv[++i]);
     }
     if (!ndr) { drs[0] = 0.0f; drs[1] = 1.0f; ndr = 2; }
+    if (n <= 0) n = gate ? 2000 : 500;             /* the gate needs the resolution (train/prereg.yaml s2_mission_gate_episodes) */
     if (!viper_dlz_load("core/data/dlz_lut.bin") && !viper_dlz_load("../core/data/dlz_lut.bin")) { fprintf(stderr, "DLZ table core/data/dlz_lut.bin not found: run tools/build_dlz.ps1\n"); return 2; }
     viper_terrain_pool_init();
     int fail = 0;

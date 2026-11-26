@@ -76,25 +76,26 @@ static int gate_a(void) {
     static const int daz[8] = { 6, 11, 1, 6, 6, 12, 6, 9 };
     static const int del[8] = { 5, 5, 5, 10, 0, 7, 8, 1 };
     long cases = 0, departures = 0, stalls = 0, crashes = 0, nan = 0;
-    static long by_s[6][2], by_h[4][2], by_b[6][2], by_a[3][2], by_g[5][2], by_m[8][2];
     float max_alpha = -90, min_alpha = 90, max_beta = 0, max_nz = -9, min_nz = 9, max_p = 0;
     int base = getenv("BASE") ? atoi(getenv("BASE")) : 0;
     /* load-factor record: cases that exceed the limit at all, cases that hold it too long, the longest hold, and the state at the peak */
     long over_cases = 0, held_cases = 0; float worst_hold = 0.0f, pk_cmd = 0, pk_nzc = 0, pk_alpha = 0, pk_t = 0, pk_eas = 0, peak_cmd_all = -9.0f;
     float peak_nz = -9.0f;
-    for (int frame = 0; frame < 2; frame++)
-    for (int si = 0; si < 6; si++) for (int hi = 0; hi < 4; hi++) for (int bi = 0; bi < 6; bi++) for (int ai = 0; ai < 3; ai++)
-    for (int g = 0; g < VIPER_N_GFRAC; g++) for (int m = 0; m < 8; m++) {
+    const int total = 2 * 6 * 4 * 6 * 3 * VIPER_N_GFRAC * 8;
+    const int list = getenv("LIST") != 0;
+    int idx;
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (idx = 0; idx < total; idx++) {                               /* one case of frame x speed x alt x bank x AoA x g x command */
+        int r_ = idx; int m = r_ % 8; r_ /= 8; int g = r_ % VIPER_N_GFRAC; r_ /= VIPER_N_GFRAC; int ai = r_ % 3; r_ /= 3;
+        int bi = r_ % 6; r_ /= 6; int hi = r_ % 4; r_ /= 4; int si = r_ % 6; int frame = r_ / 6;
         float V = eas_to_tas(spd[si], alt[hi]);
         if (V > 520.0f) continue;
         JetState j; FpecState f; spawn(&j, alt[hi], V, bank[bi] * D2R, dalpha[ai] * D2R);
         if (j.alpha > 24.0f * D2R || j.nz > F16_NZ_MAX || j.nz < F16_NZ_MIN) continue;   /* initial condition outside the flight envelope */
         viper_fpec_reset(&f, &j);
-        cases++;
-        int tr = 0;
-        if (getenv("ONE")) { int a0, a1, a2, a3, a4, a5, a6; sscanf(getenv("ONE"), "%d,%d,%d,%d,%d,%d,%d", &a0, &a1, &a2, &a3, &a4, &a5, &a6);
-            if (!((int)spd[si] == a0 && (int)alt[hi] == a1 && (int)bank[bi] == a2 && (int)dalpha[ai] == a3 && g == a4 && m == a5 && frame == a6)) continue; tr = 1; }
-        int dep = 0, stall_t = 0, over_t = 0, over_max = 0, over_any = 0;
+        int dep = 0, stall_t = 0, over_t = 0, over_max = 0, over_any = 0, stalled = 0;
+        float l_amax = -90, l_amin = 90, l_beta = 0, l_nzmax = -9, l_nzmin = 9, l_p = 0, l_cmd = -9.0f;
+        float l_pk = -9.0f, l_pkcmd = 0, l_pknzc = 0, l_pkalpha = 0, l_pkt = 0, l_pkeas = 0;
         FpecCmd cm = mk_cmd(REF_OWN_VEL, daz[m], del[m], g, 1 + (m % 5), 1);
         for (int k = 0; k < 800 && !j.crashed; k++) {
             if (k % 20 == 0) {                                     /* 5 Hz brain; the command pattern alternates mid-run */
@@ -102,7 +103,6 @@ static int gate_a(void) {
                 if (k >= 400) { c2.daz = (uint8_t)daz[(m + 3) % 8]; c2.del = (uint8_t)del[(m + 3) % 8]; }
                 viper_fpec_command(&f, &j, &c2, frame);
             }
-            if (tr && k % 25 == 0) { printf("    t %4.2f V %5.1f agl %5.0f nz %5.2f cmd %5.2f gl %4.1f be %6.1f push %d ep %d fl %d gcas %d alpha %5.1f gam %5.1f roll %6.1f d %.2f %.2f %.2f", k * 0.01f, j.V, j.agl, j.nz, f.nz_ceiling, f.g_lim, f.bank_err * R2D, f.push, f.energy_protect, f.floor_active, f.gcas_active, j.alpha * R2D, asinf(vclampf(-j.rb.vel.z / j.V, -1, 1)) * R2D, j.roll * R2D, f.d_hat.x, f.d_hat.y, -f.d_hat.z); puts(""); }
             if (base == 0) fpec_tick(&j, &f, 0, frame, k);
             else {                                                  /* attribution control: raw stick from the same initial condition */
                 ViperCmd rc; viper_cmd_neutral(&rc); rc.throttle = 1.0f; rc.ab = 1.0f;
@@ -113,46 +113,31 @@ static int gate_a(void) {
             float a = j.alpha * R2D, b = fabsf(j.beta) * R2D;
             /* the load factor is judged from the first tick; the departure checks below skip the first 0.2 s */
             if (j.nz > NZ_LIMIT) { over_any = 1; if (++over_t > over_max) over_max = over_t; } else over_t = 0;
-            if (base == 0 && f.nz_ceiling > peak_cmd_all) peak_cmd_all = f.nz_ceiling;
-            if (j.nz > peak_nz) { peak_nz = j.nz; pk_cmd = base == 0 ? f.nz_ceiling : 9.0f; pk_nzc = j.flcs_nzc; pk_alpha = a; pk_t = k * VIPER_PHYS_DT; pk_eas = viper_eas(&j); }
-            static char hist[80][220]; static int traced = 0, skip = 0;
-            if (getenv("FIRSTDEP") && !traced && k % 10 == 0)
-                sprintf(hist[(k / 10) % 80], "    t %4.2f V %5.1f EAS %5.1f alpha %6.1f beta %5.1f p %5.0f nz %5.2f nzcmd %5.2f gl %4.1f be %6.1f push %d ep %d fl %d gam %5.1f roll %6.1f stick %.2f %.2f", k * 0.01f, j.V, viper_eas(&j), a, j.beta * R2D, j.rb.omega.x * R2D, j.nz, f.nz_ceiling, f.g_lim, f.bank_err * R2D, f.push, f.energy_protect, f.floor_active, asinf(vclampf(-j.rb.vel.z / j.V, -1, 1)) * R2D, j.roll * R2D, j.flcs_nzc, j.flcs_pc * R2D);
-            if (k > 20 && getenv("FIRSTDEP") && !traced && (a > 30.0f || a < -16.0f || b > 25.0f || fabsf(j.rb.omega.x) > 5.5f)) {
-                if (si == (getenv("SI") ? atoi(getenv("SI")) : si) && skip++ >= atoi(getenv("FIRSTDEP"))) {
-                    traced = 1; printf("  [a %.1f b %.1f p %.0f nz %.1f] departure: spd %.0f alt %.0f bank %.0f dalpha %.0f g %d cmd %d frame %d at t=%.2f\n", spd[si], alt[hi], bank[bi], dalpha[ai], g, m, frame, k * 0.01f);
-                    for (int q = (k / 10 > 40 ? k / 10 - 40 : 0); q <= k / 10; q++) puts(hist[q % 80]);
-                } else k = 800;
-            }
-            if (k > 20 && k < 800) {
-                if (a > max_alpha) max_alpha = a; if (a < min_alpha) min_alpha = a;
-                if (b > max_beta) max_beta = b; if (j.nz > max_nz) max_nz = j.nz; if (j.nz < min_nz) min_nz = j.nz;
-                if (fabsf(j.rb.omega.x) > max_p) max_p = fabsf(j.rb.omega.x);
+            if (base == 0 && f.nz_ceiling > l_cmd) l_cmd = f.nz_ceiling;
+            if (j.nz > l_pk) { l_pk = j.nz; l_pkcmd = base == 0 ? f.nz_ceiling : 9.0f; l_pknzc = j.flcs_nzc; l_pkalpha = a; l_pkt = k * VIPER_PHYS_DT; l_pkeas = viper_eas(&j); }
+            if (k > 20) {
+                if (a > l_amax) l_amax = a; if (a < l_amin) l_amin = a;
+                if (b > l_beta) l_beta = b; if (j.nz > l_nzmax) l_nzmax = j.nz; if (j.nz < l_nzmin) l_nzmin = j.nz;
+                if (fabsf(j.rb.omega.x) > l_p) l_p = fabsf(j.rb.omega.x);
                 if (a > 30.0f || a < -16.0f || b > 25.0f || fabsf(j.rb.omega.x) > 5.5f) dep = 1;
                 if (a > 26.5f || j.V < 55.0f) stall_t++; else stall_t = 0;
-                if (stall_t > 50) { stalls++; break; }
+                if (stall_t > 50) { stalled = 1; break; }
             }
         }
-        departures += dep;
-        over_cases += over_any;
-        float hold = over_max * VIPER_PHYS_DT;
-        if (hold > worst_hold) worst_hold = hold;
-        if (hold > NZ_SUSTAIN_S) held_cases++;
-        if (getenv("DIAG")) {
-            int bad = dep || stall_t > 50 || j.crashed;
-            by_s[si][0]++; by_s[si][1] += bad; by_h[hi][0]++; by_h[hi][1] += bad; by_b[bi][0]++; by_b[bi][1] += bad;
-            by_a[ai][0]++; by_a[ai][1] += bad; by_g[g][0]++; by_g[g][1] += bad; by_m[m][0]++; by_m[m][1] += bad;
+        #pragma omp critical
+        {
+            cases++; departures += dep; stalls += stalled; over_cases += over_any;
+            float hold = over_max * VIPER_PHYS_DT;
+            if (hold > worst_hold) worst_hold = hold;
+            if (hold > NZ_SUSTAIN_S) held_cases++;
+            if (j.crashed) { if (j.crash_reason == CRASH_NAN) nan++; else crashes++; }
+            if (l_amax > max_alpha) max_alpha = l_amax; if (l_amin < min_alpha) min_alpha = l_amin;
+            if (l_beta > max_beta) max_beta = l_beta; if (l_nzmax > max_nz) max_nz = l_nzmax; if (l_nzmin < min_nz) min_nz = l_nzmin;
+            if (l_p > max_p) max_p = l_p; if (l_cmd > peak_cmd_all) peak_cmd_all = l_cmd;
+            if (l_pk > peak_nz) { peak_nz = l_pk; pk_cmd = l_pkcmd; pk_nzc = l_pknzc; pk_alpha = l_pkalpha; pk_t = l_pkt; pk_eas = l_pkeas; }
+            if (list && (dep || stalled || j.crashed))
+                printf("  %s spd %.0f alt %.0f bank %.0f dalpha %.0f g %d cmd %d frame %d\n", j.crashed ? "CRASH" : (stalled ? "STALL" : "DEP  "), spd[si], alt[hi], bank[bi], dalpha[ai], g, m, frame);
         }
-        if (j.crashed) { if (j.crash_reason == CRASH_NAN) nan++; else crashes++; }
-        if (getenv("LIST") && (dep || stall_t > 50 || j.crashed)) {
-            static int listed[3];
-            int kind = j.crashed ? 0 : (stall_t > 50 ? 1 : 2);
-            if (listed[kind]++ % 20 == 0) { printf("  %s spd %.0f alt %.0f bank %.0f dalpha %.0f g %d cmd %d frame %d", kind == 0 ? "CRASH" : (kind == 1 ? "STALL" : "DEP  "), spd[si], alt[hi], bank[bi], dalpha[ai], g, m, frame); puts(""); }
-        }
-    }
-    if (getenv("DIAG")) {
-#define DUMP(nm, arr, n) printf("  by %-6s", nm); for (int i = 0; i < n; i++) printf(" %ld/%ld", arr[i][1], arr[i][0]); puts("")
-        DUMP("speed", by_s, 6); DUMP("alt", by_h, 4); DUMP("bank", by_b, 6); DUMP("alpha", by_a, 3); DUMP("gfrac", by_g, 5); DUMP("cmd", by_m, 8);
     }
     printf("  cases=%ld departures=%ld stalls=%ld NaN=%ld terrain_impacts=%ld\n", cases, departures, stalls, nan, crashes);
     printf("  envelope seen: alpha [%.1f, %.1f] deg, |beta| <= %.1f deg, nz [%.2f, %.2f], |p| <= %.0f deg/s\n",
@@ -234,19 +219,25 @@ static int gate_b(void) {
 enum { MT_SUS360 = 0, MT_ITR, MT_REV180, MT_SPLITS, MT_PULL60, MT_ENERGY, MT_N };
 static const char* MT_NAME[MT_N] = { "sustained 360 time (s)", "instantaneous turn rate (deg/s)", "180 reversal time (s)", "Split-S altitude loss (m)", "60 deg pull-up time (s)", "energy retained, 180 turn" };
 
-static uint32_t rs = 12345u;
+#ifdef _MSC_VER
+#define TLS __declspec(thread)
+#else
+#define TLS __thread
+#endif
+static TLS uint32_t rs = 12345u;                                    /* every search task has its own stream */
 static float rndf(float lo, float hi) { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return lo + (hi - lo) * ((rs >> 8) * (1.0f / 16777216.0f)); }
 
 #define NP 8
 typedef struct { float p[NP]; } Params;
 
-static int g_only = -1, g_itr_trace = 0;
+static int g_only = -1;
 /* score: larger is better for every metric (times and altitude losses negated) */
 static float evaluate(int metric, int use_fpec, const Params* P, float alt, float V0, int frame) {
     JetState j; FpecState f; spawn(&j, alt, V0, 0.0f, 0.0f); viper_fpec_reset(&f, &j);
     float turned = 0.0f, last_h = 0.0f, es0 = es_of(&j);
     Vec3 v0 = v3(1.0f, 0.0f, 0.0f), vprev = v0;
     float rate_hist[800]; int nh = 0;
+    int over_k = 0;
     int phase = 0, inverted = 0; float h_max = alt;
     int tmax = metric == MT_SUS360 ? 6000 : (metric == MT_ITR ? 400 : 3000);
     FpecRef ref; memset(&ref, 0, sizeof(ref));
@@ -332,7 +323,8 @@ static float evaluate(int metric, int use_fpec, const Params* P, float alt, floa
         /* a manoeuvre that departs the aircraft or overstresses it is not a ceiling: both sides are held to the envelope
          * gate limits and to the structural load factor (9 g, 0.5 g measurement margin) with the 26.5 deg stall boundary */
         if (j.alpha > 26.5f * D2R || j.alpha < -16.0f * D2R || fabsf(j.beta) > 25.0f * D2R || fabsf(j.rb.omega.x) > 5.5f || j.nz > 9.5f) return -1e9f;
-        if (metric == MT_ITR && g_itr_trace && k % 20 == 0) { printf("      t %.2f V %5.1f alpha %5.1f beta %5.1f nz %5.2f p %5.0f bank %6.1f gam %6.1f", k * 0.01f, j.V, j.alpha * R2D, j.beta * R2D, j.nz, j.rb.omega.x * R2D, j.roll * R2D, asinf(-j.rb.vel.z / j.V) * R2D); puts(""); }
+        over_k = j.nz > NZ_LIMIT ? over_k + 1 : 0;                   /* the sustained-load limit binds both sides too */
+        if (over_k * VIPER_PHYS_DT > NZ_SUSTAIN_S) return -1e9f;
         if (metric == MT_ITR) {
             Vec3 vn = v3scale(j.rb.vel, 1.0f / (v3len(j.rb.vel) + 1e-3f));
             if (nh < 800) rate_hist[nh++] = acosf(vclampf(v3dot(vn, vprev), -1.0f, 1.0f));
@@ -400,31 +392,34 @@ static int gate_c(int frame, int samples) {
     static const float eas[2] = { 180.0f, 235.0f };
     int ok = 1;
     if (getenv("ONLY")) g_only = atoi(getenv("ONLY"));
+    /* every (metric, condition, restart, side) search is independent: run them all in parallel, then report */
+    static float res[MT_N][2][4][2];
+    int t;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (t = 0; t < MT_N * 2 * 4 * 2; t++) {
+        int m = t / 16, c = (t / 8) % 2, rr = (t / 2) % 4, side = t % 2;
+        if (g_only >= 0 && m != g_only) continue;
+        float V = eas_to_tas(eas[c], alts[c]);
+        /* both sides get the same search budget: four independent restarts of `samples` random-plus-refinement trials each
+         * (an under-searched raw reference would flatter the FPEC, an under-searched command space would penalise it) */
+        rs = side == 0 ? seed_raw + 7919u * (unsigned)(rr + 1) + (unsigned)(31 * m + c) : seed_if + 104729u * (unsigned)(rr + 1) + (unsigned)(31 * m + c);
+        res[m][c][rr][side] = optimise(m, side, alts[c], V, frame, samples, 0);
+    }
     for (int m = 0; m < MT_N; m++) {
         if (g_only >= 0 && m != g_only) continue;
         float worst = 1e9f;
         for (int c = 0; c < 2; c++) {
-            float V = eas_to_tas(eas[c], alts[c]);
-            /* both sides get the same search budget: four independent restarts of `samples` random-plus-refinement trials each
-             * (an under-searched raw reference would flatter the FPEC, an under-searched command space would penalise it) */
             float raw = -1e30f, fp = -1e30f;
-            for (int rr = 0; rr < 4; rr++) {
-                rs = (seed_raw + 7919u * (unsigned)(rr + 1) + (unsigned)(31 * m + c));
-                Params bp_; float v = optimise(m, 0, alts[c], V, frame, samples, &bp_);
-                if (v > raw) { raw = v; if (getenv("ITRT") && m == MT_ITR && c == 0 && v > 34.0f) { g_itr_trace = 1; evaluate(m, 0, &bp_, alts[c], V, frame); g_itr_trace = 0; } }
-                rs = (seed_if + 104729u * (unsigned)(rr + 1) + (unsigned)(31 * m + c));
-                v = optimise(m, 1, alts[c], V, frame, samples, 0); if (v > fp) fp = v;
-            }
+            for (int rr = 0; rr < 4; rr++) { if (res[m][c][rr][0] > raw) raw = res[m][c][rr][0]; if (res[m][c][rr][1] > fp) fp = res[m][c][rr][1]; }
             float ratio, rv, fv;
-            if (getenv("PARAMS")) { Params a_, b_; float r2 = optimise(m, 0, alts[c], V, frame, samples, &a_), f2 = optimise(m, 1, alts[c], V, frame, samples, &b_); printf("    raw %.3f p:", r2); for (int i = 0; i < NP; i++) printf(" %.2f", a_.p[i]); printf(" | fpec %.3f p:", f2); for (int i = 0; i < NP; i++) printf(" %.2f", b_.p[i]); puts(""); }
             if (m == MT_ITR || m == MT_ENERGY) { rv = raw; fv = fp; ratio = fv / rv; }
             else { rv = -raw; fv = -fp; ratio = (fv > 0.0f && fv < 1e6f) ? rv / fv : 0.0f; }
-            printf("  %-34s h=%4.0f EAS=%3.0f : raw %9.3f  fpec %9.3f  ratio %.3f\n", MT_NAME[m], alts[c], eas[c], rv, fv, ratio);
+            printf("  %-34s h=%4.0f EAS=%3.0f : raw %9.3f  fpec %9.3f  ratio %.4f\n", MT_NAME[m], alts[c], eas[c], rv, fv, ratio);
             if (ratio < worst) worst = ratio;
         }
         int p = worst >= 0.95f;
         if (!p) ok = 0;
-        printf("  -> %-30s worst ratio %.3f  %s\n", MT_NAME[m], worst, p ? "PASS" : "FAIL");
+        printf("  -> %-30s worst ratio %.4f  %s\n", MT_NAME[m], worst, p ? "PASS" : "FAIL");
         fflush(stdout);
     }
     printf("  gate c: %s\n", ok ? "PASS" : "FAIL");

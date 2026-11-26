@@ -10,7 +10,7 @@
 #define FPEC_K_TURN        1.4f     /* 1/s: path-angle gain inside the linear region */
 #define FPEC_KD            0.25f    /* damping on the achieved path rate (linear region only) */
 #ifndef FPEC_GAVAIL_MARGIN
-#define FPEC_GAVAIL_MARGIN 0.95f    /* share of g_avail the guidance may demand */
+#define FPEC_GAVAIL_MARGIN 0.965f   /* share of g_avail the guidance may demand */
 #endif
 #define FPEC_PUSH_MAX_G    0.8f     /* push allowed only for |f_perp| <= this (g) */
 #define FPEC_PUSH_FADE_G   0.6f
@@ -60,11 +60,53 @@
 #ifndef FPEC_ONSET_FREE_G
 #define FPEC_ONSET_FREE_G  2.5f     /* g: commands up to here are never onset limited (gentle tracking, bomb runs) */
 #endif
+/* Measured-state protections.  The frozen FLCS settles above its Nz command, overshoots in roll and can limit-cycle in
+ * pitch; each protection watches the measured state and pulls the command back before the excursion. */
 #ifndef FPEC_NZ_SOFT
-#define FPEC_NZ_SOFT       8.6f     /* g measured: above this the command is trimmed (the frozen FLCS settles above its command) */
-#define FPEC_NZ_TRIM_KI    6.0f     /* 1/s */
-#define FPEC_NZ_TRIM_KP    0.0f
-#define FPEC_NZ_TRIM_MAX   1.6f     /* g */
+#define FPEC_NZ_SOFT       8.6f     /* g: predicted measured load factor above this trims the command */
+#endif
+#ifndef FPEC_NZ_TRIM_KI
+#define FPEC_NZ_TRIM_KI    8.0f     /* 1/s: trim build-up per g of excess */
+#endif
+#ifndef FPEC_NZ_TRIM_REL
+#define FPEC_NZ_TRIM_REL   1.0f     /* g/s: trim release */
+#endif
+#ifndef FPEC_NZ_TRIM_KP
+#define FPEC_NZ_TRIM_KP    0.8f     /* proportional trim per g of excess */
+#endif
+#ifndef FPEC_NZ_TRIM_MAX
+#define FPEC_NZ_TRIM_MAX   6.0f     /* g */
+#endif
+#ifndef FPEC_NZ_LEAD
+#define FPEC_NZ_LEAD       0.12f    /* s: load-rate lead of the prediction */
+#endif
+#ifndef FPEC_P_SOFT
+#define FPEC_P_SOFT        3.8f     /* rad/s predicted roll rate above which a counter-command is added */
+#endif
+#ifndef FPEC_P_KD
+#define FPEC_P_KD          4.0f     /* counter-command per rad/s of excess */
+#endif
+#ifndef FPEC_P_LEAD
+#define FPEC_P_LEAD        0.30f    /* s: roll-rate lead of the prediction */
+#endif
+#ifndef FPEC_P_RATE_TAU
+#define FPEC_P_RATE_TAU    0.04f    /* s: filter on the measured roll acceleration */
+#endif
+#ifndef FPEC_Q_DEAD
+#define FPEC_Q_DEAD        0.12f    /* rad/s: pitch rate away from the steady value for the load before damping starts */
+#endif
+#ifndef FPEC_Q_KD
+#define FPEC_Q_KD          8.0f     /* g of command per rad/s beyond the deadband */
+#endif
+#ifndef FPEC_P_LOWG
+#define FPEC_P_LOWG        2.8f     /* rad/s: roll command ceiling while little load is demanded */
+#endif
+#ifndef FPEC_AOA_HI
+#define FPEC_AOA_HI        23.5f    /* deg: above this the command is pulled below the measured load */
+#define FPEC_AOA_K         0.8f     /* g per deg */
+#endif
+#ifndef FPEC_AOA_LO
+#define FPEC_AOA_LO        -6.0f    /* deg: below this (outside a push) the command is held at 1 g or more */
 #endif
 #define FPEC_K_FF          0.6f
 #ifndef FPEC_NZ_ONSET
@@ -76,8 +118,16 @@
 #ifndef FPEC_ROLL_FULL_EAS
 #define FPEC_ROLL_FULL_EAS 330.0f   /* EAS (m/s) at which full roll rate is available */
 #endif
+#ifndef FPEC_ROLL_LOW_FULL
+#define FPEC_ROLL_LOW_FULL 285.0f   /* the same figure used below FPEC_ROLL_BLEND_LO, blending to the one above by _HI */
+#define FPEC_ROLL_BLEND_LO 182.0f
+#define FPEC_ROLL_BLEND_HI 195.0f
+#endif
 #ifndef FPEC_ROLL_MIN_FRAC
 #define FPEC_ROLL_MIN_FRAC 0.20f
+#endif
+#ifndef FPEC_EAS_MAX
+#define FPEC_EAS_MAX       360.0f   /* m/s EAS (about 700 KEAS): overspeed protection */
 #endif
 /* energy protection (equivalent airspeed, m/s) */
 #define FPEC_VMIN          80.0f
