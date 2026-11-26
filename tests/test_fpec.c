@@ -393,7 +393,8 @@ static float optimise(int metric, int use_fpec, float alt, float V0, int frame, 
 }
 
 static int gate_c(int frame, int samples) {
-    if (getenv("OPTSEED")) { rs = (uint32_t)strtoul(getenv("OPTSEED"), 0, 10) | 1u; printf("  optimiser seed %u\n", rs); }
+    uint32_t seed_raw = 12345u, seed_if = 99991u;                    /* development seeds of the two searches */
+    if (getenv("OPTSEED")) { uint32_t o = (uint32_t)strtoul(getenv("OPTSEED"), 0, 10); seed_raw = o * 2654435761u + 1u; seed_if = o * 40503u + 7u; printf("  optimiser seed %u\n", o); }
     printf("[gate c: ceiling, FPEC (frame %s) vs raw-stick optimiser, 4 x %d samples each]\n", frame ? "HORIZON_BLEND" : "LIFT", samples);
     static const float alts[2] = { 3000.0f, 6000.0f };
     static const float eas[2] = { 180.0f, 235.0f };
@@ -408,10 +409,10 @@ static int gate_c(int frame, int samples) {
              * (an under-searched raw reference would flatter the FPEC, an under-searched command space would penalise it) */
             float raw = -1e30f, fp = -1e30f;
             for (int rr = 0; rr < 4; rr++) {
-                rs = 12345u + 7919u * (unsigned)(rr + 1) + (unsigned)(31 * m + c);
+                rs = (seed_raw + 7919u * (unsigned)(rr + 1) + (unsigned)(31 * m + c));
                 Params bp_; float v = optimise(m, 0, alts[c], V, frame, samples, &bp_);
                 if (v > raw) { raw = v; if (getenv("ITRT") && m == MT_ITR && c == 0 && v > 34.0f) { g_itr_trace = 1; evaluate(m, 0, &bp_, alts[c], V, frame); g_itr_trace = 0; } }
-                rs = 99991u + 104729u * (unsigned)(rr + 1) + (unsigned)(31 * m + c);
+                rs = (seed_if + 104729u * (unsigned)(rr + 1) + (unsigned)(31 * m + c));
                 v = optimise(m, 1, alts[c], V, frame, samples, 0); if (v > fp) fp = v;
             }
             float ratio, rv, fv;

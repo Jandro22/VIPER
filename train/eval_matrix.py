@@ -302,7 +302,7 @@ def main():
                 print(f"| {c} | {name} | " + " | ".join("-" if arm[0][c].get(k) is None else f"{arm[0][c][k]:.3f}" for k in cols) + " |")
     if a.prereg and a.rung:
         for name, arm in arms.items():
-            if name == a.baseline or name in ("floor", "script") or name.startswith("rung0_"):
+            if name == a.baseline or name in ("floor", "script") or (name.startswith("rung") and name != a.rung):   # references / earlier rungs
                 continue
             res = check_rung(a.prereg, a.rung, name, arms)
             print(f"\n{a.rung} gates for arm {name}:")
