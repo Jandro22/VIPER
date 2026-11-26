@@ -7,10 +7,12 @@
 #include "viper_dynamics.h"
 
 /* guidance law */
+#ifndef FPEC_K_TURN
 #define FPEC_K_TURN        1.4f     /* 1/s: path-angle gain inside the linear region */
+#endif
 #define FPEC_KD            0.25f    /* damping on the achieved path rate (linear region only) */
 #ifndef FPEC_GAVAIL_MARGIN
-#define FPEC_GAVAIL_MARGIN 0.965f   /* share of g_avail the guidance may demand */
+#define FPEC_GAVAIL_MARGIN 0.985f   /* share of g_avail the guidance may demand */
 #endif
 #define FPEC_PUSH_MAX_G    0.8f     /* push allowed only for |f_perp| <= this (g) */
 #define FPEC_PUSH_FADE_G   0.6f
@@ -21,8 +23,8 @@
 #define FPEC_NZ_BANK_FLOOR 0.85f   /* share of the pull kept while rolling through bank errors below 80 deg (fades out by 120) */
 #endif
 #ifndef FPEC_BF_LO
-#define FPEC_BF_LO         80.0f    /* deg of bank error where the floor starts / finishes fading */
-#define FPEC_BF_HI         120.0f
+#define FPEC_BF_LO         90.0f    /* deg of bank error where the floor starts / finishes fading */
+#define FPEC_BF_HI         135.0f
 #endif
 /* lift-vector tracker */
 #define FPEC_P_MAX         3.84f    /* rad/s, FLCS roll command limit */
@@ -30,19 +32,19 @@
 #define FPEC_K_PHI         6.0f     /* 1/s */
 #endif
 #ifndef FPEC_ROLL_LEAD
-#define FPEC_ROLL_LEAD     0.14f    /* s of roll-rate lead */
+#define FPEC_ROLL_LEAD     0.08f    /* s of roll-rate lead */
 #endif
 #ifndef FPEC_A_ROLL
 #define FPEC_A_ROLL        7.0f
 #endif
 #ifndef FPEC_ROLL_AOA_CUT
-#define FPEC_ROLL_AOA_CUT  0.6f     /* share of roll authority removed between 9 and 18 deg AoA */
+#define FPEC_ROLL_AOA_CUT  0.3f     /* share of roll authority removed between 9 and 18 deg AoA */
 #endif
 #ifndef FPEC_ROLL_SLEW
 #define FPEC_ROLL_SLEW     7.0f     /* rad/s^2 */
 #endif     /* rad/s^2 used for the stopping profile (FLCS slews at 12) */
 #ifndef FPEC_K_PHI_LOWG
-#define FPEC_K_PHI_LOWG    0.6f     /* share of the bank gain kept near 1 g, where the roll loop is prone to a limit cycle */
+#define FPEC_K_PHI_LOWG    0.35f    /* share of the bank gain kept near 1 g, where the roll loop is prone to a limit cycle */
 #endif
 #ifndef FPEC_COOL_S
 #define FPEC_COOL_S        2.5f     /* after a pitch excursion: seconds under a reduced Nz ceiling so the FLCS limit cycle damps */
@@ -93,7 +95,7 @@
 #define FPEC_P_RATE_TAU    0.04f    /* s: filter on the measured roll acceleration */
 #endif
 #ifndef FPEC_Q_DEAD
-#define FPEC_Q_DEAD        0.12f    /* rad/s: pitch rate away from the steady value for the load before damping starts */
+#define FPEC_Q_DEAD        0.20f    /* rad/s: pitch rate away from the steady value for the load before damping starts */
 #endif
 #ifndef FPEC_Q_KD
 #define FPEC_Q_KD          8.0f     /* g of command per rad/s beyond the deadband */
@@ -116,10 +118,10 @@
 #define FPEC_NZ_BANK_P     1.5f
 #endif
 #ifndef FPEC_ROLL_FULL_EAS
-#define FPEC_ROLL_FULL_EAS 330.0f   /* EAS (m/s) at which full roll rate is available */
+#define FPEC_ROLL_FULL_EAS 275.0f   /* EAS (m/s) at which full roll rate is available */
 #endif
 #ifndef FPEC_ROLL_LOW_FULL
-#define FPEC_ROLL_LOW_FULL 285.0f   /* the same figure used below FPEC_ROLL_BLEND_LO, blending to the one above by _HI */
+#define FPEC_ROLL_LOW_FULL 200.0f   /* the same figure used below FPEC_ROLL_BLEND_LO, blending to the one above by _HI */
 #define FPEC_ROLL_BLEND_LO 182.0f
 #define FPEC_ROLL_BLEND_HI 195.0f
 #endif

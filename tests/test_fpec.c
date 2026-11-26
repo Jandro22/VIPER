@@ -67,7 +67,17 @@ static int gate_a(void) {
     static float alt[4] = { 800.0f, 3000.0f, 7000.0f, 11000.0f };
     static float bank[6] = { 0.0f, 45.0f, 90.0f, 135.0f, 180.0f, -90.0f };
     static float dalpha[3] = { 0.0f, 7.0f, 14.0f };
-    if (getenv("GRID") && atoi(getenv("GRID"))) {                       /* offset grid: between the development points */
+    if (getenv("GRID") && atoi(getenv("GRID")) == 3) {                  /* third offset grid (confirmation after amendment 3) */
+        static const float s4[6] = { 125.0f, 156.0f, 203.0f, 247.0f, 268.0f, 318.0f }, a4[4] = { 1100.0f, 3600.0f, 6200.0f, 10500.0f };
+        static const float b4[6] = { 33.0f, 79.0f, 123.0f, 170.0f, -25.0f, -155.0f }, d4[3] = { 2.5f, 8.5f, 11.5f };
+        memcpy(spd, s4, sizeof(spd)); memcpy(alt, a4, sizeof(alt)); memcpy(bank, b4, sizeof(bank)); memcpy(dalpha, d4, sizeof(dalpha));
+        printf("  offset grid 3\n");
+    } else if (getenv("GRID") && atoi(getenv("GRID")) == 2) {           /* second offset grid (confirmation after amendment 2) */
+        static const float s3[6] = { 128.0f, 162.0f, 198.0f, 242.0f, 292.0f, 338.0f }, a3[4] = { 1300.0f, 4200.0f, 8200.0f, 10000.0f };
+        static const float b3[6] = { 12.0f, 57.0f, 101.0f, 146.0f, -68.0f, -112.0f }, d3[3] = { 1.5f, 5.5f, 9.0f };
+        memcpy(spd, s3, sizeof(spd)); memcpy(alt, a3, sizeof(alt)); memcpy(bank, b3, sizeof(bank)); memcpy(dalpha, d3, sizeof(dalpha));
+        printf("  offset grid 2\n");
+    } else if (getenv("GRID") && atoi(getenv("GRID"))) {                /* offset grid: between the development points */
         static const float s2[6] = { 135.0f, 170.0f, 210.0f, 255.0f, 305.0f, 345.0f }, a2[4] = { 1900.0f, 5000.0f, 9000.0f, 12000.0f };
         static const float b2[6] = { 22.0f, 68.0f, 112.0f, 158.0f, -45.0f, -135.0f }, d2[3] = { 3.5f, 10.5f, 12.5f };
         memcpy(spd, s2, sizeof(spd)); memcpy(alt, a2, sizeof(alt)); memcpy(bank, b2, sizeof(bank)); memcpy(dalpha, d2, sizeof(dalpha));
@@ -227,7 +237,7 @@ static const char* MT_NAME[MT_N] = { "sustained 360 time (s)", "instantaneous tu
 static TLS uint32_t rs = 12345u;                                    /* every search task has its own stream */
 static float rndf(float lo, float hi) { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return lo + (hi - lo) * ((rs >> 8) * (1.0f / 16777216.0f)); }
 
-#define NP 8
+#define NP 9
 typedef struct { float p[NP]; } Params;
 
 static int g_only = -1;
@@ -297,9 +307,12 @@ static float evaluate(int metric, int use_fpec, const Params* P, float alt, floa
                 } else if (metric == MT_PULL60) {
                     c.del = (uint8_t)(int)P->p[0]; c.gfrac = (uint8_t)(int)P->p[1];
                 } else if (metric == MT_REV180) {
+                    /* each phase has its own deflection, load and reference, as the raw side has its own bank and load: a brain
+                     * may change any head at any decision (p6: own velocity twice / the reciprocal twice / own then reciprocal) */
+                    int refs = (int)(P->p[6] * 2.999f);
                     c.daz = (uint8_t)(int)(ph == 0 ? P->p[0] : P->p[2]); c.del = (uint8_t)(int)(ph == 0 ? P->p[4] : P->p[5]);
-                    c.gfrac = (uint8_t)(int)P->p[1]; c.speed = (uint8_t)(P->p[7] > 0.5f ? SPD_340 : SPD_MAXAB);
-                    if (P->p[6] > 0.5f) c.ref = REF_TARGET_LOS;
+                    c.gfrac = (uint8_t)(int)(ph == 0 ? P->p[1] : P->p[8]); c.speed = (uint8_t)(P->p[7] > 0.5f ? SPD_340 : SPD_MAXAB);
+                    if (refs == 1 || (refs == 2 && ph == 1)) c.ref = REF_TARGET_LOS;
                 } else {
                     int ph2 = from0 >= P->p[3] * D2R;
                     c.daz = (uint8_t)(int)(ph2 ? P->p[4] : P->p[0]); c.del = (uint8_t)(int)(ph2 ? P->p[5] : P->p[2]); c.gfrac = (uint8_t)(int)P->p[1];
@@ -362,7 +375,7 @@ static void sample_params(int metric, int use_fpec, Params* P) {
         if (metric == MT_SUS360 || metric == MT_ENERGY) { P->p[0] = (float)(int)rndf(7.0f, 12.99f); P->p[1] = (float)(int)rndf(0.0f, 4.99f); P->p[2] = rndf(-0.7f, 2.0f); P->p[3] = rndf(0.0f, 1.0f); P->p[4] = rndf(-0.7f, 2.0f); P->p[5] = (float)(int)rndf(0.0f, 4.99f); P->p[7] = rndf(-1.0f, 1.0f); }
         else if (metric == MT_ITR) { P->p[0] = (float)(int)rndf(0.0f, 12.99f); P->p[1] = (float)(int)rndf(2.0f, 4.99f); P->p[2] = (float)(int)rndf(0.0f, 10.99f); P->p[7] = rndf(-1.0f, 1.0f); }
         else if (metric == MT_PULL60) { P->p[0] = (float)(int)rndf(5.0f, 10.99f); P->p[1] = (float)(int)rndf(1.0f, 4.99f); }
-        else if (metric == MT_REV180) { P->p[0] = (float)(int)rndf(0.0f, 12.99f); P->p[2] = (float)(int)rndf(0.0f, 12.99f); P->p[1] = (float)(int)rndf(1.0f, 4.99f); P->p[3] = rndf(20.0f, 185.0f); P->p[4] = (float)(int)rndf(0.0f, 10.99f); P->p[5] = (float)(int)rndf(0.0f, 10.99f); P->p[6] = rndf(0.0f, 1.0f); P->p[7] = rndf(0.0f, 1.0f); }
+        else if (metric == MT_REV180) { P->p[0] = (float)(int)rndf(0.0f, 12.99f); P->p[2] = (float)(int)rndf(0.0f, 12.99f); P->p[1] = (float)(int)rndf(1.0f, 4.99f); P->p[3] = rndf(20.0f, 185.0f); P->p[4] = (float)(int)rndf(0.0f, 10.99f); P->p[5] = (float)(int)rndf(0.0f, 10.99f); P->p[6] = rndf(0.0f, 1.0f); P->p[7] = rndf(0.0f, 1.0f); P->p[8] = (float)(int)rndf(1.0f, 4.99f); }
         else { P->p[0] = (float)(int)rndf(0.0f, 12.99f); P->p[1] = (float)(int)rndf(1.0f, 4.99f); P->p[2] = (float)(int)rndf(0.0f, 10.99f); P->p[3] = rndf(20.0f, 175.0f); P->p[4] = (float)(int)rndf(0.0f, 12.99f); P->p[5] = (float)(int)rndf(0.0f, 10.99f); P->p[6] = rndf(0.0f, 1.0f); P->p[7] = (float)(int)rndf(1.0f, 5.99f); }
     }
 }
@@ -393,11 +406,16 @@ static int gate_c(int frame, int samples) {
     int ok = 1;
     if (getenv("ONLY")) g_only = atoi(getenv("ONLY"));
     /* every (metric, condition, restart, side) search is independent: run them all in parallel, then report */
-    static float res[MT_N][2][4][2];
+    #define MAX_RESTARTS 64
+    static float res[MT_N][2][MAX_RESTARTS][2];    /* the gate needs a CONVERGED reference: with 4 restarts of 4000 the raw side's best 180 reversal still moved by 6 %
+     * between seeds (8.35 .. 8.87 s), so a pass could come from an under-searched raw stick */
+    int nr = getenv("RESTARTS") ? atoi(getenv("RESTARTS")) : 16;
+    if (nr < 1) nr = 1; if (nr > MAX_RESTARTS) nr = MAX_RESTARTS;
+    printf("  %d restarts per side\n", nr);
     int t;
     #pragma omp parallel for schedule(dynamic, 1)
-    for (t = 0; t < MT_N * 2 * 4 * 2; t++) {
-        int m = t / 16, c = (t / 8) % 2, rr = (t / 2) % 4, side = t % 2;
+    for (t = 0; t < MT_N * 2 * nr * 2; t++) {
+        int m = t / (4 * nr), c = (t / (2 * nr)) % 2, rr = (t / 2) % nr, side = t % 2;
         if (g_only >= 0 && m != g_only) continue;
         float V = eas_to_tas(eas[c], alts[c]);
         /* both sides get the same search budget: four independent restarts of `samples` random-plus-refinement trials each
@@ -410,12 +428,11 @@ static int gate_c(int frame, int samples) {
         float worst = 1e9f;
         for (int c = 0; c < 2; c++) {
             float raw = -1e30f, fp = -1e30f;
-            for (int rr = 0; rr < 4; rr++) { if (res[m][c][rr][0] > raw) raw = res[m][c][rr][0]; if (res[m][c][rr][1] > fp) fp = res[m][c][rr][1]; }
+            for (int rr = 0; rr < nr; rr++) { if (res[m][c][rr][0] > raw) raw = res[m][c][rr][0]; if (res[m][c][rr][1] > fp) fp = res[m][c][rr][1]; }
             float ratio, rv, fv;
             if (m == MT_ITR || m == MT_ENERGY) { rv = raw; fv = fp; ratio = fv / rv; }
             else { rv = -raw; fv = -fp; ratio = (fv > 0.0f && fv < 1e6f) ? rv / fv : 0.0f; }
-            printf("  %-34s h=%4.0f EAS=%3.0f : raw %9.3f  fpec %9.3f  ratio %.4f\n", MT_NAME[m], alts[c], eas[c], rv, fv, ratio);
-            if (ratio < worst) worst = ratio;
+            printf("  %-34s h=%4.0f EAS=%3.0f : raw %9.3f  fpec %9.3f  ratio %.4f\n", MT_NAME[m], alts[c], eas[c], rv, fv, ratio);            if (ratio < worst) worst = ratio;
         }
         int p = worst >= 0.95f;
         if (!p) ok = 0;
@@ -511,7 +528,7 @@ int main(int argc, char** argv) {
     memset(&RW, 0, sizeof(RW)); RW.length = 2700.0f; RW.width = 45.0f;
     const char* which = argc > 1 ? argv[1] : "all";
     int frame = argc > 2 ? atoi(argv[2]) : FRAME_HORIZON_BLEND;
-    int samples = argc > 3 ? atoi(argv[3]) : 3000;
+    int samples = argc > 3 ? atoi(argv[3]) : 8000;
     int all = !strcmp(which, "all");
     if (all || !strcmp(which, "a")) g_fail += !gate_a();
     if (all || !strcmp(which, "b")) g_fail += !gate_b();

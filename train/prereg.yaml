@@ -182,6 +182,21 @@ s2_a2a_gate_episodes: 8000
 s2_random_floor_rule: headroom on every scored metric
 s2_gpu_throughput_decisions_per_s: 100000
 
+# ===================================================================================================================
+# AMENDMENT 3 - 2026-11-26.  Still BEFORE any training run.  Made after the second confirmation pass (commit 6669dc9), whose
+# seeds, grid and optimiser seed are retired.
+#
+# That pass failed two items.  Air-to-air departures (0.90 % in BVR) were a roll limit cycle near 1 g: fixed by a lower bank
+# gain there (0.66-0.90 % -> about 0.15-0.3 % on development seeds).  The ceiling gate's 180 deg reversal showed that the
+# gate itself was unsound: with 4 x 4000 samples the raw-stick best varied 8.35-8.87 s between seeds, so earlier passes
+# could come from an under-searched reference.  The search is now 16 restarts x 8000 samples per side, and the executive's
+# side may change deflection, load and reference between the two phases, as the raw side may change bank and load.  Against
+# the stronger reference the executive needed faster rolls (roll schedule, roll lead, pull while rolling, lift margin and
+# pitch-damper deadband retuned).  Known limit: the hardest raw solution found at 235 m/s EAS (9.84 s, 32 restarts) puts
+# that one ratio at 0.950, on the line.
+s3_ceiling_restarts: 16
+s3_ceiling_samples: 8000
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000
