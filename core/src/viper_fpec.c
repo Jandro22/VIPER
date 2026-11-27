@@ -191,6 +191,51 @@ static Vec3 floor_filter(const ViperWorld* w, const JetState* j, Vec3 vh, Vec3 d
     return raise_dir(base, vh, hi);
 }
 
+
+/* Relative-motion protection uses the same geometry for every team. Select the
+ * most imminent conflict so simultaneous threats cannot cancel each other. */
+static Vec3 avoid_aircraft(const JetState* self, const JetState* aircraft, int count,
+                           Vec3 vh, Vec3 desired, int* hard_break, int* active) {
+    float earliest = 4.0f;
+    Vec3 result = desired;
+    *hard_break = 0;
+    *active = 0;
+    if (!aircraft || self->wow || !self->alive) return desired;
+    for (int i = 0; i < count; i++) {
+        const JetState* other = &aircraft[i];
+        if (other == self || !other->alive || other->wow) continue;
+        Vec3 r = v3sub(other->rb.pos, self->rb.pos);
+        float range = v3len(r);
+        if (!(range > 0.01f && range < 1500.0f)) continue;
+        Vec3 relative_velocity = v3sub(other->rb.vel, self->rb.vel);
+        float closing = -v3dot(r, relative_velocity) / range;
+        if (closing <= 0.0f) continue;
+        float time = vclampf(-v3dot(r, relative_velocity) /
+                            fmaxf(v3dot(relative_velocity, relative_velocity), 1e-3f), 0.0f, 3.0f);
+        Vec3 miss = v3add(r, v3scale(relative_velocity, time));
+        float distance = v3len(miss);
+        int hard = time < 1.3f && distance < 75.0f && range < 600.0f;
+        int soft = time < 2.2f && closing > 120.0f && distance < 130.0f;
+        if ((!hard && !soft) || time >= earliest) continue;
+        Vec3 right = fnorm(v3cross(vh, v3(0.0f, 0.0f, -1.0f)),
+                          qrot(self->rb.q, v3(0.0f, 1.0f, 0.0f)));
+        Vec3 away = fnorm(fperp(v3scale(miss, -1.0f), vh), right);
+        if (distance < 15.0f) {
+            away = right;
+            if (self->agl > 300.0f)
+                away = fnorm(v3add(away, v3(0.0f, 0.0f, -0.15f)), right);
+        }
+        float offset = (130.0f - distance) / (fmaxf(self->V, 40.0f) * fmaxf(time, 0.5f));
+        offset *= 1.0f - vsmooth(1.2f, 2.2f, time);
+        result = hard ? fnorm(v3add(vh, v3scale(away, 1.5f)), vh) :
+                        fnorm(v3add(desired, v3scale(away, offset)), desired);
+        earliest = time;
+        *hard_break = hard;
+        *active = 1;
+    }
+    return result;
+}
+
 /* ---------------------------------------------------------------- guidance */
 static float satshape(float x) {            /* linear to 0.5, quadratic blend to 1 at 1.5, flat beyond (C1) */
     if (x <= 0.5f) return x;
@@ -199,8 +244,8 @@ static float satshape(float x) {            /* linear to 0.5, quadratic blend to
     return 1.0f - 0.5f * u * u;
 }
 
-void viper_fpec_guidance(FpecState* f, const JetState* j, const ViperWorld* w, const Airfield* rw, const FpecRef* ref,
-                         int frame, float smooth_tau, float dt) {
+void viper_fpec_guidance_aircraft(FpecState* f, const JetState* j, const ViperWorld* w, const Airfield* rw, const FpecRef* ref,
+                         int frame, float smooth_tau, float dt, const JetState* aircraft, int count) {
     (void)rw;
     f->gcas_active = (uint8_t)viper_gcas_predict(j, w);
     if (f->gcas_active) f->gcas_age = 0.0f; else f->gcas_age = fminf(f->gcas_age + dt, 1000.0f);
@@ -237,8 +282,12 @@ void viper_fpec_guidance(FpecState* f, const JetState* j, const ViperWorld* w, c
         d = fnorm(v3add(v3scale(f->d_hat, 1.0f - a), v3scale(d, a)), d);
     }
 
+    int hard_break, acas_active;
+    d = avoid_aircraft(j, aircraft, count, vh, d, &hard_break, &acas_active);
+    if (acas_active) rdot = v3(0.0f, 0.0f, 0.0f);
+
     float g_av = viper_g_avail(j, w);
-    float g_nz = viper_gfrac(f->cmd.gfrac) * F16_NZ_MAX;
+    float g_nz = (hard_break ? 1.0f : viper_gfrac(f->cmd.gfrac)) * F16_NZ_MAX;
     float g_lim = fminf(fminf(g_nz, FPEC_GAVAIL_MARGIN * g_av), fminf(w->preset.max_g, 14.0f));
 
     int gear_mode = !j->wow && j->gear_pos > 0.5f;
@@ -359,6 +408,12 @@ void viper_fpec_guidance(FpecState* f, const JetState* j, const ViperWorld* w, c
         if (j->agl > 15.0f && (sp >= SPD_440 || j->agl > 150.0f)) gear = 0;
     }
     f->gear_cmd = (uint8_t)gear;
+}
+
+/* Existing callers without traffic retain their isolated-aircraft behavior. */
+void viper_fpec_guidance(FpecState* f, const JetState* j, const ViperWorld* w, const Airfield* rw, const FpecRef* ref,
+                         int frame, float smooth_tau, float dt) {
+    viper_fpec_guidance_aircraft(f, j, w, rw, ref, frame, smooth_tau, dt, NULL, 0);
 }
 
 /* ---------------------------------------------------------------- tracker */

@@ -722,7 +722,7 @@ void viper_env_tick_begin(ViperEnv* e) {
         FpecRef ref; memset(&ref, 0, sizeof(ref));
         if (fp->cmd.ref != REF_OWN_VEL) viper_fcc_ref(e, i, fp->cmd.ref, fp->cmd.tgt, &ref);
         uint8_t was_fb = fp->fallback && fp->cmd.ref == REF_OWN_VEL;
-        viper_fpec_guidance(fp, j, &e->world, &e->runway, &ref, e->frame_cfg, e->smooth_tau, VIPER_AI_DT);
+        viper_fpec_guidance_aircraft(fp, j, &e->world, &e->runway, &ref, e->frame_cfg, e->smooth_tau, VIPER_AI_DT, e->jets, e->n_jets);
         if (was_fb) fp->fallback = 1;
     }
 }

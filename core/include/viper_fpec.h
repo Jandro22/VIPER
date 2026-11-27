@@ -166,6 +166,9 @@ void  viper_fpec_command(FpecState* f, const JetState* j, const FpecCmd* c, int 
 /* guidance (10 Hz) */
 void  viper_fpec_guidance(FpecState* f, const JetState* j, const ViperWorld* w, const Airfield* rw, const FpecRef* ref,
                           int frame, float smooth_tau, float dt);
+/* Guidance with symmetric CPA aircraft avoidance, below Auto-GCAS authority. */
+void viper_fpec_guidance_aircraft(FpecState* f, const JetState* j, const ViperWorld* w, const Airfield* rw, const FpecRef* ref,
+                                 int frame, float smooth_tau, float dt, const JetState* aircraft, int count);
 /* lift-vector tracker (physics rate): produces the FLCS stick command */
 void  viper_fpec_track(FpecState* f, const JetState* j, const ViperWorld* w, const Airfield* rw, ViperCmd* out, float dt);
 
