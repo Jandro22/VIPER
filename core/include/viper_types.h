@@ -300,6 +300,18 @@ typedef struct {                       /* sensor / track error model hooks: all 
 struct ViperEnv;
 typedef void (*ViperAiHook)(struct ViperEnv* e, int jet, int32_t* act, void* user);
 
+/* ---- mouse-aim instructor for a human-flown jet (core/src/viper_mouseaim.c, run every physics tick) ---- */
+typedef struct {
+    Vec3 aim;                  /* NED unit vector the player points at (mouse circle) */
+    Vec3 aim_f;                /* low-passed aim (about 25 ms) */
+    float throttle;            /* 0 idle .. 1 military .. 1.5 full afterburner */
+    float nz_prev, roll_prev;  /* previous outputs (slew limits) */
+    float rudder_sign;         /* +1: positive pedal turns the nose right (set by viper_mouseaim_reset) */
+    float theta, blend;        /* diagnostics: angle to aim (rad), manoeuvre share 0 (precision) .. 1 (manoeuvre) */
+    int8_t pitch_ovr, roll_ovr, yaw_ovr;   /* keyboard overrides -1 / 0 / +1 (W-S, D-A, E-Q) */
+    uint8_t enabled, speedbrake, gear, brake, initialised;
+} ViperMouseAim;
+
 typedef struct ViperEnv {
     float*   observations;
     float*   final_observations; /* terminal state saved before auto-reset; truncated PPO bootstrap */
@@ -347,6 +359,7 @@ typedef struct ViperEnv {
     float    live_accum;
     uint8_t  live_phase, player_jet /* 255 = none */, player_weapon, player_cm;
     ViperCmd player_cmd;
+    ViperMouseAim player_aim;                      /* player_aim.enabled: player_cmd comes from the mouse-aim instructor */
     ViperCmd live_cmd[VIPER_MAX_JETS];
     ViperAiHook ai_hook; void* ai_user;
     ViperAiHook red_hook; void* red_user;          /* game: pilot for the red jets (viper_set_red_hook); host only */

@@ -8,6 +8,9 @@
 #include "viper_sim.h"
 #include "viper_fpec.h"
 #include "viper_fcc.h"
+#if !defined(__CUDACC__)
+#include "viper_mouseaim.h"
+#endif
 
 #define DEG2RAD 0.017453293f
 #define PI_F    3.14159265f
@@ -741,7 +744,12 @@ void viper_env_substep(ViperEnv* e, int k) {
         JetState* j = &e->jets[i];
         if (!j->alive) continue;
         ViperCmd cmd;
-        if (e->player_jet == i) cmd = e->player_cmd;
+        if (e->player_jet == i) {
+#if !defined(__CUDACC__)
+            if (e->player_aim.enabled) viper_mouseaim_cmd(&e->player_aim, j, &e->world, &e->player_cmd, VIPER_PHYS_DT);
+#endif
+            cmd = e->player_cmd;
+        }
         else viper_fpec_track(&e->fpec[i], j, &e->world, &e->runway, &cmd, VIPER_PHYS_DT);
         viper_jet_step(j, &cmd, &e->world, VIPER_PHYS_DT);
         viper_fcc_substep(e, i, VIPER_PHYS_DT);
