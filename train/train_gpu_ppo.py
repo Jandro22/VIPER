@@ -28,6 +28,7 @@ from plr import PrioritizedLevelReplay
 from dr_curriculum import DrCurriculum, add_args as add_dr_args
 from fresh_eval import FreshEval
 from telemetry import JsonlLogger
+from fast import Recorded, no_cache_autocast
 
 
 def parse_args(argv=None):
@@ -79,6 +80,7 @@ def parse_args(argv=None):
     ap.add_argument("--snapshot-every", type=int, default=20)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-envs", type=int, default=512)
+    ap.add_argument("--graphs", type=int, default=1, help="record the per-decision network work as a CUDA graph (fast.py)")
     ap.add_argument("--log-jsonl", default=None)
     add_dr_args(ap)
     pre, _ = ap.parse_known_args(argv)
@@ -123,7 +125,10 @@ def main(argv=None):
         critic = Critic(net.own_dim).to(dev)
     net.commit_head = bool(a.commit_head)
     H = net.hidden
-    opt = torch.optim.Adam([{"params": net.parameters(), "lr": a.lr}, {"params": critic.parameters(), "lr": a.critic_lr}], eps=1e-5, fused=True)
+    # The brain's update has fixed shapes, so it is recorded too; the legacy one skips empty entity slots (data-dependent).
+    graph_update = bool(a.graphs) and net.arch == "brain" and N % a.minibatches == 0
+    opt = torch.optim.Adam([{"params": net.parameters(), "lr": a.lr}, {"params": critic.parameters(), "lr": a.critic_lr}], eps=1e-5, fused=True,
+                           capturable=graph_update)
     plr = PrioritizedLevelReplay(8192, 0.5, a.seed + 17, 0.1) if a.plr else None
     seen = env.episode_info()[0][:, 0].copy() if plr is not None else None
     fe = FreshEval(a.scenario, a.eval_envs, seed=a.seed + 424242, obs_mode=a.obs_mode, hz=a.hz, frame=a.frame, level=a.level) if a.eval_every > 0 else None
@@ -173,6 +178,106 @@ def main(argv=None):
     def critic_value(o, p):
         return symexp(critic(o, p).float())
 
+    # per-decision network work, recorded once and replayed (fast.py): it reads the env's buffers, h and dp, all fixed tensors
+    out_act = torch.zeros(N, NB, dtype=torch.long, device=dev)
+    out_logp, out_val, boot_val = (torch.zeros(N, device=dev) for _ in range(3))
+
+    def policy_work():
+        with torch.no_grad(), no_cache_autocast():
+            core, hn = net.step(env.obs, h * (1.0 - dp).unsqueeze(-1))
+            h.copy_(hn.float())
+            acts, logp = net.act(core, env.mask)
+            out_act.copy_(acts); out_logp.copy_(logp); out_val.copy_(critic_value(env.obs, env.priv))
+        net.balance = None
+
+    def boot_work():
+        with torch.no_grad(), no_cache_autocast():
+            boot_val.copy_(critic_value(env.fobs, env.fpriv))
+
+    policy = Recorded(policy_work, state=[h], enabled=a.graphs)
+    boot = Recorded(boot_work, enabled=a.graphs)
+    red_policies = []                                                # self-play and history opponents, recorded the same way
+    if use_red:
+        red_o, red_m = env.red_obs()                                 # fixed env buffers, refreshed by every red_obs() call
+        red_a = torch.zeros(N, 4, NB, dtype=torch.long, device=dev)
+        for (lo, cnt, pol, hred) in ((0, n_self, net, h_red_self), (n_self, n_hist, opp, h_red_hist)):
+            if cnt == 0:
+                continue
+
+            def red_work(lo=lo, cnt=cnt, pol=pol, hred=hred):
+                with torch.no_grad(), no_cache_autocast():
+                    cr, hr = pol.step(red_o[lo:lo + cnt].reshape(-1, OBS_DIM), hred * (1.0 - dp[lo:lo + cnt]).repeat_interleave(4).unsqueeze(-1))
+                    hred.copy_(hr.float())
+                    red_a[lo:lo + cnt] = pol.act(cr, red_m[lo:lo + cnt].reshape(-1, MASK_DIM))[0].view(cnt, 4, NB)
+                pol.balance = None
+            red_policies.append(Recorded(red_work, state=[hred], enabled=a.graphs))
+
+    # ---- one optimiser step on a minibatch of envs --------------------------------------------------------------------
+    ret_b, adv_b = (torch.zeros(T, N, device=dev) for _ in range(2))
+    h0_b = torch.zeros(N, H, device=dev)
+    teach_wt = torch.zeros((), device=dev)
+    burn = torch.ones(T, 1, device=dev); burn[:min(a.burn_in, T - 1)] = 0.0
+    st = {k: torch.zeros((), device=dev) for k in ("vl", "pg", "ent", "kl", "clipfrac", "bc", "aux")}
+
+    def update_work(mb, value_only, bc_phase, use_teacher):
+        B = len(mb)
+        w = burn.expand(T, B).reshape(-1)
+        wsum = w.sum()
+        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=not graph_update):
+            o = obs_b[:, mb].float()
+            Hs, E = net.unroll(o, h0_b[mb], dprev_b[:, mb])
+            flat = Hs.reshape(T * B, H)
+            mk = mask_b[:, mb].reshape(T * B, MASK_DIM)
+            v = critic(o, priv_b[:, mb].float()).float().reshape(-1)
+            vl = (w * (v - symlog(ret_b[:, mb].reshape(-1))).square()).sum() / wsum
+            loss = 0.5 * vl
+            st["vl"].copy_(vl.detach())
+            if not value_only:
+                if not bc_phase:
+                    logp, ent, _ = net.evaluate((flat, E), mk, act_b[:, mb].reshape(T * B, NB))
+                    A = adv_b[:, mb].reshape(-1)
+                    A = (A - (A * w).sum() / wsum) / (((A - (A * w).sum() / wsum).square() * w).sum().div(wsum).sqrt() + 1e-6)
+                    ratio = (logp - logp_b[:, mb].reshape(-1)).exp()
+                    pg = -(w * torch.min(ratio * A, ratio.clamp(1 - a.clip, 1 + a.clip) * A)).sum() / wsum
+                    em = (w * ent).sum() / wsum
+                    loss = loss + pg - a.ent_coef * em
+                    with torch.no_grad():
+                        st["pg"].copy_(pg); st["ent"].copy_(em)
+                        st["kl"].copy_((w * ((ratio - 1) - torch.log(ratio.clamp_min(1e-9)))).sum() / wsum)
+                        st["clipfrac"].copy_((w * ((ratio - 1).abs() > a.clip)).sum() / wsum)
+                if use_teacher:
+                    tlp, _, _ = net.evaluate((flat, E), mk, teach_b[:, mb].reshape(T * B, NB))
+                    bc = -(w * tlp).sum() / wsum
+                    loss = loss + teach_wt * bc
+                    st["bc"].copy_(bc.detach())
+                aux = net.aux_head(flat).float()
+                al = (w.unsqueeze(-1) * (aux - aux_b[:, mb].reshape(T * B, AUX_DIM).float()).square()).sum() / (wsum * AUX_DIM)
+                loss = loss + a.aux_coef * al
+                st["aux"].copy_(al.detach())
+                if net.balance is not None:
+                    loss = loss + a.balance_coef * net.balance
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+        torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+        opt.step()
+        net.balance = None
+
+    recorded = {}                                                    # variant -> (minibatch index buffer, recorded step)
+
+    def update_step(mb, variant):
+        if not graph_update:
+            update_work(mb, *variant)
+            return
+        if variant not in recorded:                                  # first step of a kind runs plainly (creates optimiser state)
+            update_work(mb, *variant)
+            idx = mb.clone()
+            recorded[variant] = (idx, Recorded(lambda idx=idx, v=variant: update_work(idx, *v), warmup=0))
+            return
+        idx, step = recorded[variant]
+        idx.copy_(mb)
+        step()
+
     while (time.time() - t0) / 60.0 < a.minutes and (a.total_steps <= 0 or steps < a.total_steps):
         bc_phase = it < a.bc_iters or bool(a.bc_only)
         value_only = not bc_phase and it < a.bc_iters + a.critic_pretrain_iters
@@ -183,40 +288,32 @@ def main(argv=None):
             env.set_episode_samples(seeds, levels)
         h0 = h.clone()
         net.eval(); torch.cuda.synchronize(); t_r = time.time()
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.no_grad():
             for t in range(T):
-                obs = env.obs; mask = env.mask
-                obs_b[t].copy_(obs); mask_b[t].copy_(mask); dprev_b[t] = dp
-                h = h * (1.0 - dp).unsqueeze(-1)
-                core, hn = net.step(obs, h)
-                h = hn.float()
-                acts, logp = net.act(core, mask)
+                obs_b[t].copy_(env.obs); mask_b[t].copy_(env.mask); dprev_b[t] = dp
                 if need_teacher:
                     teach_b[t].copy_(env.teacher_actions())
-                priv = env.privileged(); priv_b[t].copy_(priv); aux_b[t].copy_(env.auxiliary())
-                val_b[t] = critic_value(obs, priv)
-                act_b[t] = acts; logp_b[t] = logp
+                priv_b[t].copy_(env.privileged()); aux_b[t].copy_(env.auxiliary())
+                policy()
+                val_b[t] = out_val; act_b[t] = out_act; logp_b[t] = out_logp
                 if bc_phase:                                      # DAgger: the teacher flies except for a growing student share
                     stud = torch.rand(N, device=dev) < beta
-                    env.act.copy_(torch.where(stud.unsqueeze(-1), acts, teach_b[t]).int())
+                    env.act.copy_(torch.where(stud.unsqueeze(-1), out_act, teach_b[t]).int())
                 else:
-                    env.act.copy_(acts.int())
+                    env.act.copy_(out_act.int())
                 if use_red:
-                    red_o, red_m = env.red_obs()
-                    red_a = torch.zeros(N, 4, NB, dtype=torch.long, device=dev)
-                    for (lo, cnt, pol, hred) in ((0, n_self, net, h_red_self), (n_self, n_hist, opp, h_red_hist)):
-                        if cnt == 0:
-                            continue
-                        hred.mul_((1.0 - dp[lo:lo + cnt]).repeat_interleave(4).unsqueeze(-1))
-                        cr, hr = pol.step(red_o[lo:lo + cnt].reshape(-1, OBS_DIM), hred)
-                        hred.copy_(hr.float())
-                        red_a[lo:lo + cnt] = pol.act(cr, red_m[lo:lo + cnt].reshape(-1, MASK_DIM))[0].view(cnt, 4, NB)
+                    env.red_obs()
+                    for red in red_policies:
+                        red()
                     env.set_red_actions(red_a.int())
                 env.step()
                 rew_b[t] = env.rew; term_b[t] = env.term.float(); trunc_b[t] = env.trunc.float()
-                tval_b[t] = critic_value(env.fobs, env.fpriv) if a.bootstrap_timeouts else 0.0      # used only on truncated rows
-                dp = ((env.term | env.trunc) > 0).float(); done_b[t] = dp
-            last_val = critic_value(env.obs, env.privileged())
+                if a.bootstrap_timeouts:                          # used only on truncated rows
+                    boot()
+                    tval_b[t] = boot_val
+                dp.copy_(((env.term | env.trunc) > 0).float()); done_b[t] = dp
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                last_val = critic_value(env.obs, env.privileged())
         torch.cuda.synchronize(); t_roll = time.time() - t_r
 
         # ---- GAE --------------------------------------------------------------------------------------------------------
@@ -251,56 +348,22 @@ def main(argv=None):
         # ---- update -----------------------------------------------------------------------------------------------------
         net.train(); t_u = time.time()
         teach_w = 1.0 if bc_phase else a.teacher_coef * max(0.0, 1.0 - it / max(1, a.teacher_decay_iters))
-        burn = torch.ones(T, 1, device=dev); burn[:min(a.burn_in, T - 1)] = 0.0
-        stats = {}
+        teach_wt.fill_(teach_w); ret_b.copy_(ret); adv_b.copy_(adv); h0_b.copy_(h0)
+        variant = (value_only, bc_phase, teach_w > 0)                # which loss terms exist: one recorded graph per variant
+        terms = ["vl"] + ([] if value_only else (["aux"] + (["bc"] if teach_w > 0 else []) + ([] if bc_phase else ["pg", "ent", "kl", "clipfrac"])))
         stop = False
         for ep in range(a.epochs):
             if stop:
                 break
             for mb in torch.randperm(N, device=dev).chunk(a.minibatches):
-                B = len(mb)
-                w = burn.expand(T, B).reshape(-1)
-                wsum = w.sum()
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    Hs, E = net.unroll(obs_b[:, mb].float(), h0[mb], dprev_b[:, mb])
-                    flat = Hs.reshape(T * B, H)
-                    mk = mask_b[:, mb].reshape(T * B, MASK_DIM)
-                    v = critic(obs_b[:, mb].float(), priv_b[:, mb].float()).float().reshape(-1)
-                    vl = (w * (v - symlog(ret[:, mb].reshape(-1))).square()).sum() / wsum
-                    loss = 0.5 * vl
-                    if not value_only:
-                        if not bc_phase:
-                            logp, ent, _ = net.evaluate((flat, E), mk, act_b[:, mb].reshape(T * B, NB))
-                            A = adv[:, mb].reshape(-1)
-                            A = (A - (A * w).sum() / wsum) / (((A - (A * w).sum() / wsum).square() * w).sum().div(wsum).sqrt() + 1e-6)
-                            ratio = (logp - logp_b[:, mb].reshape(-1)).exp()
-                            pg = -(w * torch.min(ratio * A, ratio.clamp(1 - a.clip, 1 + a.clip) * A)).sum() / wsum
-                            em = (w * ent).sum() / wsum
-                            loss = loss + pg - a.ent_coef * em
-                            with torch.no_grad():
-                                kl = float((w * ((ratio - 1) - torch.log(ratio.clamp_min(1e-9)))).sum() / wsum)
-                                stats.update(pg=float(pg), ent=float(em), kl=kl, clipfrac=float((w * ((ratio - 1).abs() > a.clip)).sum() / wsum))
-                        if teach_w > 0:
-                            tlp, _, _ = net.evaluate((flat, E), mk, teach_b[:, mb].reshape(T * B, NB))
-                            bc = -(w * tlp).sum() / wsum
-                            loss = loss + teach_w * bc
-                            stats["bc"] = float(bc.detach())
-                        aux = net.aux_head(flat).float()
-                        al = (w.unsqueeze(-1) * (aux - aux_b[:, mb].reshape(T * B, AUX_DIM).float()).square()).sum() / (wsum * AUX_DIM)
-                        loss = loss + a.aux_coef * al
-                        stats["aux"] = float(al.detach())
-                        if net.balance is not None:
-                            loss = loss + a.balance_coef * net.balance
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
-                torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-                opt.step()
-                stats["vl"] = float(vl.detach())
-                if not bc_phase and not value_only and a.target_kl > 0 and stats.get("kl", 0.0) > 1.5 * a.target_kl:
+                update_step(mb, variant)
+                if not bc_phase and not value_only and a.target_kl > 0 and float(st["kl"]) > 1.5 * a.target_kl:
                     stop = True
                     break
+        stats = {k: float(st[k]) for k in terms}
         torch.cuda.synchronize(); t_upd = time.time() - t_u
+        if not all(math.isfinite(v) for v in stats.values()):    # a non-finite observation would otherwise poison the weights silently
+            raise SystemExit(f"non-finite loss at iteration {it}: {stats}")
         steps += N * T; it += 1
 
         # ---- league bookkeeping ----------------------------------------------------------------------------------------

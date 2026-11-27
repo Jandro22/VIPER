@@ -32,14 +32,14 @@ def main():
     base_rate = {}
     for sc in a.scenarios:
         fe = FreshEval(sc, a.n, seed=a.seed)
-        actor = fe.policy_actor(net)
+        net.knockout_head = None
+        actor = fe.policy_actor(net, record=False)                       # the probe reads the attention weights of every step
 
         def probe(env, done_prev):
             actor(env, done_prev)
             x = env.obs[:, OWN_DIM:].reshape(-1, N_SLOTS, ENT_DIM)
             typ = torch.nn.functional.one_hot(x[..., E_TYPE:E_TYPE + N_TYPES].argmax(-1), N_TYPES).float() * (x[..., E_VALID:E_VALID + 1] > 0.5)
             mass.add_(torch.einsum("bhs,bst->ht", net.last_attention.float(), typ))
-        net.knockout_head = None
         r = fe.run(probe, a.dr, collect=False)
         base_rate[sc] = r["win"].mean()
         for h in range(4):

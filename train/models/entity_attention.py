@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from iface import (ACT_BINS, NB, N_LOGITS, N_TGT, N_WPN, N_REF, HEAD_BINS, N_PREFIX, MASK_DIM, VM_WPN, VM_REF, VM_SPEED, VM_CM,
                    N_SLOTS, OWN_DIM, ENT_DIM, OBS_DIM, E_VALID, E_TYPE, N_TYPES, LEGACY_BASE_DIM, LEGACY_OBS_DIM, PRIV_DIM, AUX_DIM,
                    A_TGT, A_WPN, A_REF, A_SPEED, A_CM, A_RADAR, A_COMMIT)
+from models.brain_recur import BrainUnroll
 
 NEG = -1.0e4
 LEG_HEAD, LEG_SLOT = 65, 14
@@ -46,6 +47,57 @@ def masked_logp(logits, legal):
     return F.log_softmax(logits.float().masked_fill(~legal, NEG), dim=-1)
 
 
+_WIDEST = max(ACT_BINS[1:])                                      # widest head after the target pointer
+
+
+def head_layout():
+    """heads 1..NB-1 as one padded table: pos [NB-1, widest] = position among the HEAD_BINS logits, real = not padding."""
+    pos = torch.zeros(NB - 1, _WIDEST, dtype=torch.long); real = torch.zeros(NB - 1, _WIDEST, dtype=torch.bool)
+    off = 0
+    for b in range(1, NB):
+        n = ACT_BINS[b]
+        pos[b - 1, :n] = torch.arange(off, off + n); real[b - 1, :n] = True
+        off += n
+    return pos, real
+
+
+def legal_table(mask, tgt, pos, real):
+    """legality of every head after the target, [B, NB-1, widest] (False on padding); same rules as head_mask()."""
+    B = mask.shape[0]
+    legal = real.expand(B, NB - 1, _WIDEST).clone()
+    for b in (A_WPN, A_REF, A_SPEED, A_CM):
+        legal[:, b - 1, :ACT_BINS[b]] = head_mask(b, mask, tgt)
+    return legal
+
+
+def gumbel_pick(lp, deterministic):
+    if not deterministic:
+        lp = lp - torch.log(-torch.log(torch.rand_like(lp).clamp(1e-9, 1 - 1e-7)))
+    return lp.argmax(-1)
+
+
+def gru_sequence(cell, x, h0, done_prev):
+    """`cell` applied over x [T,B,I], hidden state zeroed before step t where done_prev [T,B] is set, as ONE cuDNN call.
+    Every env's sequence is cut at its resets and the pieces run side by side as a batch -> outputs [T,B,H]."""
+    T, B, I = x.shape
+    start = done_prev.t() > 0                                    # [B,T], env-major
+    start[:, 0] = True
+    start = start.reshape(-1)
+    seg = start.cumsum(0) - 1                                    # which piece each (env, t) belongs to
+    first = torch.nonzero(start).squeeze(1)                      # flat index at which each piece begins
+    t_of = torch.arange(T, device=x.device).repeat(B)
+    off = t_of - t_of[first][seg]                                # position inside the piece
+    flat = x.transpose(0, 1).reshape(B * T, I)
+    pieces = flat.new_zeros(T, first.numel(), I).index_put((off, seg), flat)
+    env = first // T
+    carry = (first % T == 0) & (done_prev[0, env] <= 0)          # only a sequence's opening piece may inherit h0
+    h = h0[env] * carry.unsqueeze(-1).to(h0.dtype)
+    with torch.autocast("cuda", enabled=False):
+        out, _ = torch._VF.gru(pieces.float(), h.unsqueeze(0).float(), [cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh],
+                               True, 1, 0.0, cell.training, False, False)
+    return out[off, seg].view(B, T, -1).transpose(0, 1)
+
+
 # ------------------------------------------------------------------ legacy encoder (kept for the abstraction ablations)
 class TokenMoEEntityEncoder(nn.Module):
     """Entity-token encoder with masked self-attention and ownship cross-attention; a soft token router blends small experts."""
@@ -63,27 +115,59 @@ class TokenMoEEntityEncoder(nn.Module):
         self.cross_key = nn.Linear(d, d, bias=False); self.cross_value = nn.Linear(d, d, bias=False)
         self.out = nn.Sequential(nn.Linear(d, ctx), nn.SiLU())
 
-    def forward(self, head, slots):
-        valid = slots[..., 0] > 0.5
-        mask = valid.unsqueeze(-1)
+    def _experts(self, slots):
+        """per-token embedding and expert mixture (before the ownship gate) -> (tokens [..., d], router weights [..., experts])."""
         tokens = silu(self.token_embed(slots))
         tw = torch.softmax(self.token_router(tokens).float(), dim=-1).to(tokens.dtype)
-        E = self.n_experts
         Wx = torch.cat([ex.weight for ex in self.token_experts]).to(tokens.dtype)
         Bx = torch.cat([ex.bias for ex in self.token_experts]).to(tokens.dtype)
-        te = silu(F.linear(tokens, Wx, Bx)).unflatten(-1, (E, self.d))
-        tokens = (te * tw.unsqueeze(-1)).sum(-2) * torch.sigmoid(self.gate(head)).unsqueeze(1)
+        te = silu(F.linear(tokens, Wx, Bx)).unflatten(-1, (self.n_experts, self.d))
+        return (te * tw.unsqueeze(-1)).sum(-2), tw
+
+    def _pool(self, head, tokens, valid):
+        """masked self-attention over the entity tokens, then ownship cross-attention -> [B, d]."""
         q, k, v = self.self_q(tokens), self.self_k(tokens), self.self_v(tokens)
         scale = self.d ** -0.5
         score = torch.matmul(q, k.transpose(-1, -2)).float() * scale
         attn = torch.softmax(score.masked_fill(~valid.unsqueeze(1), NEG), dim=-1).to(tokens.dtype)
-        tokens = (tokens + self.self_out(torch.matmul(attn, v))) * mask.to(tokens.dtype)
+        tokens = (tokens + self.self_out(torch.matmul(attn, v))) * valid.unsqueeze(-1).to(tokens.dtype)
         cs = (self.query(head).unsqueeze(1) * self.cross_key(tokens)).sum(-1).float() * scale
         cw = torch.softmax(cs.masked_fill(~valid, NEG), dim=-1).to(tokens.dtype)
-        pooled = (cw.unsqueeze(-1) * self.cross_value(tokens)).sum(1) * valid.any(-1, keepdim=True).to(tokens.dtype)
-        mean_route = (tw * mask.to(tw.dtype)).sum((0, 1)) / valid.sum().clamp_min(1).to(tw.dtype)
+        return (cw.unsqueeze(-1) * self.cross_value(tokens)).sum(1) * valid.any(-1, keepdim=True).to(tokens.dtype)
+
+    def forward(self, head, slots, compact=False):
+        valid = slots[..., 0] > 0.5
+        if compact:
+            pooled, route, used = self._occupied(head, slots, valid)
+        else:
+            tokens, tw = self._experts(slots)
+            tokens = tokens * torch.sigmoid(self.gate(head)).unsqueeze(1)
+            pooled = self._pool(head, tokens, valid)
+            route, used = (tw * valid.unsqueeze(-1).to(tw.dtype)).sum((0, 1)), valid.sum()
+        mean_route = route / used.clamp_min(1).to(route.dtype)
         balance = self.n_experts * mean_route.square().sum() - 1.0
         return self.out(pooled), balance.clamp_min(0.0)
+
+    def _occupied(self, head, slots, valid, small=4):
+        """the same result computed on occupied slots only (most are empty).  Data-dependent shapes, so for training batches,
+        not for recorded graphs.  Empty slots never reach any output, so dropping them changes nothing."""
+        B, S, d = slots.shape[0], slots.shape[1], self.d
+        row, col = torch.nonzero(valid, as_tuple=True)
+        tokens, tw = self._experts(slots[row, col])
+        tokens = tokens * torch.sigmoid(self.gate(head)).index_select(0, row)
+        count = valid.sum(1)
+        place = (valid.cumsum(1) - 1)[row, col]                          # position among its row's occupied slots
+        widest = max(int(count.max().item()), 1)
+        packed = tokens.new_zeros(B, widest, d).index_put((row, place), tokens)
+        present = torch.arange(widest, device=count.device) < count.unsqueeze(1)
+        if widest <= small:
+            pooled = self._pool(head, packed, present)
+        else:                                                            # most rows hold few entities: attend to those separately
+            few = torch.nonzero(count <= small).squeeze(1); many = torch.nonzero(count > small).squeeze(1)
+            a = self._pool(head.index_select(0, few), packed.index_select(0, few)[:, :small], present.index_select(0, few)[:, :small])
+            b = self._pool(head.index_select(0, many), packed.index_select(0, many), present.index_select(0, many))
+            pooled = a.new_zeros(B, d).index_copy(0, few, a).index_copy(0, many, b.to(a.dtype))
+        return pooled, tw.float().sum(0), count.sum()
 
 
 class SoftMoE(nn.Module):
@@ -110,6 +194,8 @@ class ViperPolicy(nn.Module):
         assert not (arch == "brain" and obs_mode == "legacy"), "the typed-entity brain reads the v2 observation"
         self.arch, self.obs_mode, self.width, self.self_attn = arch, obs_mode, float(width), bool(self_attn)
         self.radar_head = self.commit_head = False
+        self.fused_gru = True                                      # training sequences: cuDNN (legacy) or brain_recur (brain)
+        self.compact_slots = True                                  # legacy arch, training batches: compute occupied slots only
         if arch == "brain":
             self.d_in, self.d, self.o, self.hidden = int(24 * width), int(64 * width), int(128 * width), int(128 * width)
             d_, o_, H = self.d, self.o, self.hidden
@@ -148,6 +234,9 @@ class ViperPolicy(nn.Module):
         self.obs_dim = OBS_DIM if obs_mode == "v2" else LEGACY_OBS_DIM
         self.aux_head = nn.Linear(self.hidden, AUX_DIM)
         self.balance = None
+        pos, real = head_layout()
+        self.register_buffer("head_pos", pos, persistent=False); self.register_buffer("head_real", real, persistent=False)
+        self.register_buffer("head_off", torch.tensor([0] + [sum(ACT_BINS[1:b]) for b in range(1, NB)]), persistent=False)
 
     def config(self):
         return dict(arch=self.arch, obs_mode=self.obs_mode, width=self.width, self_attn=self.self_attn, hidden=self.hidden)
@@ -163,8 +252,8 @@ class ViperPolicy(nn.Module):
         return torch.zeros(batch, self.hidden, device=device)
 
     # ---- encoders (everything that does not depend on the hidden state) ----
-    def encode(self, obs):
-        """obs [B, obs_dim] -> dict of per-step features."""
+    def encode(self, obs, compact=False):
+        """obs [B, obs_dim] -> dict of per-step features.  compact: legacy arch skips empty entity slots (dynamic shapes)."""
         if self.arch == "legacy":
             if self.obs_mode == "v2":
                 head = obs[:, :OWN_DIM]
@@ -174,7 +263,7 @@ class ViperPolicy(nn.Module):
                 wpn = m[:, VM_WPN:VM_REF].reshape(-1, N_TGT, N_WPN); ref = m[:, VM_REF:VM_SPEED].reshape(-1, N_TGT, N_REF)
                 head = torch.cat([obs[:, :LEG_HEAD], m[:, :N_TGT], m[:, VM_SPEED:], wpn[:, N_SLOTS], ref[:, N_SLOTS]], dim=-1)
                 slots = torch.cat([obs[:, LEG_HEAD:LEGACY_BASE_DIM].reshape(-1, N_SLOTS, LEG_SLOT), wpn[:, :N_SLOTS], ref[:, :N_SLOTS]], dim=-1)
-            ctx, bal_t = self.enc(head, slots)
+            ctx, bal_t = self.enc(head, slots, compact=compact)
             z, bal_k = self.task_moe(self.fuse(torch.cat([head, ctx], dim=-1)))
             self.balance = bal_t + bal_k
             return {"z": z}
@@ -184,7 +273,8 @@ class ViperPolicy(nn.Module):
         typ = x[..., E_TYPE:E_TYPE + N_TYPES].argmax(-1)                                       # [B,16]
         allp = F.linear(x, self.type_w.flatten(0, 1).to(x.dtype), self.type_b.flatten().to(x.dtype)).unflatten(-1, (N_TYPES, self.d_in))
         p = torch.gather(allp, 2, typ[:, :, None, None].expand(-1, -1, 1, self.d_in)).squeeze(2)
-        E = self.l2(silu(self.l1(silu(p)))) + self.type_emb[typ].to(x.dtype)
+        # one-hot product rather than type_emb[typ]: indexing's backward adds 250k rows into 8 with atomics (~100 ms per batch)
+        E = self.l2(silu(self.l1(silu(p)))) + (F.one_hot(typ, N_TYPES).to(self.type_emb.dtype) @ self.type_emb).to(x.dtype)
         E = E * valid.unsqueeze(-1).to(E.dtype)
         if self.self_attn:
             h2 = self.d // 2
@@ -223,7 +313,14 @@ class ViperPolicy(nn.Module):
     def unroll(self, obs, h0, done_prev):
         """obs [T,B,obs_dim], h0 [B,H], done_prev [T,B] (1 = hidden reset before step t) -> (H [T,B,H], E [T*B,16,d] or None)."""
         T, B = obs.shape[:2]
-        f = self.encode(obs.reshape(T * B, -1))
+        f = self.encode(obs.reshape(T * B, -1), compact=self.compact_slots)
+        if self.arch == "legacy" and obs.is_cuda and self.fused_gru:     # the legacy memory does not depend on h through f
+            return gru_sequence(self.gru, f["z"].reshape(T, B, -1), h0, done_prev), None
+        if self.arch == "brain" and self.fused_gru and getattr(self, "knockout_head", None) is None:
+            seq = lambda v: v.reshape(T, B, *v.shape[1:])
+            H = BrainUnroll.apply(seq(f["o"]), seq(f["K"]), seq(f["V"]), seq(f["valid"]), h0, done_prev, self.wq.weight, self.wq.bias,
+                                  self.wo.weight, self.wo.bias, self.gru.weight_ih, self.gru.weight_hh, self.gru.bias_ih, self.gru.bias_hh)
+            return H, f["E"]
         per_t = {k: v.reshape(T, B, *v.shape[1:]) for k, v in f.items()}
         h = h0
         out = []
@@ -247,38 +344,52 @@ class ViperPolicy(nn.Module):
             return self.actor(h)[:, N_TGT:]
         Ex = torch.cat([E, self.null_e.to(E.dtype).expand(E.shape[0], 1, -1)], dim=1)
         et = torch.gather(Ex, 1, tgt[:, None, None].expand(-1, 1, self.d)).squeeze(1)
-        base = torch.cat([h, et], dim=-1)
-        W = self.head_w.to(base.dtype)
-        n = self.hidden + self.d
-        return (F.linear(base, W[:, :n]) + F.linear(prefix.to(base.dtype), W[:, n:] * self.prefix_mask.to(base.dtype)) + self.head_b.to(base.dtype))
+        with torch.autocast(h.device.type, enabled=False):          # small layer, full precision: act() and evaluate() agree
+            base = torch.cat([h.float(), et.float()], dim=-1)
+            n = self.hidden + self.d
+            return F.linear(base, self.head_w[:, :n]) + F.linear(prefix.float(), self.head_w[:, n:] * self.prefix_mask) + self.head_b
 
     def _on(self, b):
         return not ((b == A_RADAR and not self.radar_head) or (b == A_COMMIT and not self.commit_head))
+
+    def _on_flags(self, device):
+        """float [NB-1]: 1 for every head after the target that is switched on (cached: no host-to-GPU copy per call)."""
+        key = (self.radar_head, self.commit_head, device)
+        if getattr(self, "_flags_key", None) != key:
+            self._flags = torch.tensor([float(self._on(b)) for b in range(1, NB)], device=device); self._flags_key = key
+        return self._flags
 
     def act(self, core, mask, deterministic=False):
         """core = (h, E) from step(); mask uint8 [B, MASK_DIM] -> (actions [B,11] long, log-prob [B])."""
         h, E = core
         B = h.shape[0]
         lt = masked_logp(self._tgt_logits(h, E), head_mask(A_TGT, mask, None))
-        g = 0.0 if deterministic else -torch.log(-torch.log(torch.rand_like(lt).clamp(1e-9, 1 - 1e-7)))
-        tgt = (lt + g).argmax(-1)
-        acts = [tgt]
+        tgt = gumbel_pick(lt, deterministic)
         logp = lt.gather(-1, tgt[:, None]).squeeze(-1)
-        prefix = h.new_zeros(B, N_PREFIX)
-        static = self._head_logits(h, E, tgt, prefix) if self.arch == "legacy" else None
+        if self.arch == "legacy":                                   # factorised heads: choose all of them at once
+            on = self._on_flags(h.device)
+            lg = self.actor(h)[:, N_TGT:].float()[:, self.head_pos]
+            lp = masked_logp(lg, legal_table(mask, tgt, self.head_pos, self.head_real))
+            a = gumbel_pick(lp, deterministic) * on.long()
+            logp = logp + (lp.gather(-1, a.unsqueeze(-1)).squeeze(-1) * on).sum(-1)
+            return torch.cat([tgt[:, None], a], dim=-1), logp
+        # autoregressive heads: the part that ignores earlier choices once, then add each choice's column as it is made
+        ptr_zero = h.new_zeros(B, N_PREFIX)
+        static = self._head_logits(h, E, tgt, ptr_zero)
+        cols = (self.head_w[:, self.hidden + self.d:] * self.prefix_mask).t()                        # [N_PREFIX, HEAD_BINS]
+        cols = F.pad(cols, (0, 0, 0, 8))                                                             # choices past the prefix add nothing
+        acts = [tgt]
         off = 0
         for b in range(1, NB):
             n = ACT_BINS[b]
             if self._on(b):
-                lg = (static if static is not None else self._head_logits(h, E, tgt, prefix))[:, off:off + n]
-                lp = masked_logp(lg, head_mask(b, mask, tgt))
-                g = 0.0 if deterministic else -torch.log(-torch.log(torch.rand_like(lp).clamp(1e-9, 1 - 1e-7)))
-                a = (lp + g).argmax(-1)
+                lp = masked_logp(static[:, off:off + n], head_mask(b, mask, tgt))
+                a = gumbel_pick(lp, deterministic)
                 logp = logp + lp.gather(-1, a[:, None]).squeeze(-1)
             else:
                 a = torch.zeros(B, dtype=torch.long, device=h.device)
             if off < N_PREFIX:
-                prefix = prefix + F.one_hot(off + a, N_PREFIX + 8)[:, :N_PREFIX].to(prefix.dtype)
+                static = static + cols.index_select(0, off + a)
             acts.append(a)
             off += n
         return torch.stack(acts, dim=-1), logp
@@ -291,21 +402,16 @@ class ViperPolicy(nn.Module):
         lt = masked_logp(self._tgt_logits(h, E), head_mask(A_TGT, mask, None))
         logp = lt.gather(-1, tgt[:, None]).squeeze(-1)
         ent = -(lt.exp() * lt).sum(-1)
-        off = torch.tensor([0] + [sum(ACT_BINS[1:b]) for b in range(1, NB)], device=h.device)
-        hot = F.one_hot((off[1:] + actions[:, 1:]).clamp(max=HEAD_BINS - 1), HEAD_BINS).sum(1)
-        logits = self._head_logits(h, E, tgt, hot[:, :N_PREFIX].to(h.dtype))
-        tables = [lt]
-        o = 0
-        for b in range(1, NB):
-            n = ACT_BINS[b]
-            if self._on(b):
-                lp = masked_logp(logits[:, o:o + n], head_mask(b, mask, tgt))
-                logp = logp + lp.gather(-1, actions[:, b:b + 1]).squeeze(-1)
-                ent = ent - (lp.exp() * lp).sum(-1)
-                tables.append(lp)
-            else:
-                tables.append(None)
-            o += n
+        if self.arch == "legacy":
+            logits = self.actor(h)[:, N_TGT:]
+        else:
+            hot = F.one_hot((self.head_off[1:] + actions[:, 1:]).clamp(max=HEAD_BINS - 1), HEAD_BINS).sum(1)
+            logits = self._head_logits(h, E, tgt, hot[:, :N_PREFIX].to(h.dtype))
+        on = self._on_flags(h.device)
+        lp = masked_logp(logits.float()[:, self.head_pos], legal_table(mask, tgt, self.head_pos, self.head_real))      # [B,NB-1,widest]
+        logp = logp + (lp.gather(-1, actions[:, 1:].clamp(max=_WIDEST - 1).unsqueeze(-1)).squeeze(-1) * on).sum(-1)
+        ent = ent - ((lp.exp() * lp).sum(-1) * on).sum(-1)
+        tables = [lt] + [lp[:, b - 1, :ACT_BINS[b]] if self._on(b) else None for b in range(1, NB)]
         return logp, ent, tables
 
 

@@ -7,15 +7,18 @@ import numpy as np
 import torch
 
 from iface import LEVELS, N_METRICS, METRIC_NAMES, A_DAZ
+from fast import Recorded, no_cache_autocast
 
 
 class FreshEval:
-    def __init__(self, scenario, n=512, seed=424242, obs_mode="v2", hz=5, frame=1, level=None, crank=False):
+    def __init__(self, scenario, n=512, seed=424242, obs_mode="v2", hz=5, frame=1, level=None, crank=False, copies=1):
+        """copies > 1: the same n seeds side by side `copies` times in one simulator, one block per policy (policy_actor)."""
         from gpu_env import GpuVecEnv
         self.level = LEVELS[scenario] if level is None else int(level)
-        self.env = GpuVecEnv(n, scenario, self.level, seed=seed, obs_mode=obs_mode, hz=hz, frame=frame)
-        self.n, self.hz, self.scenario = n, hz, scenario
-        self.seeds = ((np.arange(n, dtype=np.uint64) * 7919 + seed) % 0x00FFFFFF + 1).astype(np.uint32)
+        self.env = GpuVecEnv(n * copies, scenario, self.level, seed=seed, obs_mode=obs_mode, hz=hz, frame=frame)
+        self.n, self.hz, self.scenario = n * copies, hz, scenario
+        self.seeds = np.tile(((np.arange(n, dtype=np.uint64) * 7919 + seed) % 0x00FFFFFF + 1).astype(np.uint32), copies)
+        self._actor = None                                       # recorded policy step of the last network evaluated
 
     def restart(self, dr):
         env = self.env
@@ -59,17 +62,39 @@ class FreshEval:
         return {"win": win.cpu().numpy(), "done": done.cpu().numpy(), "metrics": metrics.cpu().numpy(), "dither": dither.cpu().numpy(),
                 "scenario": self.scenario, "metric_names": METRIC_NAMES}
 
-    def policy_actor(self, net, deterministic=True):
-        """act_fn for a ViperPolicy (greedy by default)."""
-        state = {"h": net.initial_state(self.n, self.env.obs.device)}
+    def policy_actor(self, net, deterministic=True, record=True):
+        """act_fn for a ViperPolicy, or for a list of them flying one equal block of the envs each (greedy by default); the
+        network steps are recorded once and replayed.  record=False when the caller reads a network's internals after each
+        step (the attention probe)."""
+        nets = list(net) if isinstance(net, (list, tuple)) else [net]
+        key = tuple((id(x), x.radar_head, x.commit_head, getattr(x, "knockout_head", None)) for x in nets) + (deterministic, record)
+        if self._actor is None or self._actor[0] != key:
+            env, dev = self.env, self.env.obs.device
+            block = self.n // len(nets)
+            assert block * len(nets) == self.n, "the envs must split evenly over the policies"
+            prev = torch.zeros(self.n, device=dev)
+            states, steps = [], []
+            for i, one in enumerate(nets):
+                lo, hi = i * block, (i + 1) * block
+                h = one.initial_state(block, dev)
+
+                def work(one=one, lo=lo, hi=hi, h=h):
+                    with torch.no_grad(), no_cache_autocast():
+                        core, hn = one.step(env.obs[lo:hi], h * (1.0 - prev[lo:hi]).unsqueeze(-1))
+                        a, _ = one.act(core, env.mask[lo:hi], deterministic=deterministic)
+                        h.copy_(hn.float()); env.act[lo:hi].copy_(a.int())
+                    one.balance = None
+                states.append(h)
+                steps.append(Recorded(work, state=[h], enabled=record and getattr(one, "knockout_head", None) is None))
+            self._actor = (key, nets, steps, states, prev)
+        _, _, steps, states, prev = self._actor
+        for h in states:
+            h.zero_()
 
         def act(env, done_prev):
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                h = state["h"] * (1.0 - done_prev).unsqueeze(-1)
-                core, hn = net.step(env.obs, h)
-                a, _ = net.act(core, env.mask, deterministic=deterministic)
-            state["h"] = hn.float()
-            env.act.copy_(a.int())
+            prev.copy_(done_prev)
+            for step in steps:
+                step()
         return act
 
     def run_net(self, net, dr, max_seconds=620.0):

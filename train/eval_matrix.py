@@ -85,37 +85,47 @@ def summarise(r):
     }
 
 
-def evaluate_arm(spec, scenarios, drs, n, seed_base, hz, frame, verbose=True):
-    """-> list (one per training seed) of {"scen_drX": summary}."""
+def evaluate_arm(spec, scenarios, drs, n, seed_base, hz, frame, verbose=True, batch=True):
+    """-> list (one per training seed) of {"scen_drX": summary}.  batch: checkpoints that read the same observation at the
+    same rate fly side by side in one simulator (the same worlds, bit for bit, as one at a time)."""
     from fresh_eval import FreshEval, scripted_actor, random_actor_factory
     from models.entity_attention import load_policy
     members = [spec] if spec in ("scripted", "random") else spec.split(",")
-    out = []
-    for mi, member in enumerate(members):
+    groups = []                                              # [(obs_mode, hz, [(member, net)])]
+    for member in members:
         net, obs_mode, mhz = None, "v2", hz
         if member not in ("scripted", "random"):
             net, ck = load_policy(member, "cuda"); net.eval()
             obs_mode = net.obs_mode
             mhz = int(ck.get("args", {}).get("hz", hz))
-        cells = {}
+        if batch and groups and groups[-1][:2] == (obs_mode, mhz):
+            groups[-1][2].append((member, net))
+        else:
+            groups.append((obs_mode, mhz, [(member, net)]))
+    out = []
+    for obs_mode, mhz, group in groups:
+        k = len(group)
+        cells = [{} for _ in group]
         for sc in scenarios:
-            fe = FreshEval(sc, n, seed=seed_base, obs_mode=obs_mode, hz=mhz, frame=frame)
+            fe = FreshEval(sc, n, seed=seed_base, obs_mode=obs_mode, hz=mhz, frame=frame, copies=k)
             for dr in drs:
-                if member == "scripted":
+                if group[0][0] == "scripted":
                     act = scripted_actor
-                elif member == "random":
+                elif group[0][0] == "random":
                     act = random_actor_factory(seed_base)
                 else:
-                    act = fe.policy_actor(net)
-                s = summarise(fe.run(act, dr))
-                s["hz"] = mhz
-                cells[f"{sc}_dr{dr:g}"] = s
-                if verbose:
-                    print(f"  {member[-40:]:40s} {sc:8s} dr {dr:g}: {100 * s['win']:5.1f}% [{100 * s['lo']:5.1f}, {100 * s['hi']:5.1f}] "
-                          f"surv {100 * s['survival']:5.1f}% gcas {s['gcas_per_ep']:.2f} waste {100 * s['waste_rate']:4.1f}% dither {s['dither_per_s']:.2f}/s", flush=True)
+                    act = fe.policy_actor([net for _, net in group])
+                r = fe.run(act, dr)
+                for i, (member, _) in enumerate(group):
+                    s = summarise({**r, **{key: r[key][i * n:(i + 1) * n] for key in ("win", "done", "metrics", "dither")}})
+                    s["hz"] = mhz
+                    cells[i][f"{sc}_dr{dr:g}"] = s
+                    if verbose:
+                        print(f"  {member[-40:]:40s} {sc:8s} dr {dr:g}: {100 * s['win']:5.1f}% [{100 * s['lo']:5.1f}, {100 * s['hi']:5.1f}] "
+                              f"surv {100 * s['survival']:5.1f}% gcas {s['gcas_per_ep']:.2f} waste {100 * s['waste_rate']:4.1f}% dither {s['dither_per_s']:.2f}/s", flush=True)
             del fe
             torch.cuda.empty_cache()
-        out.append(cells)
+        out.extend(cells)
     return out
 
 

@@ -18,7 +18,8 @@ static float cwrap(float a) { while (a > CPI) a -= 2.0f * CPI; while (a < -CPI) 
 static Vec3 chead(float h, float gam) { return v3(cosf(h) * cosf(gam), sinf(h) * cosf(gam), -sinf(gam)); }
 static float ctrack(const JetState* j) { return (j->rb.vel.x * j->rb.vel.x + j->rb.vel.y * j->rb.vel.y > 25.0f) ? atan2f(j->rb.vel.y, j->rb.vel.x) : j->yaw; }
 static float noise_u(uint32_t* s) { uint32_t x = *s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; *s = x ? x : 0x9E3779B9u; return (float)(x >> 8) * (1.0f / 16777216.0f); }
-static float noise_n(uint32_t* s) { float u1 = noise_u(s) + 1e-6f, u2 = noise_u(s); return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * CPI * u2); }
+/* u1 is capped at 1: above it the log turns positive and the square root returns NaN (about once per million draws) */
+static float noise_n(uint32_t* s) { float u1 = fminf(noise_u(s) + 1e-6f, 1.0f), u2 = noise_u(s); return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * CPI * u2); }
 
 static int hostile_type(int t) { return t == ETYPE_HOSTILE_AIR || t == ETYPE_SAM || t == ETYPE_GROUND || t == ETYPE_MISSILE_IN; }
 
