@@ -29,13 +29,19 @@ void viper_set_ai_hook(ViperEnv* e, ViperAiHook hook, void* user) { e->ai_hook =
 void viper_set_red_hook(ViperEnv* e, ViperAiHook hook, void* user) { e->red_hook = hook; e->red_user = user; }
 
 /* ---------------------------------------------------------------- the trained brain as a pilot */
-void viper_brain_pilot_init(ViperBrainPilot* p, const ViperNN* nn) { memset(p, 0, sizeof(*p)); p->nn = nn; }
+void viper_brain_pilot_init(ViperBrainPilot* p, const ViperNN* nn) {
+    memset(p, 0, sizeof(*p)); p->nn = nn; p->script_modes = VIPER_PILOT_SCRIPT_DEFAULT;
+}
 
 /* ViperAiHook: one decision of the exported brain for one jet, from that jet's own sensor view.  The jet's memory is
- * cleared whenever the episode clock has gone back (a new episode). */
+ * cleared whenever the episode clock has gone back (a new episode).  Missions in script_modes (and a missing brain) are
+ * flown by the scripted tactician. */
 void viper_brain_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
     ViperBrainPilot* p = (ViperBrainPilot*)user;
-    if (jet < 0 || jet >= VIPER_MAX_JETS || !p->nn) return;
+    if (jet < 0 || jet >= VIPER_MAX_JETS) return;
+    if (!p->nn || ((p->script_modes >> e->agent[jet].intent.mode) & 1u)) {
+        p->seen[jet] = 0; viper_autopilot_action(e, jet, act); return;
+    }
     if (!p->seen[jet] || e->tick < p->tick[jet]) memset(p->h[jet], 0, sizeof(p->h[jet]));
     p->seen[jet] = 1; p->tick[jet] = e->tick;
     float obs[VIPER_OBS_DIM]; unsigned char mask[VIPER_MASK_DIM];

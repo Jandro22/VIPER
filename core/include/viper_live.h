@@ -48,7 +48,13 @@ void viper_set_red_hook(ViperEnv* e, ViperAiHook hook, void* user);    /* pilot 
  *     static ViperBrainPilot pilot; viper_brain_pilot_init(&pilot, nn);
  *     viper_set_red_hook(env, viper_brain_hook, &pilot);        // after every viper_env_init / viper_live_init
  * then step the env as before.  One pilot struct per env; it keeps each jet's memory. */
-typedef struct { const ViperNN* nn; uint32_t tick[VIPER_MAX_JETS]; uint8_t seen[VIPER_MAX_JETS]; float h[VIPER_MAX_JETS][VNN_MAX_H]; } ViperBrainPilot;
+typedef struct {
+    const ViperNN* nn;
+    uint32_t script_modes;      /* bit per intent mode (1u << MODE_x) flown by the scripted tactician instead of the brain */
+    uint32_t tick[VIPER_MAX_JETS]; uint8_t seen[VIPER_MAX_JETS]; float h[VIPER_MAX_JETS][VNN_MAX_H];
+} ViperBrainPilot;
+/* missions where the delivered brain measures below the scripted tactician (see viper_brain_pilot_init) */
+#define VIPER_PILOT_SCRIPT_DEFAULT (1u << MODE_CAS)
 void viper_brain_pilot_init(ViperBrainPilot* p, const ViperNN* nn);
 void viper_brain_hook(ViperEnv* e, int jet, int32_t* act, void* user);
 void viper_set_player(ViperEnv* e, int jet, const ViperCmd* cmd, int weapon, int cm);

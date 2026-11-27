@@ -1,6 +1,6 @@
 """test_nn_c99.py - PyTorch brain versus the C99 runtime (viper_nn.dll): same observations, masks and recurrent state give the
 same logits and the same greedy masked actions; a corrupted schema hash must fail to load.  Builds the DLL itself.
-usage: python tests/test_nn_c99.py"""
+usage: python tests/test_nn_c99.py [checkpoint.pt]      (no argument: randomly weighted networks of every shape)"""
 import ctypes
 import os
 import subprocess
@@ -14,7 +14,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "bindings", "puffer"))
 sys.path.insert(0, os.path.join(ROOT, "train"))
 from iface import OBS_DIM, MASK_DIM, NB, N_LOGITS, N_TGT, ACT_BINS  # noqa: E402
-from models.entity_attention import ViperPolicy  # noqa: E402
+from models.entity_attention import ViperPolicy, load_policy  # noqa: E402
 from export_c99 import export  # noqa: E402
 from viper_puffer import ViperVecEnv  # noqa: E402
 
@@ -45,11 +45,16 @@ for s in range(60):
 obs = np.concatenate([f[0] for f in frames]); mask = np.concatenate([f[1] for f in frames])
 fails = 0
 torch.manual_seed(3)
-for width, sa in ((1.0, False), (1.0, True), (0.5, False), (2.0, False)):
-    net = ViperPolicy("brain", width=width, self_attn=sa).eval()
-    with torch.no_grad():
-        for p in net.parameters():
-            p.add_(torch.randn_like(p) * 0.05)
+CHECKPOINT = sys.argv[1] if len(sys.argv) > 1 else None
+for width, sa in (((None, None),) if CHECKPOINT else ((1.0, False), (1.0, True), (0.5, False), (2.0, False))):
+    if CHECKPOINT:
+        net = load_policy(CHECKPOINT, "cpu")[0].eval()
+        width, sa = net.width, net.self_attn
+    else:
+        net = ViperPolicy("brain", width=width, self_attn=sa).eval()
+        with torch.no_grad():
+            for p in net.parameters():
+                p.add_(torch.randn_like(p) * 0.05)
     path = os.path.join(tmp, "n.bin")
     n = export(net, path)
     nn = C.viper_nn_load(path.encode())
@@ -79,7 +84,8 @@ for width, sa in ((1.0, False), (1.0, True), (0.5, False), (2.0, False)):
             cmp_idx = np.r_[np.nonzero(valid)[0], 16, np.arange(N_TGT, N_LOGITS - 3)]
             maxerr = max(maxerr, float(np.abs(logits[cmp_idx] - ref[i][cmp_idx]).max()))
             same += int((act == a[i].numpy()).all()); total += 1
-    ok = maxerr < 2e-3 and same >= 0.995 * total
+    actions_match = same == total if CHECKPOINT else same >= 0.995 * total
+    ok = maxerr < 2e-3 and actions_match
     fails += not ok
     print(f"[{'PASS' if ok else 'FAIL'}] width {width} self_attn {sa}: {n:,} exported weights, max logit error {maxerr:.2e}, identical greedy actions {same}/{total}")
     C.viper_nn_free(ctypes.c_void_p(nn))

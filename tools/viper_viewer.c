@@ -111,10 +111,9 @@ static int32_t act_buf[4 * VIPER_ACT_BRANCHES];
 static unsigned char mask_buf[4 * VIPER_MASK_DIM];
 static unsigned char term_buf[4], trunc_buf[4];
 static ViperNN* nn;
-static float hstate[VNN_MAX_H];
 static int32_t last_act[VIPER_ACT_BRANCHES];
 static int use_nn = 1, red_nn = 0, scen_idx = 1, level = 2;
-static ViperBrainPilot red_pilot;
+static ViperBrainPilot red_pilot, blue_pilot;
 static unsigned seed = 1;
 static Pose prev_j[VIPER_MAX_JETS], prev_m[VIPER_MAX_MISSILES], prev_t[VIPER_MAX_TRAFFIC];
 #define TRAIL 240
@@ -143,8 +142,7 @@ static void sim_reset(void) {
     viper_env_reset(&env);                     /* clean episode start (init staggers the tick for vectorised training) */
     env.tick = 0;
     viper_env_write_obs(&env);
-    memset(hstate, 0, sizeof(hstate));
-    viper_brain_pilot_init(&red_pilot, nn);
+    viper_brain_pilot_init(&red_pilot, nn); viper_brain_pilot_init(&blue_pilot, nn);
     viper_set_red_hook(&env, red_nn && nn ? viper_brain_hook : NULL, &red_pilot);
     clear_trails(); memset(blasts,0,sizeof(blasts));
     for (int i = 0; i < VIPER_MAX_JETS; i++) { prev_j[i].pos = env.jets[i].rb.pos; prev_j[i].q = env.jets[i].rb.q; }
@@ -158,13 +156,19 @@ static void snapshot_prev(void) {
     for (int i = 0; i < VIPER_MAX_TRAFFIC; i++) { prev_t[i].pos = env.traffic[i].rb.pos; prev_t[i].q = env.traffic[i].rb.q; }
 }
 
+static const char* blue_pilot_name(void) {
+    if (!use_nn || !nn) return "scripted tactician";
+    if ((blue_pilot.script_modes >> env.agent[0].intent.mode) & 1u) return "scripted CAS fallback";
+    return "C99 tactical brain (5 Hz)";
+}
+
 static void sim_tick(void) {
     snapshot_prev();
     uint8_t ja[VIPER_MAX_JETS], sa[VIPER_MAX_SAMS], ga[VIPER_MAX_GROUND]; float health[VIPER_MAX_JETS];
     for(int i=0;i<VIPER_MAX_JETS;i++) { ja[i]=env.jets[i].alive; health[i]=env.jets[i].health; }
     for(int i=0;i<VIPER_MAX_SAMS;i++) sa[i]=env.sams[i].alive;
     for(int i=0;i<VIPER_MAX_GROUND;i++) ga[i]=env.ground[i].alive;
-    if (use_nn && nn) viper_nn_step(nn, env.observations, env.masks, hstate, NULL, act_buf);
+    if (use_nn && nn) viper_brain_hook(&env, 0, act_buf, &blue_pilot);   /* brain, or the script where it is better */
     else viper_autopilot_action(&env, 0, act_buf);
     memcpy(last_act, act_buf, sizeof(last_act));
     viper_env_step(&env);
@@ -177,8 +181,10 @@ static void sim_tick(void) {
     for (int i = 0; i < env.n_jets; i++) if (env.jets[i].alive) trail_push(&jtrail[i], ned2r(env.jets[i].rb.pos));
     for (int i = 0; i < VIPER_MAX_MISSILES; i++) { if (env.missiles[i].active) trail_push(&mtrail[i], ned2r(env.missiles[i].pos)); else mtrail[i].n = 0; }
     if (term_buf[0] || trunc_buf[0]) {                       /* env auto-reset: new episode */
-        episodes++; if (term_buf[0] && rew_buf[0] > 0.5f) successes++;
-        memset(hstate, 0, sizeof(hstate)); clear_trails(); snapshot_prev();
+        episodes++; if (env.last_episode_success) successes++;
+        viper_brain_pilot_init(&blue_pilot, nn);
+        viper_brain_pilot_init(&red_pilot, nn);
+        clear_trails(); snapshot_prev();
     }
 }
 
@@ -554,7 +560,7 @@ static void auto_camera(Camera3D* cam, Pose bp, float dt, float* vis_scale) {
 static void draw_record_overlay(void) {
     const JetState* j = &env.jets[0]; int W = GetScreenWidth(), H = GetScreenHeight(); char b[240];
     DrawRectangle(0, 0, W, 62, (Color){ 0, 0, 0, 150 });
-    DrawText(TextFormat("VIPER - %s  (level %d)   pilot: %s   t=%.0fs", SCEN_NAMES[scen_idx], level, use_nn && nn ? "C99 tactical brain (5 Hz)" : "scripted tactician", env.time_s), 10, 6, 20, RAYWHITE);
+    DrawText(TextFormat("VIPER - %s  (level %d)   pilot: %s   t=%.0fs", SCEN_NAMES[scen_idx], level, blue_pilot_name(), env.time_s), 10, 6, 20, RAYWHITE);
     DrawText(SCEN_DESC[scen_idx], 10, 34, 15, (Color){ 220, 230, 255, 255 });
     int r = rwr_max();
     snprintf(b, sizeof b, "V %.0f m/s  M%.2f  AGL %.0f m  AoA %.1f  Nz %.1f G  fuel %.0f  AMRAAM %d AIM9 %d HARM %d BOMB %d", j->V, j->mach, j->agl, j->alpha / DEG2RAD, j->nz, j->fuel_kg, j->n_amraam, j->n_aim9, j->n_harm, j->n_bomb);
@@ -564,7 +570,7 @@ static void draw_record_overlay(void) {
              viper_del_rad(last_act[A_DEL]) / DEG2RAD, viper_gfrac(last_act[A_GFRAC]), SPD_NAMES[last_act[A_SPEED]], WPN_NAMES[last_act[A_WPN]], CM_NAMES[last_act[A_CM]],
              r >= 3 ? "LAUNCH" : r == 2 ? "LOCK" : r == 1 ? "search" : "clear", gcas_active(j) ? "  AUTO-GCAS" : "");
     DrawText(b, 10, H - 54, 15, r >= 3 ? (Color){ 255, 120, 120, 255 } : (Color){ 190, 255, 190, 255 });
-    DrawText(TextFormat("BLUE = %s   RED = %s (Y)   grey = traffic   red rings = SAM threat   |   episodes %d  wins %d", use_nn && nn ? "brain" : "tactician", red_nn && nn ? "brain" : "tactician", episodes, successes), 10, H - 30, 14, LIGHTGRAY);
+    DrawText(TextFormat("BLUE = %s   RED = %s (Y)   grey = traffic   red rings = SAM threat   |   episodes %d  wins %d", blue_pilot_name(), red_nn && nn ? "brain" : "tactician", episodes, successes), 10, H - 30, 14, LIGHTGRAY);
     if (result_frames > 0) DrawText(result_text, W / 2 - MeasureText(result_text, 36) / 2, H / 2 - 20, 36, result_text[9] == 'S' ? GREEN : ORANGE);
 }
 
@@ -642,6 +648,7 @@ int main(int argc, char** argv) {
     }
     if (!viper_dlz_load("core/data/dlz_lut.bin")) { fprintf(stderr, "core/data/dlz_lut.bin not found: run tools/build_dlz.ps1 (from the repository root)\n"); return 2; }
     nn = viper_nn_load(weights);
+    if (!nn && red_nn) { fprintf(stderr, "cannot load opponent weights at '%s'\n", weights); return 2; }
     if (!nn && use_nn) { fprintf(stderr, "no brain weights at '%s' (export with train/export_c99.py): flying the scripted tactician\n", weights); use_nn = 0; }
     else if (nn) printf("loaded %s (hidden %d)\n", weights, viper_nn_hidden(nn));
     sim_reset();
@@ -676,15 +683,22 @@ int main(int argc, char** argv) {
         }
         if (IsKeyPressed(KEY_O)) overlay = !overlay;
         if (IsKeyPressed(KEY_M)) topo_lines = !topo_lines;
-        if (IsKeyPressed(KEY_T) && nn) use_nn = !use_nn;
-        if (IsKeyPressed(KEY_Y) && nn) { red_nn = !red_nn; viper_set_red_hook(&env, red_nn ? viper_brain_hook : NULL, &red_pilot); }
+        if (IsKeyPressed(KEY_T) && nn) {
+            use_nn = !use_nn;
+            viper_brain_pilot_init(&blue_pilot, nn);
+        }
+        if (IsKeyPressed(KEY_Y) && nn) {
+            red_nn = !red_nn;
+            viper_brain_pilot_init(&red_pilot, nn);
+            viper_set_red_hook(&env, red_nn ? viper_brain_hook : NULL, &red_pilot);
+        }
         if (IsKeyPressed(KEY_R)) { seed++; episodes = 0; successes = 0; sim_reset(); }
         for (int k = 0; k < 6; k++) if (IsKeyPressed(KEY_ONE + k)) { scen_idx = k; seed++; episodes = 0; successes = 0; sim_reset(); }
         if (!paused) {
             acc += dt * (record ? 1.0f : SPEEDS[speed_i]); int n = 0, e0 = episodes;
             while (acc >= VIEW_DT && n < 80) {
                 sim_tick(); acc -= VIEW_DT; n++;
-                if (episodes != e0) { result_text = (term_buf[0] && rew_buf[0] > 0.5f) ? "EPISODE: SUCCESS" : (term_buf[0] ? "EPISODE: FAILED (crash / killed)" : "EPISODE: TIMEOUT"); result_frames = 2 * rfps; e0 = episodes; auto_init = 0; if (record) printf("  episode end: %s at t=%.0fs\n", result_text, env.time_s); }
+                if (episodes != e0) { result_text = env.last_episode_success ? "EPISODE: SUCCESS" : (term_buf[0] ? "EPISODE: FAILED (crash / killed)" : "EPISODE: TIMEOUT"); result_frames = 2 * rfps; e0 = episodes; auto_init = 0; if (record) printf("  episode end: %s at t=%.0fs\n", result_text, env.time_s); }
             }
             if (acc > VIEW_DT) acc = 0;
         }
