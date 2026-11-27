@@ -1,0 +1,28 @@
+# Unified pilot / final model (amendment 4): one typed-entity brain on every mission, with self-play in the air-combat block
+# (40 % self, 30 % PFSP history, 30 % scripted archetypes).  No sensor noise (rung 4's hooks stay off).
+name: v2_unified
+seed: 0
+envs: 2048
+horizon: 64
+burn_in: 8
+minutes: 60
+epochs: 2
+minibatches: 8
+lr: 0.00025
+tau_h: 40.0
+tau_lambda: 5.0
+plr: 0
+eval_every: 20
+eval_envs: 768          # 128 per scenario, all flown in one pass
+scenario: a2a           # label only: the blocks below are what is flown
+mix: a2a:0.30,sead:0.20,cas:0.15,bvr:0.10,wvr:0.10,mixed:0.10,traffic:0.05
+eval_scenarios: sead,cas,bvr,wvr,mixed,traffic
+arch: brain
+obs_mode: v2
+hz: 5
+league: 1
+snapshot_every: 20
+bc_iters: 40
+critic_pretrain_iters: 10
+teacher_coef: 0.2
+teacher_decay_iters: 200

@@ -197,6 +197,41 @@ s2_gpu_throughput_decisions_per_s: 100000
 s3_ceiling_restarts: 16
 s3_ceiling_samples: 8000
 
+# ===================================================================================================================
+# AMENDMENT 4 - 2026-11-26.  Made AFTER rung 1a (5 seeds, not passed: its result stands as reported) and BEFORE any other
+# rung.  Requested by the project owner: shorten the loop; keep the full benchmark for the final model only.
+# Before this commit only scratch runs were made (timing and schedule comparisons on rung 1b, pipeline smoke runs of rungs
+# 2 and 4 and of the unified configuration); none of their checkpoints is used.
+#
+# What changed in the code (no gate, reference or threshold changes): training and evaluation are several times faster
+# (recorded GPU work, fused memory layers, occupied entity slots only); rung 1a re-evaluated with it gave the same outcome
+# in all 30,000 episodes.  viper_fcc.c noise_n() no longer returns NaN (it only affects runs with sensor noise).
+#
+# 1. Training budgets are fixed in decisions per seed, never in minutes (at the new speed 30 minutes would train several
+#    times longer than rung 1a did).
+# 2. Development checks (run_ablation.ps1 -Dev): one seed, 7.86M decisions at most, compressed schedule (BC 8 iterations,
+#    critic initialisation 3, teacher prior decaying over 50), evaluation every 5 iterations on 400 episodes once PPO has
+#    started, stop after 3 evaluations without a 1-point gain; then 500 episodes per cell of the rung's own cells on
+#    DEVELOPMENT seeds.  They are NOT gate results and are never reported as PASS or FAIL.
+#    Evidence (rung 1b, one seed, selection seeds): 93.5 % SEAD after 5.24M decisions, best 95.8 %; one update pass
+#    instead of two reached 82 % at 7.86M, and a 32-step memory window was slower to learn; both rejected.
+# 3. Rungs 1b, 2, 3 and 4 are no longer run as 5-seed rungs, so their gates are NOT evaluated and every comparison between
+#    two of those rungs (rung1b/rung2/rung4 non-regressions, rung2_primary against rung1b) is dropped, not passed.
+# 4. Release benchmark: only the final model, arm "unified" (train/configs/v2_unified.yaml: one brain on every mission with
+#    self-play), 5 seeds, 15.7M decisions, selection evaluation every 20 iterations, then the unchanged protocol (every
+#    cell, 500 episodes, protocol_eval_seed_base).  Its gates are the existing absolute rung 1b conditions at the existing
+#    thresholds, and no loss against the 5-seed rung 1a arm on the other air cells.  Rung 2's mixed-arena score is reported.
+#    Known risk: the 15.7M evidence (94.1 / 94.9 % SEAD, two seeds) is from single-mission rung 1b, not from this model.
+protocol_dev_decisions: 7864320
+protocol_dev_seed_base: 5000011
+protocol_release_decisions: 15728640
+unified_primary: S(sead_dr1.sam_kill_frac) >= thr_1b_sead
+unified_and_cas: S(cas_dr1.win) >= thr_1b_cas
+unified_and_bvr: S(bvr_dr0.exchange_ratio) >= thr_1b_bvr
+unified_and_waste: sead_dr1.waste_rate == 0 and sead_dr1.dup_harm_per_ep == 0
+unified_nonregression: traffic_dr1.win >= rung1a-0.02 and bvr_dr1.win >= rung1a-0.02 and wvr_dr1.win >= rung1a-0.02
+unified_report: mixed_dr1.objective_completion
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000

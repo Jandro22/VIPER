@@ -1,6 +1,6 @@
 """test_policy_fast.py - the fast training paths against the plain ones (needs CUDA).
 
-* fused training sequence (cuDNN for the legacy arch, models/brain_recur.py for the brain, occupied entity slots only):
+* fused training sequence (cuDNN for the legacy arch, models/brain_recur.py for the brain; occupied entity slots only):
   same hidden states and same gradients as the step-by-step autograd loop over every slot;
 * act(): its log-probability equals evaluate() on the actions it chose; greedy actions are the per-head argmax; sampled
   frequencies follow the masked distribution; illegal choices never occur;
@@ -57,9 +57,16 @@ def inputs(net, T, B, occupancy):
 def sequence(arch, om, occupancy, **kw):
     net = make(arch, om, **kw).train()
     obs, _, h0, done = inputs(net, 48, 64, occupancy)
+    occ = None
+    if arch == "brain":                                                      # the trainer's padded occupied-slot indices
+        valid = (obs[..., OWN_DIM::ENT_DIM] > 0.5).reshape(-1)
+        found = torch.nonzero(valid).squeeze(1)
+        occ = torch.full((found.numel() + 500,), valid.numel(), device="cuda", dtype=torch.long)
+        occ[:found.numel()] = found
     res = []
     for fast in (False, True):
         net.fused_gru = net.compact_slots = fast
+        net.occupied = occ if fast else None
         net.zero_grad(set_to_none=True)
         o, h = obs.clone().requires_grad_(True), h0.clone().requires_grad_(True)
         H, _ = net.unroll(o, h, done)
@@ -134,7 +141,8 @@ if __name__ == "__main__":
     for occ in (0.3, 2.0, 8.0, 200.0):
         sequence("legacy", "legacy", occ)
         sequence("legacy", "v2", occ)
-    sequence("brain", "v2", 1.0)
+    for occ in (0.3, 1.0, 8.0):
+        sequence("brain", "v2", occ)
     for kw in (dict(width=0.5), dict(width=2.0), dict(self_attn=True)):
         sequence("brain", "v2", 2.0, **kw)
     for arch, om in (("legacy", "legacy"), ("brain", "v2")):

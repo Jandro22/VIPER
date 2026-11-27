@@ -196,6 +196,7 @@ class ViperPolicy(nn.Module):
         self.radar_head = self.commit_head = False
         self.fused_gru = True                                      # training sequences: cuDNN (legacy) or brain_recur (brain)
         self.compact_slots = True                                  # legacy arch, training batches: compute occupied slots only
+        self.occupied = None                                       # brain: set by the trainer around a training batch (encode)
         if arch == "brain":
             self.d_in, self.d, self.o, self.hidden = int(24 * width), int(64 * width), int(128 * width), int(128 * width)
             d_, o_, H = self.d, self.o, self.hidden
@@ -270,11 +271,13 @@ class ViperPolicy(nn.Module):
         own = obs[:, :OWN_DIM]
         x = obs[:, OWN_DIM:OBS_DIM].reshape(-1, N_SLOTS, ENT_DIM)
         valid = x[..., E_VALID] > 0.5
-        typ = x[..., E_TYPE:E_TYPE + N_TYPES].argmax(-1)                                       # [B,16]
-        allp = F.linear(x, self.type_w.flatten(0, 1).to(x.dtype), self.type_b.flatten().to(x.dtype)).unflatten(-1, (N_TYPES, self.d_in))
-        p = torch.gather(allp, 2, typ[:, :, None, None].expand(-1, -1, 1, self.d_in)).squeeze(2)
-        # one-hot product rather than type_emb[typ]: indexing's backward adds 250k rows into 8 with atomics (~100 ms per batch)
-        E = self.l2(silu(self.l1(silu(p)))) + (F.one_hot(typ, N_TYPES).to(self.type_emb.dtype) @ self.type_emb).to(x.dtype)
+        if self.occupied is None:
+            E = self._tokens(x)                                                                # [B,16,d]
+        else:                       # training batches: only the occupied slots (their indices, padded with one past the end)
+            flat = x.reshape(-1, ENT_DIM)
+            rows = flat.shape[0]
+            et = self._tokens(flat.index_select(0, self.occupied.clamp(max=rows - 1)))
+            E = et.new_zeros(rows + 1, self.d).index_copy(0, self.occupied, et)[:rows].reshape(-1, N_SLOTS, self.d)
         E = E * valid.unsqueeze(-1).to(E.dtype)
         if self.self_attn:
             h2 = self.d // 2
@@ -288,6 +291,14 @@ class ViperPolicy(nn.Module):
         K = self.wk(E).unflatten(-1, (4, hd)).transpose(1, 2); V = self.wv(E).unflatten(-1, (4, hd)).transpose(1, 2)
         self.balance = None
         return {"o": o, "E": E, "K": K, "V": V, "valid": valid}
+
+    def _tokens(self, x):
+        """brain: typed projection, shared MLP and type embedding of entity tokens [..., ENT_DIM] -> [..., d]."""
+        typ = x[..., E_TYPE:E_TYPE + N_TYPES].argmax(-1)
+        allp = F.linear(x, self.type_w.flatten(0, 1).to(x.dtype), self.type_b.flatten().to(x.dtype)).unflatten(-1, (N_TYPES, self.d_in))
+        p = torch.gather(allp, -2, typ[..., None, None].expand(*typ.shape, 1, self.d_in)).squeeze(-2)
+        # one-hot product rather than type_emb[typ]: indexing's backward adds 250k rows into 8 with atomics (~100 ms per batch)
+        return self.l2(silu(self.l1(silu(p)))) + (F.one_hot(typ, N_TYPES).to(self.type_emb.dtype) @ self.type_emb).to(x.dtype)
 
     def recur(self, f, h):
         """one recurrent step from encoded features -> new hidden state (and stores the attention weights for probes)."""
@@ -405,8 +416,9 @@ class ViperPolicy(nn.Module):
         if self.arch == "legacy":
             logits = self.actor(h)[:, N_TGT:]
         else:
-            hot = F.one_hot((self.head_off[1:] + actions[:, 1:]).clamp(max=HEAD_BINS - 1), HEAD_BINS).sum(1)
-            logits = self._head_logits(h, E, tgt, hot[:, :N_PREFIX].to(h.dtype))
+            chosen = (self.head_off[1:] + actions[:, 1:]).clamp(max=HEAD_BINS - 1)       # one bin per head, never shared
+            hot = torch.zeros(B, HEAD_BINS, device=h.device).scatter_(1, chosen, 1.0)
+            logits = self._head_logits(h, E, tgt, hot[:, :N_PREFIX])
         on = self._on_flags(h.device)
         lp = masked_logp(logits.float()[:, self.head_pos], legal_table(mask, tgt, self.head_pos, self.head_real))      # [B,NB-1,widest]
         logp = logp + (lp.gather(-1, actions[:, 1:].clamp(max=_WIDEST - 1).unsqueeze(-1)).squeeze(-1) * on).sum(-1)

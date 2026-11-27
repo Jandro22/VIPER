@@ -49,8 +49,10 @@ def _lib():
 
 
 class GpuVecEnv:
-    def __init__(self, num_envs=4096, scenario="traffic", curriculum=0, seed=1, obs_mode="v2", hz=5, frame=1, mixed_frac=0.0):
-        """mixed_frac > 0: that share of the envs runs the mixed-threat arena instead of `scenario`."""
+    def __init__(self, num_envs=4096, scenario="traffic", curriculum=0, seed=1, obs_mode="v2", hz=5, frame=1, mixed_frac=0.0, mix=None):
+        """mixed_frac > 0: that share of the envs runs the mixed-threat arena instead of `scenario`.
+        mix: [(scenario, share, level), ...] -> consecutive blocks of envs in that order (replaces scenario and mixed_frac);
+        self.blocks holds each block's (scenario, level, first env, one past the last)."""
         d = _lib()
         self.n, self.num_agents = num_envs, 1
         self.scenario_name = scenario
@@ -59,10 +61,18 @@ class GpuVecEnv:
         sz = d.viper_cuda_env_sizeof()
         host = np.zeros((num_envs, sz), dtype=np.uint8)
         n_mix = int(round(mixed_frac * num_envs))
-        n_main = num_envs - n_mix
-        d.viper_cuda_env_init_host(host.ctypes.data, n_main, seed, SCENARIOS[scenario], curriculum)
-        if n_mix:
-            d.viper_cuda_env_init_host(host.ctypes.data + n_main * sz, n_mix, seed + 1000003, SCENARIOS["mixed"], curriculum)
+        if mix is None:
+            parts = [(scenario, curriculum, num_envs - n_mix)] + ([("mixed", curriculum, n_mix)] if n_mix else [])
+        else:
+            total = sum(share for _, share, _ in mix)
+            parts = [(s, level, int(round(num_envs * share / total))) for s, share, level in mix]
+            parts[-1] = (parts[-1][0], parts[-1][1], num_envs - sum(c for _, _, c in parts[:-1]))
+        self.blocks, lo = [], 0
+        for i, (name, level, count) in enumerate(parts):
+            if count <= 0:
+                raise ValueError(f"no envs left for {name}")
+            d.viper_cuda_env_init_host(host.ctypes.data + lo * sz, count, seed + i * 1000003, SCENARIOS[name], level)
+            self.blocks.append((name, level, lo, lo + count)); lo += count
         self.n_mixed = n_mix
         dev = "cuda"
         self.envs = torch.from_numpy(host).to(dev)

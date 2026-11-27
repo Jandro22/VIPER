@@ -21,7 +21,7 @@ import numpy as np
 import torch
 
 from common import load_config, device, discount, ROOT
-from iface import OBS_DIM, MASK_DIM, NB, PRIV_DIM, AUX_DIM, SCHEMA_HASH, METRIC_NAMES
+from iface import OBS_DIM, MASK_DIM, NB, PRIV_DIM, AUX_DIM, SCHEMA_HASH, METRIC_NAMES, OWN_DIM, ENT_DIM, N_SLOTS, LEVELS
 from gpu_env import GpuVecEnv
 from models.entity_attention import ViperPolicy, Critic, symlog, symexp, save_policy, load_policy, table_kl
 from plr import PrioritizedLevelReplay
@@ -78,8 +78,14 @@ def parse_args(argv=None):
     ap.add_argument("--league", type=int, default=0, help="Ablation 3/4: 40%% self-play, 30%% PFSP history, 30%% scripted archetypes")
     ap.add_argument("--opponent", default=None, help="frozen red checkpoint (trains a main exploiter against it)")
     ap.add_argument("--snapshot-every", type=int, default=20)
+    ap.add_argument("--mix", default=None, help="multi-mission training, e.g. a2a:0.3,sead:0.2,...  (each at its protocol level; replaces --scenario; "
+                    "with --league the self-play / history / archetype opponents fly in the a2a block, which must come first)")
+    ap.add_argument("--eval-scenarios", default=None, help="with --mix: scenarios of the selection evaluation (score = mean success over them)")
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-envs", type=int, default=512)
+    ap.add_argument("--patience", type=int, default=0, help="> 0 (development runs): evaluate only once PPO has started and stop after this "
+                    "many evaluations in a row that gain less than --min-gain on the best one")
+    ap.add_argument("--min-gain", type=float, default=0.01)
     ap.add_argument("--graphs", type=int, default=1, help="record the per-decision network work as a CUDA graph (fast.py)")
     ap.add_argument("--log-jsonl", default=None)
     add_dr_args(ap)
@@ -105,7 +111,10 @@ def main(argv=None):
     N, T = a.envs, a.horizon
     dt = 1.0 / a.hz
     gamma, lam = discount(dt, a.tau_h), discount(dt, a.tau_lambda)
-    env = GpuVecEnv(N, a.scenario, a.level, seed=a.seed * 7 + 3, obs_mode=a.obs_mode, hz=a.hz, frame=a.frame, mixed_frac=a.mixed_frac)
+    mix = [(s, float(w), LEVELS[s]) for s, w in (part.split(":") for part in a.mix.split(","))] if a.mix else None
+    if mix and (a.plr or a.mixed_frac > 0 or (a.league and mix[0][0] != "a2a")):
+        raise SystemExit("--mix: set plr 0 and mixed_frac 0, and with --league put the a2a block first")
+    env = GpuVecEnv(N, a.scenario, a.level, seed=a.seed * 7 + 3, obs_mode=a.obs_mode, hz=a.hz, frame=a.frame, mixed_frac=a.mixed_frac, mix=mix)
     env.configure(frame=a.frame, obs_mode=a.obs_mode, commit=bool(a.commit_head), smooth_tau=a.smooth_tau, reward_tau=a.tau_h)
     if a.noise > 0:
         env.set_noise(wind=3.0 * a.noise, mass=0.05 * a.noise, pos_per_km=8.0 * a.noise, vel=6.0 * a.noise, gimbal_drop=0.05 * a.noise,
@@ -131,7 +140,11 @@ def main(argv=None):
                            capturable=graph_update)
     plr = PrioritizedLevelReplay(8192, 0.5, a.seed + 17, 0.1) if a.plr else None
     seen = env.episode_info()[0][:, 0].copy() if plr is not None else None
-    fe = FreshEval(a.scenario, a.eval_envs, seed=a.seed + 424242, obs_mode=a.obs_mode, hz=a.hz, frame=a.frame, level=a.level) if a.eval_every > 0 else None
+    eval_mix = a.eval_scenarios.split(",") if mix and a.eval_scenarios else None
+    if mix and a.eval_every > 0 and not eval_mix:
+        raise SystemExit("--mix needs --eval-scenarios (or --eval-every 0)")
+    fe = (FreshEval(eval_mix[0] if eval_mix else a.scenario, a.eval_envs, seed=a.seed + 424242, obs_mode=a.obs_mode, hz=a.hz, frame=a.frame,
+                    level=None if eval_mix else a.level, mix=eval_mix) if a.eval_every > 0 else None)
     tel = JsonlLogger(a.log_jsonl, meta={"tool": "train_gpu_ppo", "args": vars(a), "schema": SCHEMA_HASH, "params": sum(p.numel() for p in net.parameters())})
     out = a.out or os.path.join(ROOT, "train", "checkpoints", f"v2_{a.scenario}_{a.arch}_s{a.seed}.pt")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
@@ -139,20 +152,21 @@ def main(argv=None):
     # ---- opponents -------------------------------------------------------------------------------------------------------
     use_red = bool(a.league or a.opponent)
     if use_red:
+        air = env.blocks[0][3] if mix else N                          # envs with an external or archetype red force
         if a.opponent:
             opp, _ = load_policy(a.opponent, dev); opp.eval()
-            n_self, n_hist = 0, N
+            n_self, n_hist = 0, air
         else:
             opp, _ = ViperPolicy.from_config(net.config()).to(dev), None
             opp.load_state_dict(net.state_dict()); opp.eval()
-            n_self, n_hist = int(0.4 * N), int(0.3 * N)            # remaining >= 30 %: scripted archetypes
+            n_self, n_hist = int(0.4 * air), int(0.3 * air)        # remaining >= 30 %: scripted archetypes
         if opp.obs_mode != "v2":
             raise SystemExit("red policies fly on their own v2 sensor view")
         ext = torch.zeros(N, dtype=torch.uint8, device=dev); ext[:n_self + n_hist] = 1
         prof = torch.zeros(N, dtype=torch.uint8, device=dev)
-        rest = N - n_self - n_hist
+        rest = air - n_self - n_hist
         if rest:
-            prof[n_self + n_hist:] = (1 + (torch.arange(rest, device=dev) * 3) // rest).to(torch.uint8)
+            prof[n_self + n_hist:air] = (1 + (torch.arange(rest, device=dev) * 3) // rest).to(torch.uint8)
         env.configure_red(ext, prof)
         h_red_self = net.initial_state(max(1, n_self * 4), dev); h_red_hist = opp.initial_state(max(1, n_hist * 4), dev)
         archive, arch_wins, arch_games, cur_opp = [], [], [], -1
@@ -171,6 +185,7 @@ def main(argv=None):
     steps, it, t0 = 0, 0, time.time()
     last_log = env.log()
     best, succ_hist = -1.0, []
+    plateau, flat = 0.0, 0                                          # early stop: last real gain, evaluations since
     n_params = sum(p.numel() for p in net.parameters())
     print(f"PPO v2: {N} envs x {T} ({a.hz} Hz, gamma {gamma:.5f} = {a.tau_h:g} s, lambda {lam:.4f}), {a.arch}/{a.obs_mode} {n_params / 1e3:.0f}k params, "
           f"scenario {a.scenario} level {a.level} dr {dr:g}", flush=True)
@@ -264,19 +279,46 @@ def main(argv=None):
         net.balance = None
 
     recorded = {}                                                    # variant -> (minibatch index buffer, recorded step)
+    # The brain computes occupied entity slots only.  A recorded step needs fixed shapes, so the slot indices go into a
+    # buffer of fixed capacity, a quarter above the rollout's average per minibatch; it is re-recorded if that drifts.
+    slots = {"capacity": 0, "buffer": None}
+
+    def fit_slot_buffer():
+        """after each rollout: (re)size the occupied-slot buffer, dropping recordings made for the old size."""
+        mean = float((obs_b[:, :, OWN_DIM::ENT_DIM] > 0.5).sum()) / a.minibatches
+        if not 1.08 * mean <= slots["capacity"] <= 1.5 * mean:
+            cap = min(T * (N // a.minibatches) * N_SLOTS, (int(1.25 * mean) // 4096 + 1) * 4096)
+            if cap != slots["capacity"]:
+                recorded.clear()
+                slots.update(capacity=cap, buffer=torch.zeros(cap, dtype=torch.long, device=dev))
+
+    def occupied(mb):
+        """fill the buffer with this minibatch's occupied slots; False if there are more of them than it holds."""
+        valid = (obs_b[:, mb, OWN_DIM::ENT_DIM] > 0.5).reshape(-1)
+        found = torch.nonzero(valid).squeeze(1)
+        if found.numel() > slots["capacity"]:
+            return False
+        slots["buffer"].fill_(valid.numel())                         # padding points one past the last slot
+        slots["buffer"][:found.numel()] = found
+        return True
 
     def update_step(mb, variant):
         if not graph_update:
             update_work(mb, *variant)
             return
+        if not occupied(mb):                                         # unusually crowded minibatch: every slot, unrecorded
+            update_work(mb, *variant)
+            return
+        net.occupied = slots["buffer"]
         if variant not in recorded:                                  # first step of a kind runs plainly (creates optimiser state)
             update_work(mb, *variant)
             idx = mb.clone()
             recorded[variant] = (idx, Recorded(lambda idx=idx, v=variant: update_work(idx, *v), warmup=0))
-            return
-        idx, step = recorded[variant]
-        idx.copy_(mb)
-        step()
+        else:
+            idx, step = recorded[variant]
+            idx.copy_(mb)
+            step()
+        net.occupied = None
 
     while (time.time() - t0) / 60.0 < a.minutes and (a.total_steps <= 0 or steps < a.total_steps):
         bc_phase = it < a.bc_iters or bool(a.bc_only)
@@ -352,6 +394,8 @@ def main(argv=None):
         variant = (value_only, bc_phase, teach_w > 0)                # which loss terms exist: one recorded graph per variant
         terms = ["vl"] + ([] if value_only else (["aux"] + (["bc"] if teach_w > 0 else []) + ([] if bc_phase else ["pg", "ent", "kl", "clipfrac"])))
         stop = False
+        if graph_update:
+            fit_slot_buffer()
         for ep in range(a.epochs):
             if stop:
                 break
@@ -389,12 +433,20 @@ def main(argv=None):
         ev_rate = None
         if drc is not None and fe is None:
             drc.observe(dE, dS)
-        if fe is not None and it % a.eval_every == 0:
-            wins, fin, n = fe.run_net(net, drc.scale if drc is not None else a.dr_scale)
-            ev_rate = wins / n
-            print(f"  [fresh-seed eval] {wins}/{n} = {ev_rate:.1%} (dr {drc.scale if drc is not None else a.dr_scale:g})", flush=True)
+        if fe is not None and it % a.eval_every == 0 and (a.patience <= 0 or it > a.bc_iters + a.critic_pretrain_iters):
+            at_dr = drc.scale if drc is not None else a.dr_scale
+            if eval_mix:
+                rates = fe.run_blocks(net, at_dr)
+                ev_rate = sum(rates.values()) / len(rates); n, wins = fe.n, int(round(ev_rate * fe.n))
+                print(f"  [fresh-seed eval] mean {ev_rate:.1%} (dr {at_dr:g}) | " + " ".join(f"{k} {v:.1%}" for k, v in rates.items()), flush=True)
+            else:
+                wins, fin, n = fe.run_net(net, at_dr)
+                ev_rate = wins / n
+                print(f"  [fresh-seed eval] {wins}/{n} = {ev_rate:.1%} (dr {at_dr:g})", flush=True)
             if drc is not None:
                 drc.observe(n, wins)
+            flat = 0 if ev_rate >= plateau + a.min_gain else flat + 1
+            plateau = max(plateau, ev_rate) if flat == 0 else plateau
             if ev_rate > best:
                 best = ev_rate
                 save_policy(out, net, critic, schema=SCHEMA_HASH, steps=steps, it=it, eval_rate=ev_rate, args=vars(a))
@@ -417,6 +469,9 @@ def main(argv=None):
                 tel.log(it=it, steps=steps, elapsed_s=time.time() - t0, sps=N * T / (t_roll + t_upd), level=a.level, dr_scale=drc.scale if drc else a.dr_scale,
                         succ_rate=rate, ent=stats.get("ent"), kl=stats.get("kl"), aux_loss=stats.get("aux"), lr=a.lr,
                         plr_size=plr.size if plr else None, eval_rate=ev_rate, explained_var=ev)
+        if a.patience > 0 and flat >= a.patience:
+            print(f"early stop at iteration {it} ({steps / 1e6:.2f}M decisions): {flat} evaluations without a gain of {a.min_gain:.0%}", flush=True)
+            break
 
     final = os.path.splitext(out)[0] + "_final.pt"
     save_policy(final, net, critic, schema=SCHEMA_HASH, steps=steps, it=it, args=vars(a))

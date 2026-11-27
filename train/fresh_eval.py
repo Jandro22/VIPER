@@ -11,19 +11,28 @@ from fast import Recorded, no_cache_autocast
 
 
 class FreshEval:
-    def __init__(self, scenario, n=512, seed=424242, obs_mode="v2", hz=5, frame=1, level=None, crank=False, copies=1):
-        """copies > 1: the same n seeds side by side `copies` times in one simulator, one block per policy (policy_actor)."""
+    def __init__(self, scenario, n=512, seed=424242, obs_mode="v2", hz=5, frame=1, level=None, crank=False, copies=1, mix=None):
+        """copies > 1: the same n seeds side by side `copies` times in one simulator, one block per policy (policy_actor).
+        mix: a list of scenarios flown together, n // len(mix) envs each at its protocol level (rates per block: run_blocks)."""
         from gpu_env import GpuVecEnv
         self.level = LEVELS[scenario] if level is None else int(level)
-        self.env = GpuVecEnv(n * copies, scenario, self.level, seed=seed, obs_mode=obs_mode, hz=hz, frame=frame)
-        self.n, self.hz, self.scenario = n * copies, hz, scenario
+        if mix:
+            n = (n // len(mix)) * len(mix)
+        self.env = GpuVecEnv(n * copies, scenario, self.level, seed=seed, obs_mode=obs_mode, hz=hz, frame=frame,
+                             mix=[(s, 1.0, LEVELS[s]) for s in mix] if mix else None)
+        self.n, self.hz, self.scenario, self.mix = n * copies, hz, scenario, mix
         self.seeds = np.tile(((np.arange(n, dtype=np.uint64) * 7919 + seed) % 0x00FFFFFF + 1).astype(np.uint32), copies)
+        self.levels = np.full(self.n, self.level, np.int32)
+        if mix:
+            for _, level, lo, hi in self.env.blocks:
+                self.levels[lo:hi] = level
         self._actor = None                                       # recorded policy step of the last network evaluated
 
     def restart(self, dr):
         env = self.env
-        env.set_curriculum(self.level)
-        env.set_episode_samples(self.seeds, np.full(self.n, self.level, np.int32))
+        if not self.mix:
+            env.set_curriculum(self.level)
+        env.set_episode_samples(self.seeds, self.levels)
         env.set_dr_scale(float(dr), reset=True)
 
     @torch.no_grad()
@@ -96,6 +105,11 @@ class FreshEval:
             for step in steps:
                 step()
         return act
+
+    def run_blocks(self, net, dr, max_seconds=620.0):
+        """success rate of each scenario of a mix, all flown in one pass."""
+        r = self.run(self.policy_actor(net), dr, max_seconds=max_seconds, collect=False)
+        return {name: float(r["win"][lo:hi].mean()) for name, _, lo, hi in self.env.blocks}
 
     def run_net(self, net, dr, max_seconds=620.0):
         r = self.run(self.policy_actor(net), dr, max_seconds=max_seconds, collect=False)
