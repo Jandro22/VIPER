@@ -9,6 +9,7 @@ Critic                      asymmetric, never exported: ownship observation + pr
 
 Action sampling, log-probability and entropy always use the SAME masked distribution (masks live in the rollout buffer)."""
 import math
+import warnings
 
 import torch
 import torch.nn as nn
@@ -18,6 +19,10 @@ from iface import (ACT_BINS, NB, N_LOGITS, N_TGT, N_WPN, N_REF, HEAD_BINS, N_PRE
                    N_SLOTS, OWN_DIM, ENT_DIM, OBS_DIM, E_VALID, E_TYPE, N_TYPES, LEGACY_BASE_DIM, LEGACY_OBS_DIM, PRIV_DIM, AUX_DIM,
                    A_TGT, A_WPN, A_REF, A_SPEED, A_CM, A_RADAR, A_COMMIT)
 from models.brain_recur import BrainUnroll
+
+# gru_sequence() hands cuDNN the GRUCell's separate weight tensors on purpose (checkpoints keep the cell's names); the
+# per-call copy is small.  The warning also reaches stderr, which a redirecting PowerShell script treats as a failure.
+warnings.filterwarnings("ignore", message="RNN module weights are not part of single contiguous chunk of memory")
 
 NEG = -1.0e4
 LEG_HEAD, LEG_SLOT = 65, 14
