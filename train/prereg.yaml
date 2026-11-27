@@ -232,6 +232,28 @@ unified_and_waste: sead_dr1.waste_rate == 0 and sead_dr1.dup_harm_per_ep == 0
 unified_nonregression: traffic_dr1.win >= rung1a-0.02 and bvr_dr1.win >= rung1a-0.02 and wvr_dr1.win >= rung1a-0.02
 unified_report: mixed_dr1.objective_completion
 
+# ===================================================================================================================
+# AMENDMENT 5 - 2026-11-26.  Made AFTER the amendment-4 development checks and BEFORE the final model.  Requested by the
+# project owner: fix the open faults and deliver the strongest game opponent within one hour.  No gate, reference or
+# threshold changed.
+#
+# Fault: no policy learned ground attack (unified development check 0 % against the script's 92 %).
+#   * imitation mixed the student's decisions into the teacher's one at a time, which broke the multi-decision weapon run
+#     (with the script flying every decision, greedy ground attack reached about 40 %).  Imitation now hands whole
+#     episodes to the student;
+#   * reward (design doc 8.3 potential): the ground-attack bomb-aim term, up to 0.4, vanished at release while a vehicle
+#     pays 0.25.  Its last value is now latched once the racks are empty (core/src/viper_env.c, cas_credit).  Only
+#     ground-attack shaping differs from the reward rung 1a trained under;
+#   * with rewards that sparse, the first policy-gradient updates erased imitated ground attack even with the new shaping
+#     and a teacher weight of 1 (46 -> 0 % in a short run).  The ground-attack block is therefore imitation only: no policy
+#     gradient, teacher weight 1, teacher flying 65 % of its episodes (short check: 0 -> 38 % in 8M decisions, rising);
+#   * the teacher term keeps a floor of 0.15 on the mixed block; learning rates step down late.
+# Final model: ONE seed, one long run (train/configs/v2_final.yaml), selected on the mean of six missions on selection
+# seeds.  The 5-seed release benchmark of amendment 4 is NOT run, so the unified_* conditions are measured on this one
+# model and reported; they are not a formal gate result.
+final_model_config: train/configs/v2_final.yaml
+final_model_seeds: 1
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000

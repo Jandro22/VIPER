@@ -507,8 +507,11 @@ static Census census(const ViperEnv* e, int team, int self) {
     return c;
 }
 
-/* potential Phi >= 0 (design doc 8.3: DLZ margin, energy, exposure; traffic: approach / departure geometry) */
-static float potential(const ViperEnv* e, int i) {
+/* potential Phi >= 0 (design doc 8.3: DLZ margin, energy, exposure; traffic: approach / departure geometry).
+ * CAS: how close the computed bomb impact point is to the strike point.  Releasing must not forfeit it (a bomber that
+ * loses shaping on every release learns never to release), so its last value is latched and counts once the racks are
+ * empty. */
+static float potential(ViperEnv* e, int i) {
     const JetState* j = &e->jets[i];
     const AgentState* a = &e->agent[i];
     const FccState* f = &e->fcc[i];
@@ -542,10 +545,17 @@ static float potential(const ViperEnv* e, int i) {
     phi += 0.2f * best_pk + 0.2f - fminf(threat, 0.2f);
     if (d_obj < 1e8f) phi += 0.4f * fmaxf(0.0f, 1.0f - d_obj / 60000.0f);
     else phi += 0.4f * fmaxf(0.0f, 1.0f - dwp / 60000.0f);
-    if (mode == MODE_CAS && j->n_bomb > 0 && f->ccip_valid) {
-        float ex = f->ccip_x - a->intent.wp.x, ey = f->ccip_y - a->intent.wp.y;
-        float ahead = (dx * j->rb.vel.x + dy * j->rb.vel.y) > 0.0f ? 1.0f : 0.0f;
-        phi += 0.4f * ahead * expf(-sqrtf(ex * ex + ey * ey) / 1500.0f);
+    if (mode == MODE_CAS) {
+        if (j->n_bomb > 0) {
+            float aim = 0.0f;
+            if (f->ccip_valid) {
+                float ex = f->ccip_x - a->intent.wp.x, ey = f->ccip_y - a->intent.wp.y;
+                float ahead = (dx * j->rb.vel.x + dy * j->rb.vel.y) > 0.0f ? 1.0f : 0.0f;
+                aim = 0.4f * ahead * expf(-sqrtf(ex * ex + ey * ey) / 1500.0f);
+            }
+            e->agent[i].cas_credit = aim;
+            phi += aim;
+        } else phi += a->cas_credit;
     }
     return phi;
 }
@@ -836,6 +846,11 @@ void viper_env_step(ViperEnv* e) {
         int32_t act[VIPER_ACT_BRANCHES];
         if (i < n && !e->agent[i].done) viper_env_apply_action(e, i, e->actions + i * VIPER_ACT_BRANCHES, e->obs_mode == 1);
         else if (e->red_external && i >= n && j->team == 1) viper_env_apply_action(e, i, e->red_actions + i * VIPER_ACT_BRANCHES, 0);
+#ifndef __CUDA_ARCH__
+        else if (e->red_hook && i >= n && j->team == 1) {   /* game opponent, e.g. the C99 brain (viper_live.c) */
+            memset(act, 0, sizeof(act)); e->red_hook(e, i, act, e->red_user); viper_env_apply_action(e, i, act, 0);
+        }
+#endif
         else {                                              /* every other jet flies the same stack with its own sensor view */
             viper_autopilot_action(e, i, act);
             viper_env_apply_action(e, i, act, 0);

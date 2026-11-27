@@ -26,6 +26,22 @@ void viper_live_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int
 }
 
 void viper_set_ai_hook(ViperEnv* e, ViperAiHook hook, void* user) { e->ai_hook = hook; e->ai_user = user; }
+void viper_set_red_hook(ViperEnv* e, ViperAiHook hook, void* user) { e->red_hook = hook; e->red_user = user; }
+
+/* ---------------------------------------------------------------- the trained brain as a pilot */
+void viper_brain_pilot_init(ViperBrainPilot* p, const ViperNN* nn) { memset(p, 0, sizeof(*p)); p->nn = nn; }
+
+/* ViperAiHook: one decision of the exported brain for one jet, from that jet's own sensor view.  The jet's memory is
+ * cleared whenever the episode clock has gone back (a new episode). */
+void viper_brain_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
+    ViperBrainPilot* p = (ViperBrainPilot*)user;
+    if (jet < 0 || jet >= VIPER_MAX_JETS || !p->nn) return;
+    if (!p->seen[jet] || e->tick < p->tick[jet]) memset(p->h[jet], 0, sizeof(p->h[jet]));
+    p->seen[jet] = 1; p->tick[jet] = e->tick;
+    float obs[VIPER_OBS_DIM]; unsigned char mask[VIPER_MASK_DIM];
+    viper_env_write_obs_agent(e, jet, 0, obs, mask);
+    viper_nn_step(p->nn, obs, mask, p->h[jet], 0, act);
+}
 
 void viper_set_player(ViperEnv* e, int jet, const ViperCmd* cmd, int weapon, int cm) {
     e->player_jet = (jet >= 0 && jet < e->n_jets) ? (uint8_t)jet : 255;
@@ -46,7 +62,8 @@ static void decide(ViperEnv* e) {
         JetState* j = &e->jets[i];
         if (!j->alive || i == e->player_jet) continue;
         int32_t act[VIPER_ACT_BRANCHES];
-        if (e->ai_hook && j->team == 0) { memset(act, 0, sizeof(act)); e->ai_hook(e, i, act, e->ai_user); viper_env_apply_action(e, i, act, 0); }
+        ViperAiHook hook = j->team == 0 ? e->ai_hook : e->red_hook;
+        if (hook) { memset(act, 0, sizeof(act)); hook(e, i, act, j->team == 0 ? e->ai_user : e->red_user); viper_env_apply_action(e, i, act, 0); }
         else { viper_autopilot_action(e, i, act); viper_env_apply_action(e, i, act, 0); }
     }
 }

@@ -1,7 +1,9 @@
 /* viper_viewer.c - standalone live 3D viewer + RL debugger for libviper (raylib, pure C, no Python / ONNX).
  * The blue jet is flown by the C99 tactical brain (core/src/viper_nn.c) or by the scripted tactician (toggle with T).
+ * The red jets are flown by the scripted tactician, or by the same brain with --opponent brain (toggle with Y).
  *
- *   viper_viewer.exe [--weights path.bin] [--scenario traffic|bvr|wvr|sead|cas|mixed] [--level N] [--seed S] [--smoke TICKS]
+ *   viper_viewer.exe [--weights path.bin] [--opponent brain|script] [--scenario traffic|bvr|wvr|sead|cas|mixed] [--level N]
+ *                    [--seed S] [--smoke TICKS]
  *
  * Frame: libviper is NED (x=N, y=E, z=D); raylib is Y-up right-handed. NED(N,E,D) -> raylib (X=E, Y=-D, Z=-N) is a proper
  * rotation (det +1) so quaternion/handedness are preserved. All model geometry is built in the BODY frame (nose +X, right +Y,
@@ -18,6 +20,7 @@
 #include "viper_env.h"
 #include "viper_math.h"
 #include "viper_nn.h"
+#include "viper_live.h"
 #include "viper_sim.h"
 #include "viper_fpec.h"
 #include "viper_dlz_lut.h"
@@ -110,7 +113,8 @@ static unsigned char term_buf[4], trunc_buf[4];
 static ViperNN* nn;
 static float hstate[VNN_MAX_H];
 static int32_t last_act[VIPER_ACT_BRANCHES];
-static int use_nn = 1, scen_idx = 1, level = 2;
+static int use_nn = 1, red_nn = 0, scen_idx = 1, level = 2;
+static ViperBrainPilot red_pilot;
 static unsigned seed = 1;
 static Pose prev_j[VIPER_MAX_JETS], prev_m[VIPER_MAX_MISSILES], prev_t[VIPER_MAX_TRAFFIC];
 #define TRAIL 240
@@ -140,6 +144,8 @@ static void sim_reset(void) {
     env.tick = 0;
     viper_env_write_obs(&env);
     memset(hstate, 0, sizeof(hstate));
+    viper_brain_pilot_init(&red_pilot, nn);
+    viper_set_red_hook(&env, red_nn && nn ? viper_brain_hook : NULL, &red_pilot);
     clear_trails(); memset(blasts,0,sizeof(blasts));
     for (int i = 0; i < VIPER_MAX_JETS; i++) { prev_j[i].pos = env.jets[i].rb.pos; prev_j[i].q = env.jets[i].rb.q; }
     for (int i = 0; i < VIPER_MAX_MISSILES; i++) { prev_m[i].pos = env.missiles[i].pos; prev_m[i].q = qmake(1, 0, 0, 0); }
@@ -558,7 +564,7 @@ static void draw_record_overlay(void) {
              viper_del_rad(last_act[A_DEL]) / DEG2RAD, viper_gfrac(last_act[A_GFRAC]), SPD_NAMES[last_act[A_SPEED]], WPN_NAMES[last_act[A_WPN]], CM_NAMES[last_act[A_CM]],
              r >= 3 ? "LAUNCH" : r == 2 ? "LOCK" : r == 1 ? "search" : "clear", gcas_active(j) ? "  AUTO-GCAS" : "");
     DrawText(b, 10, H - 54, 15, r >= 3 ? (Color){ 255, 120, 120, 255 } : (Color){ 190, 255, 190, 255 });
-    DrawText(TextFormat("BLUE = brain / tactician   RED = scripted tactician   grey = traffic   red rings = SAM threat   |   episodes %d  wins %d", episodes, successes), 10, H - 30, 14, LIGHTGRAY);
+    DrawText(TextFormat("BLUE = %s   RED = %s (Y)   grey = traffic   red rings = SAM threat   |   episodes %d  wins %d", use_nn && nn ? "brain" : "tactician", red_nn && nn ? "brain" : "tactician", episodes, successes), 10, H - 30, 14, LIGHTGRAY);
     if (result_frames > 0) DrawText(result_text, W / 2 - MeasureText(result_text, 36) / 2, H / 2 - 20, 36, result_text[9] == 'S' ? GREEN : ORANGE);
 }
 
@@ -627,6 +633,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--teacher")) use_nn = 0;
+        else if (!strcmp(argv[i], "--opponent") && i + 1 < argc) red_nn = !strcmp(argv[++i], "brain");
         else if (!strcmp(argv[i], "--record") && i + 1 < argc) { record = 1; rout = argv[++i]; }
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) rframes = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) rfps = atoi(argv[++i]);
@@ -670,6 +677,7 @@ int main(int argc, char** argv) {
         if (IsKeyPressed(KEY_O)) overlay = !overlay;
         if (IsKeyPressed(KEY_M)) topo_lines = !topo_lines;
         if (IsKeyPressed(KEY_T) && nn) use_nn = !use_nn;
+        if (IsKeyPressed(KEY_Y) && nn) { red_nn = !red_nn; viper_set_red_hook(&env, red_nn ? viper_brain_hook : NULL, &red_pilot); }
         if (IsKeyPressed(KEY_R)) { seed++; episodes = 0; successes = 0; sim_reset(); }
         for (int k = 0; k < 6; k++) if (IsKeyPressed(KEY_ONE + k)) { scen_idx = k; seed++; episodes = 0; successes = 0; sim_reset(); }
         if (!paused) {

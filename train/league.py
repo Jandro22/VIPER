@@ -16,13 +16,16 @@ from common import wilson
 from iface import OBS_DIM, MASK_DIM, NB
 from gpu_env import GpuVecEnv
 from models.entity_attention import load_policy
+from fast import Recorded, no_cache_autocast
 
 ANCHOR_RATING = 1000.0
 
 
-def match(blue, red, n=512, scenario="a2a", level=2, seed=909, dr=1.0, max_seconds=620.0):
-    """first-episode match; returns (blue wins, blue losses, draws)."""
-    if blue.startswith("scripted") and not red.startswith("scripted"):
+def match(blue, red, n=512, scenario="a2a", level=2, seed=909, dr=1.0, max_seconds=620.0, keep_sides=False):
+    """first-episode match; returns (blue wins, blue losses, draws).  A scripted blue against a trained red is flown with
+    the sides swapped (so that the script's profile applies) unless keep_sides: then the default scripted tactician flies
+    blue and the checkpoint flies the red jets, as a game opponent does."""
+    if blue.startswith("scripted") and not red.startswith("scripted") and not keep_sides:
         w, l, d = match(red, blue, n, scenario, level, seed, dr, max_seconds)
         return l, w, d
     env = GpuVecEnv(n, scenario, level, seed=seed)
@@ -32,38 +35,51 @@ def match(blue, red, n=512, scenario="a2a", level=2, seed=909, dr=1.0, max_secon
     rnet = None if red.startswith("scripted") else load_policy(red, dev)[0].eval()
     ext = torch.full((n,), 0 if rnet is None else 1, dtype=torch.uint8, device=dev)
     prof = torch.full((n,), int(red.split(":")[1]) if rnet is None else 0, dtype=torch.uint8, device=dev)
-    env.red_obs()
+    ro, rm = env.red_obs()
     env.configure_red(ext, prof)
     env.set_episode_samples(seeds, np.full(n, level, np.int32))
     env.set_dr_scale(dr, reset=True)
     base = env.log_tensor().clone()
     done = torch.zeros(n, dtype=torch.bool, device=dev); win = torch.zeros_like(done); loss = torch.zeros_like(done)
-    hb = None if bnet is None else bnet.initial_state(n, dev)
-    hr = None if rnet is None else rnet.initial_state(n * 4, dev)
+    ended = torch.zeros(n, device=dev)
+    ra = torch.zeros(n, 4, NB, dtype=torch.long, device=dev)
+    pilots = []                                                      # recorded network steps (fast.py)
+    if bnet is not None:
+        hb = bnet.initial_state(n, dev)
+
+        def blue_work():
+            with torch.no_grad(), no_cache_autocast():
+                core, h2 = bnet.step(env.obs, hb * (1.0 - ended).unsqueeze(-1))
+                hb.copy_(h2.float()); env.act.copy_(bnet.act(core, env.mask, deterministic=True)[0].int())
+            bnet.balance = None
+        pilots.append(Recorded(blue_work, state=[hb]))
+    if rnet is not None:
+        hr = rnet.initial_state(n * 4, dev)
+
+        def red_work():
+            with torch.no_grad(), no_cache_autocast():
+                core, h2 = rnet.step(ro.reshape(-1, OBS_DIM), hr * (1.0 - ended).repeat_interleave(4).unsqueeze(-1))
+                hr.copy_(h2.float()); ra.copy_(rnet.act(core, rm.reshape(-1, MASK_DIM), deterministic=True)[0].view(n, 4, NB))
+            rnet.balance = None
+        pilots.append(Recorded(red_work, state=[hr]))
     hz = 5
-    for _ in range(int(max_seconds * hz)):
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            if bnet is None:
-                env.act.copy_(env.teacher_actions())
-            else:
-                core, h2 = bnet.step(env.obs, hb); hb = h2.float()
-                env.act.copy_(bnet.act(core, env.mask, deterministic=True)[0].int())
-            if rnet is not None:
-                ro, rm = env.red_obs()
-                core, h2 = rnet.step(ro.reshape(-1, OBS_DIM), hr); hr = h2.float()
-                env.set_red_actions(rnet.act(core, rm.reshape(-1, MASK_DIM), deterministic=True)[0].view(n, 4, NB).int())
+    for k in range(int(max_seconds * hz)):
+        if bnet is None:
+            env.act.copy_(env.teacher_actions())
+        if rnet is not None:
+            env.red_obs()
+        for pilot in pilots:
+            pilot()
+        if rnet is not None:
+            env.set_red_actions(ra.int())
         env.step()
         cur = env.log_tensor()
         fin = (cur[:, 0] > base[:, 0]) & ~done
         win |= fin & (cur[:, 1] > base[:, 1])
         loss |= fin & (cur[:, 2] > base[:, 2])
         done |= fin
-        ended = ((env.term | env.trunc) > 0)
-        if hb is not None:
-            hb *= (~ended).float().unsqueeze(-1)
-        if hr is not None:
-            hr *= (~ended).float().repeat_interleave(4).unsqueeze(-1)
-        if bool(done.all()):
+        ended.copy_(((env.term | env.trunc) > 0).float())
+        if k % 25 == 24 and bool(done.all()):
             break
     w, l = int(win.sum()), int(loss.sum())
     return w, l, n - w - l

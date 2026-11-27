@@ -203,6 +203,7 @@ typedef struct {
     uint8_t takeoff_done, landed, done;
     uint8_t sep_violation;
     float   hold_timer, phi_prev, E_prev;
+    float   cas_credit;                      /* CAS shaping: bomb-aim term kept once the last bomb has left (amendment 5) */
     float   ep_return;
     int8_t  cycle;             /* legacy-observation SEAD attack/egress cue */
     int8_t  evade_dir;         /* legacy-observation SEAD missile-break direction cue */
@@ -348,6 +349,7 @@ typedef struct ViperEnv {
     ViperCmd player_cmd;
     ViperCmd live_cmd[VIPER_MAX_JETS];
     ViperAiHook ai_hook; void* ai_user;
+    ViperAiHook red_hook; void* red_user;          /* game: pilot for the red jets (viper_set_red_hook); host only */
     uint8_t  red_external;                         /* 1: red jets read red_actions instead of the scripted tactician */
     int32_t  red_actions[VIPER_MAX_JETS * 11];     /* indexed by jet * VIPER_ACT_BRANCHES */
     uint8_t  red_profile;                          /* 0 default, 1 high-altitude sniper, 2 terrain hugger, 3 WVR knife fighter */

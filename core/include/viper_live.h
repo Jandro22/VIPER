@@ -4,6 +4,7 @@
 
 #include "viper_types.h"
 #include "viper_env.h"
+#include "viper_nn.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +41,16 @@ void viper_preset_arcade(ViperPhysicsPreset* p);      /* ARCADE_ACE */
 void viper_live_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int curriculum, int arcade);
 void viper_step_live(ViperEnv* e, float dt);          /* accumulator stepping; any frame dt */
 void viper_set_ai_hook(ViperEnv* e, ViperAiHook hook, void* user);     /* e.g. ONNX pilot for blue jets */
+void viper_set_red_hook(ViperEnv* e, ViperAiHook hook, void* user);    /* pilot for the red jets (both stepping modes) */
+
+/* The exported brain (viper_nn.h) as the opponent in a game, at the env's decision rate (default 5 Hz):
+ *     ViperNN* nn = viper_nn_load("brain.bin");
+ *     static ViperBrainPilot pilot; viper_brain_pilot_init(&pilot, nn);
+ *     viper_set_red_hook(env, viper_brain_hook, &pilot);        // after every viper_env_init / viper_live_init
+ * then step the env as before.  One pilot struct per env; it keeps each jet's memory. */
+typedef struct { const ViperNN* nn; uint32_t tick[VIPER_MAX_JETS]; uint8_t seen[VIPER_MAX_JETS]; float h[VIPER_MAX_JETS][VNN_MAX_H]; } ViperBrainPilot;
+void viper_brain_pilot_init(ViperBrainPilot* p, const ViperNN* nn);
+void viper_brain_hook(ViperEnv* e, int jet, int32_t* act, void* user);
 void viper_set_player(ViperEnv* e, int jet, const ViperCmd* cmd, int weapon, int cm);
 void viper_set_intent(ViperEnv* e, int jet, int mode, int roe, float aggr, float wx, float wy, float wz, float alt, float speed);
 

@@ -65,6 +65,11 @@ def parse_args(argv=None):
     ap.add_argument("--balance-coef", type=float, default=0.005)
     ap.add_argument("--teacher-coef", type=float, default=0.0, help="weight of -log pi(tactician action), decayed linearly")
     ap.add_argument("--teacher-decay-iters", type=int, default=200)
+    ap.add_argument("--teacher-floor", default=None, help="with --mix: scenario:weight,... the teacher weight of those blocks never falls below this")
+    ap.add_argument("--imitate", default=None, help="with --mix: scenarios,... learnt from the teacher only: no policy gradient there, and the "
+                    "teacher keeps flying 1 - --imitate-student of their episodes")
+    ap.add_argument("--imitate-student", type=float, default=0.35)
+    ap.add_argument("--lr-drops", default=None, help="fraction:multiplier,...  e.g. 0.6:0.4,0.85:0.15 of --total-steps (both learning rates)")
     ap.add_argument("--bc-iters", type=int, default=0, help="leading iterations of behaviour cloning (DAgger mixing)")
     ap.add_argument("--bc-beta-end", type=float, default=0.3, help="share of student actions executed at the end of BC")
     ap.add_argument("--bc-only", type=int, default=0)
@@ -230,7 +235,31 @@ def main(argv=None):
     # ---- one optimiser step on a minibatch of envs --------------------------------------------------------------------
     ret_b, adv_b = (torch.zeros(T, N, device=dev) for _ in range(2))
     h0_b = torch.zeros(N, H, device=dev)
-    teach_wt = torch.zeros((), device=dev)
+    teach_env = torch.zeros(N, device=dev)                           # weight of the teacher term, per env
+    floors = torch.zeros(N, device=dev)
+    if a.teacher_floor:
+        if not mix:
+            raise SystemExit("--teacher-floor needs --mix")
+        for name, w_ in (part.split(":") for part in a.teacher_floor.split(",")):
+            block = [b for b in env.blocks if b[0] == name]
+            if not block:
+                raise SystemExit(f"--teacher-floor: no block {name} in --mix")
+            floors[block[0][2]:block[0][3]] = float(w_)
+    any_floor = bool((floors > 0).any())
+    lr_drops = sorted((float(f), float(m_)) for f, m_ in (part.split(":") for part in a.lr_drops.split(","))) if a.lr_drops else []
+    lr_mult = 1.0
+    student = torch.zeros(N, dtype=torch.bool, device=dev)           # imitation: envs the student flies for the whole episode
+    imit = torch.zeros(N, dtype=torch.bool, device=dev)
+    if a.imitate:
+        if not mix:
+            raise SystemExit("--imitate needs --mix")
+        for name in a.imitate.split(","):
+            block = [b for b in env.blocks if b[0] == name]
+            if not block:
+                raise SystemExit(f"--imitate: no block {name} in --mix")
+            imit[block[0][2]:block[0][3]] = True
+    any_imit = bool(imit.any())
+    reinforce = (~imit).float()                                      # 1 where the policy gradient applies
     burn = torch.ones(T, 1, device=dev); burn[:min(a.burn_in, T - 1)] = 0.0
     st = {k: torch.zeros((), device=dev) for k in ("vl", "pg", "ent", "kl", "clipfrac", "bc", "aux")}
 
@@ -251,19 +280,21 @@ def main(argv=None):
                 if not bc_phase:
                     logp, ent, _ = net.evaluate((flat, E), mk, act_b[:, mb].reshape(T * B, NB))
                     A = adv_b[:, mb].reshape(-1)
-                    A = (A - (A * w).sum() / wsum) / (((A - (A * w).sum() / wsum).square() * w).sum().div(wsum).sqrt() + 1e-6)
+                    wp = w * reinforce[mb].expand(T, B).reshape(-1)                  # imitation-only envs take no policy gradient
+                    psum = wp.sum().clamp_min(1.0)
+                    A = (A - (A * wp).sum() / psum) / (((A - (A * wp).sum() / psum).square() * wp).sum().div(psum).sqrt() + 1e-6)
                     ratio = (logp - logp_b[:, mb].reshape(-1)).exp()
-                    pg = -(w * torch.min(ratio * A, ratio.clamp(1 - a.clip, 1 + a.clip) * A)).sum() / wsum
-                    em = (w * ent).sum() / wsum
+                    pg = -(wp * torch.min(ratio * A, ratio.clamp(1 - a.clip, 1 + a.clip) * A)).sum() / psum
+                    em = (wp * ent).sum() / psum
                     loss = loss + pg - a.ent_coef * em
                     with torch.no_grad():
                         st["pg"].copy_(pg); st["ent"].copy_(em)
-                        st["kl"].copy_((w * ((ratio - 1) - torch.log(ratio.clamp_min(1e-9)))).sum() / wsum)
-                        st["clipfrac"].copy_((w * ((ratio - 1).abs() > a.clip)).sum() / wsum)
+                        st["kl"].copy_((wp * ((ratio - 1) - torch.log(ratio.clamp_min(1e-9)))).sum() / psum)
+                        st["clipfrac"].copy_((wp * ((ratio - 1).abs() > a.clip)).sum() / psum)
                 if use_teacher:
                     tlp, _, _ = net.evaluate((flat, E), mk, teach_b[:, mb].reshape(T * B, NB))
                     bc = -(w * tlp).sum() / wsum
-                    loss = loss + teach_wt * bc
+                    loss = loss - (w * teach_env[mb].expand(T, B).reshape(-1) * tlp).sum() / wsum
                     st["bc"].copy_(bc.detach())
                 aux = net.aux_head(flat).float()
                 al = (w.unsqueeze(-1) * (aux - aux_b[:, mb].reshape(T * B, AUX_DIM).float()).square()).sum() / (wsum * AUX_DIM)
@@ -323,7 +354,17 @@ def main(argv=None):
     while (time.time() - t0) / 60.0 < a.minutes and (a.total_steps <= 0 or steps < a.total_steps):
         bc_phase = it < a.bc_iters or bool(a.bc_only)
         value_only = not bc_phase and it < a.bc_iters + a.critic_pretrain_iters
-        need_teacher = bc_phase or a.teacher_coef * max(0.0, 1.0 - it / max(1, a.teacher_decay_iters)) > 0
+        need_teacher = bc_phase or any_floor or any_imit or a.teacher_coef * max(0.0, 1.0 - it / max(1, a.teacher_decay_iters)) > 0
+        mult = 1.0                                                   # progress = whichever limit is closer: decisions or time
+        progress = max(steps / a.total_steps if a.total_steps > 0 else 0.0, (time.time() - t0) / 60.0 / a.minutes)
+        for frac, m_ in lr_drops:
+            if progress >= frac:
+                mult = m_
+        if mult != lr_mult:                                          # recorded updates hold the old rate: record again
+            lr_mult = mult
+            opt.param_groups[0]["lr"], opt.param_groups[1]["lr"] = a.lr * mult, a.critic_lr * mult
+            recorded.clear()
+            print(f"  >>> learning rates x {mult:g}", flush=True)
         beta = min(a.bc_beta_end, a.bc_beta_end * it / max(1, a.bc_iters)) if bc_phase else 1.0
         if plr is not None:
             seeds, levels = plr.sample(N, a.level, a.level)
@@ -338,9 +379,11 @@ def main(argv=None):
                 priv_b[t].copy_(env.privileged()); aux_b[t].copy_(env.auxiliary())
                 policy()
                 val_b[t] = out_val; act_b[t] = out_act; logp_b[t] = out_logp
-                if bc_phase:                                      # DAgger: the teacher flies except for a growing student share
-                    stud = torch.rand(N, device=dev) < beta
-                    env.act.copy_(torch.where(stud.unsqueeze(-1), out_act, teach_b[t]).int())
+                if bc_phase or any_imit:      # DAgger: the teacher flies except for a share of whole student episodes
+                    share = beta if bc_phase else a.imitate_student                                 # (mixing single decisions
+                    student = torch.where(dp > 0, torch.rand(N, device=dev) < share, student)       # broke multi-step weapon runs)
+                    flown = student if bc_phase else student | ~imit
+                    env.act.copy_(torch.where(flown.unsqueeze(-1), out_act, teach_b[t]).int())
                 else:
                     env.act.copy_(out_act.int())
                 if use_red:
@@ -390,9 +433,15 @@ def main(argv=None):
         # ---- update -----------------------------------------------------------------------------------------------------
         net.train(); t_u = time.time()
         teach_w = 1.0 if bc_phase else a.teacher_coef * max(0.0, 1.0 - it / max(1, a.teacher_decay_iters))
-        teach_wt.fill_(teach_w); ret_b.copy_(ret); adv_b.copy_(adv); h0_b.copy_(h0)
-        variant = (value_only, bc_phase, teach_w > 0)                # which loss terms exist: one recorded graph per variant
-        terms = ["vl"] + ([] if value_only else (["aux"] + (["bc"] if teach_w > 0 else []) + ([] if bc_phase else ["pg", "ent", "kl", "clipfrac"])))
+        teach_env.fill_(teach_w)
+        if not bc_phase:
+            torch.maximum(teach_env, floors, out=teach_env)
+        taught = teach_w > 0 or (any_floor and not bc_phase)
+        if any_imit and not bc_phase:
+            torch.maximum(teach_env, imit.float(), out=teach_env); taught = True
+        ret_b.copy_(ret); adv_b.copy_(adv); h0_b.copy_(h0)
+        variant = (value_only, bc_phase, taught)                     # which loss terms exist: one recorded graph per variant
+        terms = ["vl"] + ([] if value_only else (["aux"] + (["bc"] if taught else []) + ([] if bc_phase else ["pg", "ent", "kl", "clipfrac"])))
         stop = False
         if graph_update:
             fit_slot_buffer()
@@ -447,6 +496,7 @@ def main(argv=None):
                 drc.observe(n, wins)
             flat = 0 if ev_rate >= plateau + a.min_gain else flat + 1
             plateau = max(plateau, ev_rate) if flat == 0 else plateau
+            save_policy(os.path.splitext(out)[0] + "_last.pt", net, critic, schema=SCHEMA_HASH, steps=steps, it=it, eval_rate=ev_rate, args=vars(a))
             if ev_rate > best:
                 best = ev_rate
                 save_policy(out, net, critic, schema=SCHEMA_HASH, steps=steps, it=it, eval_rate=ev_rate, args=vars(a))
