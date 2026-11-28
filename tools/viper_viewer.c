@@ -55,9 +55,9 @@ static const char* TERRAIN_FS =
     " vec3 N=normalize(worldNormal); float h=worldPos.y;\n"
     " vec3 valley=vec3(0.25,0.43,0.18), pine=vec3(0.075,0.19,0.12), slate=vec3(0.32,0.35,0.39), snow=vec3(0.92,0.95,0.98);\n"
     " vec3 base=mix(valley,pine,smoothstep(250.0,1450.0,h));\n"
-    " float rock=1.0-smoothstep(0.80,0.88,N.y); base=mix(base,slate,rock);\n"
-    " float cap=smoothstep(uSnowLine-70.0,uSnowLine+110.0,h); base=mix(base,snow,cap);\n"
-    " float grain=valueNoise(worldPos.xz*0.035); base*=0.91+0.18*grain;\n"
+    " float rock=1.0-smoothstep(0.66,0.76,N.y+0.06*valueNoise(worldPos.xz*0.01)); base=mix(base,slate*(0.85+0.3*valueNoise(worldPos.xz*0.07)),rock);\n"
+    " float cap=smoothstep(uSnowLine-70.0,uSnowLine+110.0,h+120.0*valueNoise(worldPos.xz*0.004))*smoothstep(0.45,0.7,N.y); base=mix(base,snow,cap);\n"
+    " float grain=valueNoise(worldPos.xz*0.035)*0.6+valueNoise(worldPos.xz*0.31)*0.4; base*=0.86+0.28*grain;\n"
     " float diffuse=max(dot(N,normalize(uSunDir)),0.0);\n"
     " vec3 skyAmbient=vec3(0.19,0.27,0.39), warmAmbient=vec3(0.43,0.36,0.25);\n"
     " vec3 hemi=mix(skyAmbient,warmAmbient,smoothstep(-0.25,0.9,N.y));\n"
@@ -67,8 +67,9 @@ static const char* TERRAIN_FS =
     " float minorLine=1.0-smoothstep(0.0,w,minorD);"
     " float majorD=abs(fract(h1000+0.5)-0.5), majorLine=1.0-smoothstep(0.0,max(fwidth(h1000)*1.5,0.006),majorD);"
     " lit=mix(lit,vec3(0.12,0.16,0.15),minorLine*0.28); lit=mix(lit,vec3(0.08,0.12,0.12),majorLine*0.64); }\n"
-    " float d=distance(worldPos,uCameraPos); float fog=smoothstep(20000.0,80000.0,d);\n"
-    " finalColor=vec4(mix(lit,uFogColor,clamp(fog,0.0,0.985)),1.0);\n"
+    " float d=distance(worldPos,uCameraPos); float dens=0.000022*exp(-max(h,0.0)/2600.0); float fog=1.0-exp(-d*dens);\n"
+    " vec3 V=normalize(worldPos-uCameraPos); vec3 fogc=uFogColor+vec3(0.25,0.18,0.08)*pow(max(dot(V,normalize(uSunDir)),0.0),6.0);\n"
+    " finalColor=vec4(mix(lit,fogc,clamp(fog,0.0,0.97)),1.0);\n"
     "}\n";
 
 static const char* UNIT_VS =
@@ -80,9 +81,10 @@ static const char* UNIT_FS =
     "#version 330\n"
     "in vec3 worldPos; in vec3 worldNormal; in vec4 tint; uniform vec3 uCameraPos; uniform vec3 uSunDir; out vec4 finalColor;\n"
     "void main(){ vec3 N=normalize(worldNormal), L=normalize(uSunDir), V=normalize(uCameraPos-worldPos);"
-    " float diff=max(dot(N,L),0.0); vec3 H=normalize(L+V); float spec=pow(max(dot(N,H),0.0),24.0)*0.22;"
+    " float diff=max(dot(N,L),0.0); vec3 H=normalize(L+V); float spec=pow(max(dot(N,H),0.0),48.0)*0.55+pow(max(dot(N,H),0.0),8.0)*0.08;"
+    " float rim=pow(1.0-abs(dot(N,V)),3.0)*0.45;"
     " vec3 amb=mix(vec3(0.15,0.20,0.28),vec3(0.34,0.29,0.22),max(N.y,0.0));"
-    " finalColor=vec4(tint.rgb*(amb+vec3(0.78,0.72,0.63)*diff)+vec3(spec),tint.a); }\n";
+    " finalColor=vec4(tint.rgb*(amb+vec3(0.78,0.72,0.63)*diff)+vec3(spec)+vec3(0.55,0.7,0.9)*rim,tint.a); }\n";
 static const char* BLAST_VS =
     "#version 330\n in vec3 vertexPosition; in vec2 vertexTexCoord; uniform mat4 mvp; out vec2 uv; void main(){uv=vertexTexCoord; gl_Position=mvp*vec4(vertexPosition,1.0);}";
 static const char* BLAST_FS =
@@ -113,6 +115,9 @@ static unsigned char term_buf[4], trunc_buf[4];
 static ViperNN* nn;
 static int32_t last_act[VIPER_ACT_BRANCHES];
 static int use_nn = 1, red_nn = 0, scen_idx = 1, level = 2;
+static Vector3 g_sun = { -0.38f, 0.42f, -0.78f };
+static float g_fog[3] = { 0.55f, 0.72f, 0.86f };
+static int fx_active, g_weapon_sel = VWPN_IR;
 static ViperBrainPilot red_pilot, blue_pilot;
 static unsigned seed = 1;
 static Pose prev_j[VIPER_MAX_JETS], prev_m[VIPER_MAX_MISSILES], prev_t[VIPER_MAX_TRAFFIC];
@@ -125,9 +130,9 @@ static Blast blasts[32];
 
 
 static Vector3 ned2r(Vec3 v) { Vector3 r = { v.y, -v.z, -v.x }; return r; }       /* NED -> raylib Y-up */
-static void explode(Vector3 p, float scale);
+static void fx_explosion(Vector3 p, float s);
 static void add_blast(Vec3 pos) {
-    explode(ned2r(pos), 1.0f);
+    fx_explosion(ned2r(pos), 1.0f);
     for (int i=0;i<32;i++) if (!blasts[i].active) { blasts[i]=(Blast){ned2r(pos),0,1}; return; }
 }
 static Vec3 body2ned(const Pose* p, float bx, float by, float bz, float s) { Vec3 w = qrot(p->q, v3(bx * s, by * s, bz * s)); return v3add(p->pos, w); }
@@ -251,7 +256,7 @@ static void renderer_unload(void) {
 }
 
 static Vector3 viewer_sun_dir(void) {
-    Vector3 s={-0.38f,0.42f,-0.78f}; float n=sqrtf(s.x*s.x+s.y*s.y+s.z*s.z)+1.0e-8f;
+    Vector3 s=g_sun; float n=sqrtf(s.x*s.x+s.y*s.y+s.z*s.z)+1.0e-8f;
     return (Vector3){s.x/n,s.y/n,s.z/n};
 }
 
@@ -265,7 +270,7 @@ static void draw_jet(const Pose* p, Color col, float s, float ab, float power) {
     tri(bot, bot2, lf2, shade(col, 0.7f)); tri(bot, lf2, lf, shade(col, 0.7f)); tri(lf, lf2, top2, shade(col, 0.9f)); tri(lf, top2, top, col);
     tri(top2, tail, rt2, shade(col, 1.0f)); tri(rt2, tail, bot2, shade(col, 0.8f)); tri(bot2, tail, lf2, shade(col, 0.7f)); tri(lf2, tail, top2, shade(col, 0.9f));
     /* Raised canopy and chin intake give the fuselage a readable profile. */
-    Color glass = { 75, 132, 159, 255 };
+    Color glass = { 28, 40, 58, 255 };
     tri(B(4.0f,0,-0.65f), B(0.2f,-0.55f,-1.05f), B(0.5f,0,-1.8f), glass);
     tri(B(4.0f,0,-0.65f), B(0.5f,0,-1.8f), B(0.2f,0.55f,-1.05f), shade(glass,0.8f));
     tri(B(2.5f,-0.6f,0.8f), B(2.5f,0.6f,0.8f), B(-1.5f,0,1.7f), (Color){38,43,49,255});
@@ -278,7 +283,7 @@ static void draw_jet(const Pose* p, Color col, float s, float ab, float power) {
     }
     Vector3 f0 = B(-2.5f, 0, -0.9f), f1 = B(-7.0f, 0, -0.9f), f2 = B(-7.2f, 0, -3.6f);                     /* vertical fin */
     tri(f0, f1, f2, shade(col, 1.15f)); tri(f2, f1, f0, shade(col, 0.8f));
-    if (power > 0.05f) {                                                                                    /* afterburner / exhaust cone */
+    if (power > 0.05f && !fx_active) {                                                                                    /* afterburner / exhaust cone */
         float len = (ab > 0.3f) ? 4.0f + 6.0f * ab : 2.0f * power; Color fc = (ab > 0.3f) ? (Color){ 255, 150, 40, 230 } : (Color){ 120, 160, 255, 160 };
         Vector3 e0 = B(-7.0f, 0, 0), e1 = B(-7.0f - len, 0, 0), a1 = B(-7.0f, 0.5f, 0), a2 = B(-7.0f, -0.5f, 0), a3 = B(-7.0f, 0, 0.5f), a4 = B(-7.0f, 0, -0.5f);
         tri(a1, e1, a3, fc); tri(a3, e1, a2, fc); tri(a2, e1, a4, fc); tri(a4, e1, a1, fc); (void)e0;
@@ -365,7 +370,7 @@ static void draw_terrain(Vec3 focus, Vector3 camera) {
     UpdateMeshBuffer(terrain_mesh,0,terrain_mesh.vertices,TERRAIN_VERTS*3*(int)sizeof(float),0);
     UpdateMeshBuffer(terrain_mesh,2,terrain_mesh.normals,TERRAIN_VERTS*3*(int)sizeof(float),0);
     Vector3 sun=viewer_sun_dir(); float cam[3]={camera.x,camera.y,camera.z}, sunv[3]={sun.x,sun.y,sun.z};
-    float fog[3]={0.55f,0.72f,0.86f}, snowline=fmaxf(1650.0f,top-240.0f); int contours=topo_lines;
+    float fog[3]={g_fog[0],g_fog[1],g_fog[2]}, snowline=fmaxf(1650.0f,top-240.0f); int contours=topo_lines;
     SetShaderValue(terrain_shader,terrain_camera_loc,cam,SHADER_UNIFORM_VEC3);
     SetShaderValue(terrain_shader,terrain_sun_loc,sunv,SHADER_UNIFORM_VEC3);
     SetShaderValue(terrain_shader,terrain_fog_loc,fog,SHADER_UNIFORM_VEC3);
@@ -407,7 +412,7 @@ static void draw_world(float f, int overlay, float scale, Vector3 camera) {
         Vector3 p = ned2r(s->pos); p.y = viper_ground_height(&env.world, s->pos.x, s->pos.y) + 12.0f;
         Color c = s->state == SAM_LAUNCH ? RED : s->state == SAM_TRACK ? ORANGE : s->state == SAM_SEARCH ? YELLOW : (Color){ 130, 40, 40, 255 };
         p.y -= 12.0f; draw_sam_site(p,c,object_scale(p,camera,900.0f,18.0f),env.time_s+(float)i*1.7f);
-        draw_ring(p, 35000.0f, (Color){ 255, 40, 40, 70 }); draw_ring(p, 20000.0f, (Color){ 255, 60, 40, 50 });
+        if (overlay) { draw_ring(p, 35000.0f, (Color){ 255, 40, 40, 70 }); draw_ring(p, 20000.0f, (Color){ 255, 60, 40, 50 }); }
         if (overlay && s->state >= SAM_SEARCH) {                                         /* active radar cone toward the blue jet + LOS ray */
             Vec3 bp = env.jets[0].rb.pos; Vec3 sp = s->pos; sp.z -= 12.0f;
             int clear = viper_los_clear(&env.world, sp, bp);
@@ -419,7 +424,7 @@ static void draw_world(float f, int overlay, float scale, Vector3 camera) {
         const JetState* j = &env.jets[i]; if (!j->alive) continue;
         Pose pp = lerp_pose(prev_j[i], (Pose){ j->rb.pos, j->rb.q }, f);
         float js=aircraft_scale(ned2r(pp.pos),camera);
-        draw_trail_ribbon(&jtrail[i], j->team == 0 ? (Color){ 90, 190, 255, 255 } : (Color){ 255, 95, 85, 255 }, camera, fmaxf(0.5f,Vector3Distance(ned2r(pp.pos),camera)*0.00045f), ned2r(pp.pos), 12.0f*js);
+        if (!fx_active) draw_trail_ribbon(&jtrail[i], j->team == 0 ? (Color){ 90, 190, 255, 255 } : (Color){ 255, 95, 85, 255 }, camera, fmaxf(0.5f,Vector3Distance(ned2r(pp.pos),camera)*0.00045f), ned2r(pp.pos), 12.0f*js);
         draw_jet(&pp, j->team == 0 ? (Color){ 60, 130, 235, 255 } : (Color){ 225, 60, 60, 255 }, js, j->ab, j->power);
         if (overlay) {
             Vector3 c0 = ned2r(pp.pos), c1 = ned2r(v3add(pp.pos, v3scale(j->rb.vel, 6.0f)));
@@ -434,7 +439,7 @@ static void draw_world(float f, int overlay, float scale, Vector3 camera) {
         Color c = m->type == MSL_BOMB ? (Color){ 230, 200, 60, 255 } : (m->team == 0 ? (Color){ 75, 220, 255, 255 } : (Color){ 255, 65, 35, 255 });
         Vector3 center=ned2r(p), dir=norm3(ned2r(m->vel)); float s=object_scale(center,camera,500.0f,80.0f);
         float cue_width=fmaxf(0.8f,Vector3Distance(center,camera)*0.0007f);
-        draw_trail_ribbon(&mtrail[i],c,camera,cue_width,center,10.0f*s);
+        if (!fx_active) draw_trail_ribbon(&mtrail[i],c,camera,cue_width,center,10.0f*s);
         if (overlay) { float start=8.0f*s; Vector3 ahead=Vector3Add(center,Vector3Scale(dir,start+500.0f)); bold_segment(Vector3Add(center,Vector3Scale(dir,start)),ahead,camera,cue_width,c); }
         Vector3 tail=Vector3Subtract(center,Vector3Scale(dir,3.4f*s));
         Vector3 nose=Vector3Add(center,Vector3Scale(dir,3.4f*s));
@@ -632,168 +637,6 @@ static int smoke_test(int ticks) {
     return bad;
 }
 
-#include "viewer_fly.inc"
-
-int main(int argc, char** argv) {
-    int start_fly = 0;
-    const char* weights = "train/checkpoints/c99/brain.bin"; int smoke = 0, record = 0, rfps = 20, rw = 960, rh = 540, rframes = 400; float rspeed = 3.0f; const char* rout = "clip.mp4";
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
-        else if (!strcmp(argv[i], "--scenario") && i + 1 < argc) scen_idx = arg_scen(argv[++i]);
-        else if (!strcmp(argv[i], "--level") && i + 1 < argc) level = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--teacher")) use_nn = 0;
-        else if (!strcmp(argv[i], "--fly")) start_fly = 1;
-        else if (!strcmp(argv[i], "--opponent") && i + 1 < argc) red_nn = !strcmp(argv[++i], "brain");
-        else if (!strcmp(argv[i], "--record") && i + 1 < argc) { record = 1; rout = argv[++i]; }
-        else if (!strcmp(argv[i], "--frames") && i + 1 < argc) rframes = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) rfps = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--speed") && i + 1 < argc) rspeed = (float)atof(argv[++i]);
-        else if (!strcmp(argv[i], "--size") && i + 2 < argc) { rw = atoi(argv[++i]); rh = atoi(argv[++i]); }
-    }
-    if (!viper_dlz_load("core/data/dlz_lut.bin")) { fprintf(stderr, "core/data/dlz_lut.bin not found: run tools/build_dlz.ps1 (from the repository root)\n"); return 2; }
-    nn = viper_nn_load(weights);
-    if (!nn && red_nn) { fprintf(stderr, "cannot load opponent weights at '%s'\n", weights); return 2; }
-    if (!nn && use_nn) { fprintf(stderr, "no brain weights at '%s' (export with train/export_c99.py): flying the scripted tactician\n", weights); use_nn = 0; }
-    else if (nn) printf("loaded %s (hidden %d)\n", weights, viper_nn_hidden(nn));
-    sim_reset();
-    if (smoke) { int bad = smoke_test(smoke); viper_nn_free(nn); return bad ? 1 : 0; }
-
-    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
-    InitWindow(record ? rw : 1440, record ? rh : 810, "VIPER viewer - libviper live");
-    renderer_init();
-    particles_init();
-    SetExitKey(KEY_NULL);
-    if (start_fly) fly_enter();
-    SetTargetFPS(record ? 0 : 120);
-    if (record) {
-        char cmd[600];
-        snprintf(cmd, sizeof cmd, "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgba -s %dx%d -r %d -i - -c:v libx264 -crf 29 -preset veryfast -pix_fmt yuv420p \"%s\"", rw, rh, rfps, rout);
-        ffpipe = _popen(cmd, "wb");
-        if (!ffpipe) { fprintf(stderr, "cannot start ffmpeg\n"); return 3; }
-    }
-    Camera3D cam = { 0 }; cam.up = (Vector3){ 0, 1, 0 }; cam.fovy = 60; cam.projection = CAMERA_PERSPECTIVE;
-    int paused = 0, speed_i = 2, cam_mode = record ? 4 : 0, overlay = 1; float acc = 0.0f; int frame = 0;
-    float orbit_yaw = 0.6f, orbit_pit = 0.35f, orbit_dist = 80.0f, top_h = 6000.0f; Vector3 free_pos = { 0, 500, 1000 }; float free_yaw = 0, free_pit = 0, free_speed = 600.0f;
-    Vector3 chase_dir = { 0, 0, -1 };
-    while (!WindowShouldClose() && !(record && frame >= rframes)) {
-        float dt = record ? rspeed / (float)rfps : GetFrameTime(); if (dt > 0.1f && !record) dt = 0.1f;
-        if (IsKeyPressed(KEY_ESCAPE)) { if (fly) fly_leave(); else break; }
-        if (IsKeyPressed(KEY_P) && !record) { if (fly) fly_leave(); else fly_enter(); }
-        if (fly) for (int k = 0; k < 6; k++) if (IsKeyPressed(KEY_F1 + k)) { scen_idx = k; seed++; sim_reset(); fly_enter(); }
-        if (IsKeyPressed(KEY_SPACE)) paused = !paused;
-        if (IsKeyPressed(KEY_PERIOD)) { paused = 1; sim_tick(); acc = 0; }
-        if (IsKeyPressed(KEY_LEFT_BRACKET) && speed_i > 0) speed_i--;
-        if (IsKeyPressed(KEY_RIGHT_BRACKET) && speed_i < 5) speed_i++;
-        if (IsKeyPressed(KEY_C) && !fly) {
-            int next=(cam_mode+1)%4;
-            Vector3 look=Vector3Normalize(Vector3Subtract(cam.target,cam.position));
-            if(next==2) { free_pos=cam.position; free_pit=asinf(vclampf(look.y,-1,1)); free_yaw=atan2f(-look.x,-look.z); }
-            if(next==1) { Vector3 delta=Vector3Subtract(cam.position,ned2r(env.jets[0].rb.pos)); orbit_dist=fmaxf(35.0f,Vector3Length(delta)); orbit_yaw=atan2f(delta.x,delta.z); orbit_pit=asinf(vclampf(delta.y/orbit_dist,-1,1)); }
-            cam_mode=next;
-        }
-        if (IsKeyPressed(KEY_O)) overlay = !overlay;
-        if (IsKeyPressed(KEY_M)) topo_lines = !topo_lines;
-        if (IsKeyPressed(KEY_T) && nn) {
-            use_nn = !use_nn;
-            viper_brain_pilot_init(&blue_pilot, nn);
-        }
-        if (IsKeyPressed(KEY_Y) && nn) {
-            red_nn = !red_nn;
-            viper_brain_pilot_init(&red_pilot, nn);
-            viper_set_red_hook(&env, red_nn ? viper_brain_hook : NULL, &red_pilot);
-        }
-        if (IsKeyPressed(KEY_R) && !fly) { seed++; episodes = 0; successes = 0; sim_reset(); }
-        if (!fly) for (int k = 0; k < 6; k++) if (IsKeyPressed(KEY_ONE + k)) { scen_idx = k; seed++; episodes = 0; successes = 0; sim_reset(); }
-        if (fly) fly_frame(dt * SPEEDS[speed_i], paused, &cam);
-        else if (!paused) {
-            acc += dt * (record ? 1.0f : SPEEDS[speed_i]); int n = 0, e0 = episodes;
-            while (acc >= VIEW_DT && n < 80) {
-                sim_tick(); acc -= VIEW_DT; n++;
-                if (episodes != e0) { result_text = env.last_episode_success ? "EPISODE: SUCCESS" : (term_buf[0] ? "EPISODE: FAILED (crash / killed)" : "EPISODE: TIMEOUT"); result_frames = 2 * rfps; e0 = episodes; auto_init = 0; if (record) printf("  episode end: %s at t=%.0fs\n", result_text, env.time_s); }
-            }
-            if (acc > VIEW_DT) acc = 0;
-        }
-        float f = (paused || fly) ? 1.0f : acc / VIEW_DT;
-        particles_update(paused ? 0.0f : dt * SPEEDS[speed_i]);
-
-        const JetState* j = &env.jets[0]; Pose bp = lerp_pose(prev_j[0], (Pose){ j->rb.pos, j->rb.q }, f); Vector3 bpos = ned2r(bp.pos);
-        Vec3 fwdn = qrot(bp.q, v3(1, 0, 0)), upn = qrot(bp.q, v3(0, 0, -1)); Vector3 fwd = ned2r(fwdn), up = ned2r(upn);
-        float vis_scale = 1.0f;
-        Vector2 md = GetMouseDelta();
-        if (fly) { fly_camera(&cam, dt); vis_scale = 1.0f; }
-        else if (cam_mode == 0) {                                                       /* chase: behind and above, heading smoothed */
-            chase_dir.x += (fwd.x - chase_dir.x) * fminf(1, dt * 4); chase_dir.y += (fwd.y - chase_dir.y) * fminf(1, dt * 4); chase_dir.z += (fwd.z - chase_dir.z) * fminf(1, dt * 4);
-            float L = sqrtf(chase_dir.x * chase_dir.x + chase_dir.y * chase_dir.y + chase_dir.z * chase_dir.z) + 1e-6f; Vector3 d = { chase_dir.x / L, chase_dir.y / L, chase_dir.z / L };
-            float dist = 70.0f; cam.position = (Vector3){ bpos.x - d.x * dist + up.x * 12, bpos.y - d.y * dist + up.y * 12 + 6, bpos.z - d.z * dist + up.z * 12 }; cam.target = (Vector3){ bpos.x + d.x * 30, bpos.y + d.y * 30, bpos.z + d.z * 30 };
-            cam.up = (Vector3){ 0, 1, 0 }; vis_scale = 2.0f;
-        } else if (cam_mode == 1) {
-            if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { orbit_yaw -= md.x * 0.005f; orbit_pit += md.y * 0.005f; }
-            orbit_pit=remainderf(orbit_pit,2.0f*PI_F);
-            orbit_dist *= expf(-GetMouseWheelMove()*0.14f); orbit_dist=fmaxf(35.0f,fminf(90000.0f,orbit_dist));
-            if(IsKeyPressed(KEY_F)) orbit_dist=100.0f;
-            cam.position=(Vector3){bpos.x+orbit_dist*cosf(orbit_pit)*sinf(orbit_yaw),bpos.y+orbit_dist*sinf(orbit_pit),bpos.z+orbit_dist*cosf(orbit_pit)*cosf(orbit_yaw)};
-            cam.target=bpos;
-            /* Rotating the up vector with the orbit avoids the pole singularity. */
-            cam.up=(Vector3){-sinf(orbit_pit)*sinf(orbit_yaw),cosf(orbit_pit),-sinf(orbit_pit)*cosf(orbit_yaw)};
-        } else if (cam_mode == 2) {
-            if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) { free_yaw -= md.x * 0.004f; free_pit -= md.y * 0.004f; }
-            free_pit=fmaxf(-1.55f,fminf(1.55f,free_pit));
-            free_speed=fmaxf(10.0f,fminf(20000.0f,free_speed*expf(GetMouseWheelMove()*0.18f)));
-            Vector3 d={-cosf(free_pit)*sinf(free_yaw),sinf(free_pit),-cosf(free_pit)*cosf(free_yaw)};
-            Vector3 right=norm3(Vector3CrossProduct(d,(Vector3){0,1,0}));
-            float sp=free_speed*(IsKeyDown(KEY_LEFT_SHIFT)?4.0f:1.0f)*fminf(GetFrameTime(),0.1f);
-            if(IsKeyDown(KEY_W)) free_pos=Vector3Add(free_pos,Vector3Scale(d,sp));
-            if(IsKeyDown(KEY_S)) free_pos=Vector3Subtract(free_pos,Vector3Scale(d,sp));
-            if(IsKeyDown(KEY_A)) free_pos=Vector3Subtract(free_pos,Vector3Scale(right,sp));
-            if(IsKeyDown(KEY_D)) free_pos=Vector3Add(free_pos,Vector3Scale(right,sp));
-            if(IsKeyDown(KEY_E)) free_pos.y+=sp; if(IsKeyDown(KEY_Q)) free_pos.y-=sp;
-            if(IsKeyPressed(KEY_F)) { free_pos=Vector3Subtract(bpos,Vector3Scale(d,100.0f)); }
-            cam.position=free_pos; cam.target=Vector3Add(free_pos,d); cam.up=(Vector3){0,1,0};
-        } else if (cam_mode == 4) {
-            auto_camera(&cam, bp, record ? 1.0f / (float)rfps : dt, &vis_scale);
-        } else {
-            top_h *= (1.0f - GetMouseWheelMove() * 0.1f); top_h = fmaxf(500.0f, fminf(90000.0f, top_h));
-            cam.position = (Vector3){ bpos.x, bpos.y + top_h, bpos.z + 0.01f }; cam.target = bpos; cam.up = (Vector3){ 0, 0, -1 }; vis_scale = fmaxf(2.0f, top_h / 120.0f);
-        }
-        cam.fovy = cam_mode == 3 ? 50.0f : 60.0f;
-
-        BeginDrawing();
-        ClearBackground((Color){150,190,220,255});
-        Vector3 view=Vector3Normalize(Vector3Subtract(cam.target,cam.position));
-        int horizon=(int)(GetScreenHeight()*(0.5f+view.y));
-        horizon=horizon<1?1:(horizon>GetScreenHeight()?GetScreenHeight():horizon);
-        DrawRectangleGradientV(0,0,GetScreenWidth(),horizon,(Color){18,42,91,255},(Color){150,190,220,255});
-        rlSetClipPlanes(2.0, 120000.0);
-        BeginMode3D(cam);
-        rlDisableBackfaceCulling();
-        Vec3 terrain_focus=cam_mode==2?v3(-cam.position.z,cam.position.x,-cam.position.y):bp.pos;
-        draw_terrain(terrain_focus,cam.position);
-        Vector3 sun=viewer_sun_dir(); float cpos[3]={cam.position.x,cam.position.y,cam.position.z}, sdir[3]={sun.x,sun.y,sun.z};
-        SetShaderValue(unit_shader,unit_camera_loc,cpos,SHADER_UNIFORM_VEC3);
-        SetShaderValue(unit_shader,unit_sun_loc,sdir,SHADER_UNIFORM_VEC3);
-        rlDrawRenderBatchActive();
-        if (IsShaderValid(unit_shader)) BeginShaderMode(unit_shader);
-        rlDrawRenderBatchActive();
-        draw_world(f,overlay,vis_scale,cam.position);
-        rlDrawRenderBatchActive();
-        if (IsShaderValid(unit_shader)) EndShaderMode();
-        rlDrawRenderBatchActive();
-        draw_blasts(cam, paused ? 0.0f : GetFrameTime());
-        particles_draw(viewer_sun_dir());
-        rlEnableBackfaceCulling();
-        EndMode3D();
-        if (overlay) draw_missile_labels(cam);
-        if (record) {
-            if (fly) fly_hud(cam); else { draw_legend(); draw_record_overlay(); } if (result_frames > 0) result_frames--;
-            rlDrawRenderBatchActive(); Image im = LoadImageFromScreen(); ImageFormat(&im, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8); fwrite(im.data, 4, (size_t)im.width * im.height, ffpipe); UnloadImage(im); frame++;
-        } else if (fly) fly_hud(cam); else draw_hud(paused, speed_i, cam_mode, overlay);
-        if (!record && !fly) draw_legend();
-        EndDrawing();
-    }
-    particles_unload(); renderer_unload(); CloseWindow();
-    if (ffpipe) { _pclose(ffpipe); printf("wrote %s (%d frames, %d episodes, %d wins)\n", rout, frame, episodes, successes); }
-    viper_nn_free(nn);
-    return 0;
-}
+#include "viewer_fx.inc"
+#include "viewer_game.inc"
+#include "viewer_main.inc"

@@ -1,0 +1,186 @@
+/* viewer_main.inc - the showcase's main loop (state machine in viewer_game.inc, visuals in viewer_fx.inc).
+ *   viper_viewer.exe [--weights brain.bin] [--smoke TICKS]
+ *                    [--shot out.png --state menu|duel|spectate|pause|debrief --mode wvr|bvr|gauntlet --diff 0-2 --seconds S --preset 0-2]
+ * --shot runs the simulation S seconds headless-fast, renders a few frames and saves a screenshot (verification). */
+
+static Camera3D g_cam;
+static int g_duels, g_timeouts; static float g_duel_time;
+static float menu_cine_t;
+static int follow_jet(void) {
+    int red = opponent_of(0);
+    if (g_spec_cam == 1 && red >= 0) return red;
+    return env.jets[0].alive || red < 0 ? 0 : red;
+}
+
+static void update_camera(float dt) {
+    int player = !g_spectate && g_state != ST_MENU;
+    if (player) {
+        const JetState* j = &env.jets[0];
+        if (IsKeyDown(KEY_C) && g_state != ST_PAUSED) { rig_orbit(&g_cam, 0, dt); return; }
+        if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && g_state != ST_PAUSED) {          /* padlock */
+            int o = j->target >= 0 && j->target < VIPER_MAX_JETS && env.jets[j->target].alive ? j->target : opponent_of(0);
+            if (o >= 0) { rig_chase(&g_cam, 0, norm3(Vector3Subtract(ned2r(env.jets[o].rb.pos), ned2r(j->rb.pos))), dt, 0); return; }
+        }
+        rig_chase(&g_cam, 0, ned2r(env.player_aim.aim), dt, 1);
+        return;
+    }
+    if (g_state == ST_MENU) {                                                          /* cinematic: cut every 8 s */
+        menu_cine_t += dt;
+        int shot = ((int)(menu_cine_t / 8.0f)) % 3;
+        g_spec_cam = shot;
+    }
+    int jet = follow_jet();
+    if (g_spec_cam == 2) rig_orbit(&g_cam, jet, dt);
+    else rig_chase(&g_cam, jet, norm3(ned2r(env.jets[jet].rb.vel)), dt, 1);
+}
+
+static void step_state(float dt) {
+    if (g_state == ST_PAUSED || g_state == ST_DEBRIEF) return;
+    if (g_state == ST_COUNTDOWN || (g_state == ST_MENU && g_count > 0)) {
+        g_count -= dt;
+        gp.hold = 1;
+        for (int i = 0; i < env.n_jets; i++) env.agent[i].intent.roe = 0;          /* weapons hold: the FCC releases nothing */
+        if (g_count <= 0) {
+            gp.hold = 0;
+            for (int i = 0; i < env.n_jets; i++) env.agent[i].intent.roe = 1;
+            if (g_state == ST_COUNTDOWN) g_state = ST_PLAYING;
+        }
+    } else gp.hold = 0;
+    game_sim(dt);
+    if (getenv("VIPER_TRACE") && g_match_t > 60.0f && fmodf(g_match_t, 10.0f) < dt) {
+        int r = opponent_of(0);
+        if (r >= 0) { const JetState *B = &env.jets[0], *R = &env.jets[r];
+            printf("TRACE seed %u t %.0f range %.0f alt %.0f/%.0f V %.0f/%.0f nz %.1f/%.1f quiet %.0f turn %.0f/%.0f brk %.1f/%.1f aim9 %d/%d gun %d/%d ref %d/%d\n", seed, g_match_t,
+                   v3len(v3sub(B->rb.pos, R->rb.pos)), -B->rb.pos.z, -R->rb.pos.z, B->V, R->V, B->nz, R->nz, gp.quiet_s, gp.turn_s[0], gp.turn_s[r], gp.brk[0], gp.brk[r],
+                   B->n_aim9, R->n_aim9, B->gun_rounds, R->gun_rounds, gp.last[0][A_REF], gp.last[r][A_REF]); } }
+    if (g_state == ST_PLAYING || g_state == ST_MENU) {
+        g_match_t += dt;
+        game_check_end();
+        if (g_result && g_match_t - g_end_t > (g_spectate || g_state == ST_MENU ? 4.0f : 2.5f)) {
+            if (g_state == ST_MENU) { duel_start(g_mode, DIFF_ACE, 1); g_state = ST_MENU; }
+            else if (g_spectate) { g_duels++; g_timeouts += !strcmp(g_cause, "TIME LIMIT"); g_duel_time += g_end_t; duel_start(g_mode, DIFF_ACE, 1); }   /* spectate: next duel */
+            else { g_state = ST_DEBRIEF; EnableCursor(); }
+        }
+    }
+}
+
+static void render(void) {
+    const Preset* P = &PRESETS[preset_i];
+    g_sun = P->sun; g_fog[0] = P->fog.x; g_fog[1] = P->fog.y; g_fog[2] = P->fog.z;
+    fx_active = fx_ready;
+    if (fx_ready) { fx_targets(); BeginTextureMode(scene_rt); } else BeginDrawing();
+    ClearBackground((Color){ (unsigned char)(255 * P->horizon.x), (unsigned char)(255 * P->horizon.y), (unsigned char)(255 * P->horizon.z), 255 });
+    if (fx_ready) fx_sky(g_cam);
+    rlSetClipPlanes(2.0, 120000.0);
+    BeginMode3D(g_cam);
+    rlDisableBackfaceCulling();
+    draw_terrain(env.jets[follow_jet()].rb.pos, g_cam.position);
+    Vector3 sun = viewer_sun_dir(); float cpos[3] = { g_cam.position.x, g_cam.position.y, g_cam.position.z }, sdir[3] = { sun.x, sun.y, sun.z };
+    SetShaderValue(unit_shader, unit_camera_loc, cpos, SHADER_UNIFORM_VEC3);
+    SetShaderValue(unit_shader, unit_sun_loc, sdir, SHADER_UNIFORM_VEC3);
+    rlDrawRenderBatchActive();
+    if (IsShaderValid(unit_shader)) BeginShaderMode(unit_shader);
+    rlDrawRenderBatchActive();
+    draw_world(1.0f, g_debug, 1.0f, g_cam.position);
+    rlDrawRenderBatchActive();
+    if (IsShaderValid(unit_shader)) EndShaderMode();
+    rlDrawRenderBatchActive();
+    if (fx_ready) fx_draw(g_cam); else draw_blasts(g_cam, GetFrameTime());
+    rlEnableBackfaceCulling();
+    EndMode3D();
+    if (fx_ready) { EndTextureMode(); BeginDrawing(); ClearBackground(BLACK); fx_bloom_composite(); }
+
+    int W = GetScreenWidth(), H = GetScreenHeight();
+    int red = opponent_of(0);
+    if (g_state == ST_MENU) {
+        menu_screen();
+        if (g_tele && red >= 0) telemetry_panel(red, W - 320, 20, "RED  viper_pilot.bin");
+        if (g_tele) telemetry_panel(0, W - 320, 226, "BLUE viper_pilot.bin");
+    } else {
+        int jet = g_spectate ? follow_jet() : 0;
+        if (env.jets[jet].alive) { hud_world(g_cam, jet, !g_spectate); hud_panel(jet, !g_spectate); }
+        if (g_spectate) {
+            telemetry_panel(0, W - 320, 20, "BLUE  (Tab: camera)");
+            if (red >= 0) telemetry_panel(red, W - 320, 226, "RED");
+            DrawText(TextFormat("SPECTATE  %s  |  camera: %s", MODE_NAMES[g_mode], g_spec_cam == 0 ? "BLUE" : g_spec_cam == 1 ? "RED" : "ORBIT"), 20, 16, 18, RAYWHITE);
+        } else if (g_tele && red >= 0) telemetry_panel(red, W - 320, 20, "ENEMY NEURAL BRAIN  [T]");
+        if (g_state == ST_COUNTDOWN) {
+            const char* t = g_count > 2 ? "3" : g_count > 1 ? "2" : "1";
+            DrawText(t, W / 2 - MeasureText(t, 110) / 2, H / 2 - 160, 110, HY);
+            DrawText("WEAPONS HOLD", W / 2 - MeasureText("WEAPONS HOLD", 24) / 2, H / 2 - 40, 24, HY);
+        } else if (g_state == ST_PLAYING && g_match_t < 1.2f) DrawText("ENGAGE!", W / 2 - MeasureText("ENGAGE!", 80) / 2, H / 2 - 150, 80, HR);
+        if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) DrawText(TextFormat("%d:%02d", (int)g_match_t / 60, (int)g_match_t % 60), W / 2 - 24, 16, 22, RAYWHITE);
+        if (g_result && g_state == ST_PLAYING) DrawText(g_result, W / 2 - MeasureText(g_result, 64) / 2, H / 3, 64, !strcmp(g_result, "VICTORY") ? HY : HR);
+        if (g_state == ST_PAUSED) pause_screen();
+        if (g_state == ST_DEBRIEF) debrief_screen();
+    }
+    EndDrawing();
+}
+
+int main(int argc, char** argv) {
+    const char* weights = "train/checkpoints/c99/brain.bin"; int smoke = 0;
+    const char* shot = NULL; const char* shot_state = "menu"; float shot_s = 8.0f;
+    int mode = MODE_WVR, diff = DIFF_ACE;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
+        else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
+        else if (!strcmp(argv[i], "--state") && i + 1 < argc) shot_state = argv[++i];
+        else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) shot_s = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--preset") && i + 1 < argc) preset_i = atoi(argv[++i]) % 3;
+        else if (!strcmp(argv[i], "--diff") && i + 1 < argc) diff = atoi(argv[++i]) % 3;
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) { const char* m = argv[++i]; mode = !strcmp(m, "bvr") ? MODE_BVR : !strcmp(m, "gauntlet") ? MODE_GAUNTLET : MODE_WVR; }
+    }
+    if (!viper_dlz_load("core/data/dlz_lut.bin")) { fprintf(stderr, "core/data/dlz_lut.bin not found: run from the repository root\n"); return 2; }
+    nn = viper_nn_load(weights);
+    if (!nn) fprintf(stderr, "no brain weights at '%s': every pilot is the scripted tactician\n", weights);
+    if (smoke) { sim_reset(); int bad = smoke_test(smoke); viper_nn_free(nn); return bad ? 1 : 0; }
+
+    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
+    InitWindow(1440, 810, "VIPER - Neural Dogfight");
+    SetExitKey(KEY_NULL);
+    renderer_init();
+    fx_init();
+    SetTargetFPS(shot ? 0 : 144);
+    g_cam.up = (Vector3){ 0, 1, 0 }; g_cam.fovy = g_fov; g_cam.projection = CAMERA_PERSPECTIVE;
+
+    /* the menu's background: a live neural vs neural duel */
+    g_mode = mode;
+    duel_start(mode, DIFF_ACE, 1); g_state = ST_MENU;
+    if (shot) {
+        if (!strcmp(shot_state, "duel") || !strcmp(shot_state, "pause") || !strcmp(shot_state, "debrief")) duel_start(mode, diff, 0);
+        else if (!strcmp(shot_state, "spectate")) duel_start(mode, diff, 1);
+        for (float t = 0; t < shot_s; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); update_camera(1.0f / 60.0f); fx_update(1.0f / 60.0f); }
+        if (!strcmp(shot_state, "pause")) g_state = ST_PAUSED;
+        if (!strcmp(shot_state, "debrief")) { if (!g_result) { g_result = "VICTORY"; snprintf(g_cause, sizeof g_cause, "AIM-9X SPLASH"); g_end_t = g_match_t; } g_state = ST_DEBRIEF; }
+        for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (env.missiles[m].active) printf("missile %d type %d team %d target %d owner %d\n", m, env.missiles[m].type, env.missiles[m].team, env.missiles[m].target, env.missiles[m].owner);
+        printf("spectate duels finished %d, time limits %d, mean length %.0f s, breaks used %s\n", g_duels, g_timeouts, g_duels ? g_duel_time / g_duels : 0.0f, getenv("VIPER_NO_BREAK") ? "OFF" : "ON");
+        printf("state %d  t %.1f s  result %s  jets alive %d/%d  dist %.0f m\n", g_state, g_match_t, g_result ? g_result : "-", env.jets[0].alive,
+               opponent_of(0) >= 0, opponent_of(0) >= 0 ? v3len(v3sub(env.jets[0].rb.pos, env.jets[opponent_of(0)].rb.pos)) : -1.0f);
+        double t0 = GetTime(); int frames = getenv("VIPER_FRAMES") ? atoi(getenv("VIPER_FRAMES")) : 4;
+        for (int k = 0; k < frames; k++) { if (k > 3 && strcmp(shot_state, "pause") && strcmp(shot_state, "debrief")) { step_state(1.0f / 60.0f); fx_update(1.0f / 60.0f); } update_camera(1.0f / 60.0f); render(); }
+        printf("rendered %d frames, %.2f ms per frame (simulation included)\n", frames, (GetTime() - t0) * 1000.0 / frames);
+        TakeScreenshot(shot);
+        fx_unload(); renderer_unload(); CloseWindow(); viper_nn_free(nn);
+        return 0;
+    }
+    while (!WindowShouldClose() && !g_quit) {
+        float dt = fminf(GetFrameTime(), 0.05f);
+        if (IsKeyPressed(KEY_F9)) g_debug ^= 1;
+        if (IsKeyPressed(KEY_ESCAPE)) {
+            if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) { g_state = ST_PAUSED; EnableCursor(); }
+            else if (g_state == ST_PAUSED) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) DisableCursor(); }
+            else if (g_state == ST_MENU && g_menu_page) g_menu_page = 0;
+        }
+        if (g_state != ST_MENU && IsKeyPressed(KEY_T)) g_tele ^= 1;
+        if (g_spectate && g_state != ST_MENU && IsKeyPressed(KEY_TAB)) g_spec_cam = (g_spec_cam + 1) % 3;
+        if (!g_spectate && (g_state == ST_PLAYING || g_state == ST_COUNTDOWN)) player_input(&g_cam, dt);
+        step_state(dt);
+        if (g_state != ST_PAUSED) fx_update(dt);
+        update_camera(dt);
+        render();
+    }
+    fx_unload(); renderer_unload(); CloseWindow();
+    viper_nn_free(nn);
+    return 0;
+}

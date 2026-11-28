@@ -1,0 +1,386 @@
+/* viewer_fx.inc - included by viper_viewer.c: the visual layer of the duel showcase (GLSL 330, no texture files).
+ *   * sky: zenith / horizon gradient, sun disc, Mie halo; three lighting presets (Alpine Noon, Golden Hour, Dusk Overcast);
+ *   * terrain: see TERRAIN_FS in viper_viewer.c (forest -> slate cliffs -> snow, micro grit, aerial perspective);
+ *   * clouds: a layer of soft procedural puffs between 3,000 and 5,500 m around the camera;
+ *   * particles: instanced camera-facing quads with a procedural FBM shader - smoke, fire, sparks (blackbody cooling),
+ *     tracers (velocity-stretched), nav lights and afterburner shock diamonds; data packed in the instance matrix;
+ *   * ribbons: camera-aligned triangle strips - long-lived missile smoke and high-G wingtip vortices;
+ *   * bloom: scene -> RenderTexture -> threshold -> separable blur ping-pong at half resolution -> additive composite. */
+
+/* ------------------------------------------------------------------ lighting presets */
+typedef struct { const char* name; Vector3 sun; Vector3 sun_col, zenith, horizon, fog, ambient_sky, ambient_ground; float cloud_dark; } Preset;
+static const Preset PRESETS[3] = {
+    { "ALPINE NOON",   { -0.38f, 0.62f, -0.68f }, { 1.00f, 0.95f, 0.86f }, { 0.10f, 0.26f, 0.58f }, { 0.62f, 0.76f, 0.90f }, { 0.62f, 0.75f, 0.88f }, { 0.20f, 0.28f, 0.40f }, { 0.36f, 0.31f, 0.24f }, 0.0f },
+    { "GOLDEN HOUR",   { -0.80f, 0.16f, -0.58f }, { 1.00f, 0.72f, 0.42f }, { 0.12f, 0.20f, 0.42f }, { 0.98f, 0.70f, 0.45f }, { 0.86f, 0.66f, 0.50f }, { 0.20f, 0.22f, 0.34f }, { 0.40f, 0.28f, 0.18f }, 0.15f },
+    { "DUSK OVERCAST", { -0.50f, 0.08f, 0.86f },  { 0.70f, 0.55f, 0.55f }, { 0.08f, 0.09f, 0.16f }, { 0.42f, 0.38f, 0.46f }, { 0.36f, 0.35f, 0.42f }, { 0.14f, 0.15f, 0.22f }, { 0.18f, 0.15f, 0.14f }, 0.45f },
+};
+static int preset_i = 0;
+static Vector3 fx_sun(void) { return norm3(PRESETS[preset_i].sun); }
+
+/* ------------------------------------------------------------------ shaders */
+static const char* SKY_FS =
+    "#version 330\n in vec2 fragTexCoord; out vec4 finalColor;\n"
+    "uniform vec3 uFwd, uRight, uUp, uSun, uZenith, uHorizon, uSunCol; uniform vec2 uTan;\n"
+    "void main(){ vec2 p=fragTexCoord*2.0-1.0; p.y=-p.y; vec3 d=normalize(uFwd+p.x*uTan.x*uRight+p.y*uTan.y*uUp);\n"
+    " float h=max(d.y,0.0); vec3 c=mix(uHorizon,uZenith,pow(h,0.55));\n"
+    " if(d.y<0.0) c=mix(uHorizon,uHorizon*0.82,min(-d.y*3.0,1.0));\n"
+    " float s=max(dot(d,normalize(uSun)),0.0);\n"
+    " c+=uSunCol*(pow(s,8.0)*0.25+pow(s,64.0)*0.5);\n"          /* Mie halo */
+    " c+=uSunCol*smoothstep(0.9993,0.9997,s)*4.0;\n"             /* disc (blooms) */
+    " finalColor=vec4(c,1.0);}\n";
+
+static const char* BB_VS =
+    "#version 330\n in vec3 vertexPosition; in vec2 vertexTexCoord; in mat4 instanceTransform;\n"
+    "uniform mat4 mvp; uniform vec3 uCamRight, uCamUp, uCamPos;\n"
+    "out vec2 uv; out vec4 p0; out vec4 p1; out vec3 wpos;\n"
+    "void main(){ p0=instanceTransform[0]; p1=instanceTransform[1]; vec3 c=instanceTransform[3].xyz; vec4 st=instanceTransform[2];\n"
+    " uv=vertexTexCoord; vec2 q=vertexTexCoord*2.0-1.0; float size=p0.x;\n"
+    " vec3 r=uCamRight, u=uCamUp;\n"
+    " if(length(st.xyz)>0.001){ vec3 ax=normalize(st.xyz); vec3 sd=normalize(cross(ax,normalize(uCamPos-c))); r=sd; u=ax; q.y*=st.w; }\n"  /* stretched (tracers) */
+    " wpos=c+(r*q.x+u*q.y)*size; gl_Position=mvp*vec4(wpos,1.0);}\n";
+static const char* BB_FS =
+    "#version 330\n in vec2 uv; in vec4 p0; in vec4 p1; in vec3 wpos; out vec4 finalColor;\n"
+    "uniform vec3 uSun, uSunCol, uAmbSky, uFog, uCamPos; uniform float uTime;\n"
+    "float h(vec2 p){ vec3 q=fract(vec3(p.xyx)*0.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }\n"
+    "float n2(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); }\n"
+    "float fbm(vec2 p){ float a=0.5, s=0.0; for(int k=0;k<4;k++){ s+=a*n2(p); p=p*2.03+17.0; a*=0.5; } return s; }\n"
+    "vec3 blackbody(float t){ return mix(vec3(0.9,0.12,0.02),mix(vec3(1.0,0.55,0.12),vec3(1.0,0.97,0.85),smoothstep(0.55,1.0,t)),smoothstep(0.0,0.55,t)); }\n"
+    "void main(){ float age=p0.y, kind=p0.z, seed=p0.w; vec2 q=uv*2.0-1.0; float r=length(q);\n"
+    " float n=fbm(q*2.3+vec2(seed*7.1,uTime*0.15+seed));\n"
+    " if(kind<0.5){ /* smoke / cloud: soft lit puff, FBM dissolve edge */\n"
+    "  float edge=1.0-smoothstep(0.35+0.35*n,1.0,r); float a=edge*p1.w*smoothstep(0.0,0.08,age)*(1.0-smoothstep(0.6,1.0,age));\n"
+    "  vec3 nrm=normalize(vec3(q*0.8,0.6)); float lit=0.55+0.45*clamp(dot(nrm,normalize(uSun))*0.5+0.5,0.0,1.0)+0.15*n;\n"
+    "  vec3 c=p1.rgb*(uAmbSky*1.2+uSunCol*lit*0.85);\n"
+    "  float d=distance(wpos,uCamPos); c=mix(c,uFog,smoothstep(12000.0,60000.0,d)); a*=1.0-smoothstep(40000.0,70000.0,d);\n"
+    "  if(a<0.004) discard; finalColor=vec4(c,a); }\n"
+    " else if(kind<1.5){ /* fire: hot core, flickering FBM edge, additive */\n"
+    "  float t=1.0-age; float core=1.0-smoothstep(0.0,0.7+0.25*n,r); if(core<0.01) discard; vec3 c=blackbody(clamp(t*core*1.3,0.0,1.0))*core*(1.6*t+0.3);\n"
+    "  finalColor=vec4(c*p1.w,1.0); }\n"
+    " else if(kind<2.5){ /* spark / flare: blackbody cooling point */\n"
+    "  float t=1.0-age; float g=exp(-r*r*9.0); if(g<0.01) discard; finalColor=vec4(blackbody(t)*g*(2.5*t+0.2)*p1.w,1.0); }\n"
+    " else { /* glow (tracer, nav light, shock diamond): tinted soft point */\n"
+    "  float g=exp(-r*r*6.0); if(g<0.01) discard; finalColor=vec4(p1.rgb*g*p1.w,1.0); }\n"
+    "}\n";
+
+static const char* BRIGHT_FS =
+    "#version 330\n in vec2 fragTexCoord; uniform sampler2D texture0; uniform float uThreshold; out vec4 finalColor;\n"
+    "void main(){ vec3 c=texture(texture0,fragTexCoord).rgb; float l=max(max(c.r,c.g),c.b); finalColor=vec4(c*smoothstep(uThreshold,1.0,l),1.0);}\n";
+static const char* BLUR_FS =
+    "#version 330\n in vec2 fragTexCoord; uniform sampler2D texture0; uniform vec2 uDir; out vec4 finalColor;\n"
+    "void main(){ float w[5]=float[](0.227027,0.1945946,0.1216216,0.054054,0.016216); vec3 c=texture(texture0,fragTexCoord).rgb*w[0];\n"
+    " for(int i=1;i<5;i++){ c+=texture(texture0,fragTexCoord+uDir*float(i)*1.6).rgb*w[i]; c+=texture(texture0,fragTexCoord-uDir*float(i)*1.6).rgb*w[i]; }\n"
+    " finalColor=vec4(c,1.0);}\n";
+
+static Shader sky_sh, bb_sh, bright_sh, blur_sh;
+static Mesh quad_mesh; static Material bb_mat;
+static RenderTexture2D scene_rt, bloom_a, bloom_b;
+static int fx_ready, fx_w, fx_h, bloom_on = 1;
+static int L_sky[8], L_bb[8], L_thr, L_dir;
+
+static void fx_targets(void) {
+    int w = GetScreenWidth(), h = GetScreenHeight();
+    if (w == fx_w && h == fx_h) return;
+    if (fx_w) { UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); }
+    scene_rt = LoadRenderTexture(w, h); bloom_a = LoadRenderTexture(w / 2, h / 2); bloom_b = LoadRenderTexture(w / 2, h / 2);
+    SetTextureFilter(bloom_a.texture, TEXTURE_FILTER_BILINEAR); SetTextureFilter(bloom_b.texture, TEXTURE_FILTER_BILINEAR);
+    fx_w = w; fx_h = h;
+}
+
+static void fx_init(void) {
+    sky_sh = LoadShaderFromMemory(NULL, SKY_FS);
+    bb_sh = LoadShaderFromMemory(BB_VS, BB_FS);
+    bright_sh = LoadShaderFromMemory(NULL, BRIGHT_FS);
+    blur_sh = LoadShaderFromMemory(NULL, BLUR_FS);
+    if (!IsShaderValid(sky_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
+    const char* sk[8] = { "uFwd", "uRight", "uUp", "uSun", "uZenith", "uHorizon", "uSunCol", "uTan" };
+    for (int k = 0; k < 8; k++) L_sky[k] = GetShaderLocation(sky_sh, sk[k]);
+    const char* bk[8] = { "uCamRight", "uCamUp", "uCamPos", "uSun", "uSunCol", "uAmbSky", "uFog", "uTime" };
+    for (int k = 0; k < 8; k++) L_bb[k] = GetShaderLocation(bb_sh, bk[k]);
+    bb_sh.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(bb_sh, "mvp");
+    bb_sh.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(bb_sh, "instanceTransform");
+    L_thr = GetShaderLocation(bright_sh, "uThreshold"); L_dir = GetShaderLocation(blur_sh, "uDir");
+    quad_mesh = GenMeshPlane(1, 1, 1, 1);
+    bb_mat = LoadMaterialDefault(); bb_mat.shader = bb_sh;
+    fx_targets();
+    fx_ready = 1;
+}
+static void fx_unload(void) {
+    if (!fx_ready) return;
+    UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b);
+    UnloadShader(sky_sh); UnloadShader(bright_sh); UnloadShader(blur_sh); UnloadShader(bb_sh); UnloadMesh(quad_mesh);
+}
+
+static void set3(Shader s, int loc, Vector3 v) { float f[3] = { v.x, v.y, v.z }; SetShaderValue(s, loc, f, SHADER_UNIFORM_VEC3); }
+
+static void fx_sky(Camera3D cam) {
+    const Preset* P = &PRESETS[preset_i];
+    Vector3 f = norm3(Vector3Subtract(cam.target, cam.position)), r = norm3(Vector3CrossProduct(f, cam.up)), u = Vector3CrossProduct(r, f);
+    float th = tanf(cam.fovy * 0.5f * DEG2RAD), tw = th * (float)GetScreenWidth() / (float)GetScreenHeight();
+    float tn[2] = { tw, th };
+    set3(sky_sh, L_sky[0], f); set3(sky_sh, L_sky[1], r); set3(sky_sh, L_sky[2], u); set3(sky_sh, L_sky[3], fx_sun());
+    set3(sky_sh, L_sky[4], P->zenith); set3(sky_sh, L_sky[5], P->horizon); set3(sky_sh, L_sky[6], P->sun_col);
+    SetShaderValue(sky_sh, L_sky[7], tn, SHADER_UNIFORM_VEC2);
+    BeginShaderMode(sky_sh);
+    Texture2D white = { rlGetTextureIdDefault(), 1, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    DrawTexturePro(white, (Rectangle){ 0, 0, 1, 1 }, (Rectangle){ 0, 0, (float)GetScreenWidth(), (float)GetScreenHeight() }, (Vector2){ 0, 0 }, 0, WHITE);
+    EndShaderMode();
+}
+
+/* ------------------------------------------------------------------ billboard particles */
+#define NBB 9000
+enum { BK_SMOKE = 0, BK_FIRE, BK_SPARK, BK_GLOW };
+typedef struct { Vector3 p, v, dir; float age, life, size, size_end, alpha, seed, stretch; Color col; uint8_t kind, alive, alpha_blend; } Bill;
+static Bill bills[NBB]; static int bill_next;
+static Matrix bb_xf[2][NBB]; static int bb_n[2];
+
+static float frnd(float a, float b) { return a + (b - a) * (float)rand() / (float)RAND_MAX; }
+static Bill* fx_emit(int kind, Vector3 p, Vector3 v, float life, float size, float size_end, Color col, float alpha) {
+    Bill* b = &bills[bill_next]; bill_next = (bill_next + 1) % NBB;
+    *b = (Bill){ p, v, { 0, 0, 0 }, 0, life, size, size_end, alpha, frnd(0, 100), 1, col, (uint8_t)kind, 1, (uint8_t)(kind == BK_SMOKE) };
+    return b;
+}
+static void fx_explosion(Vector3 p, float s) {
+    for (int k = 0; k < 26; k++) fx_emit(BK_FIRE, p, (Vector3){ frnd(-30, 30) * s, frnd(-10, 40) * s, frnd(-30, 30) * s }, frnd(0.6f, 1.4f), 10 * s, 26 * s, WHITE, 1.0f);
+    for (int k = 0; k < 30; k++) fx_emit(BK_SMOKE, p, (Vector3){ frnd(-12, 12) * s, frnd(2, 20) * s, frnd(-12, 12) * s }, frnd(6, 12), 14 * s, 60 * s, (Color){ 70, 66, 62, 255 }, 0.9f);
+    for (int k = 0; k < 40; k++) fx_emit(BK_SPARK, p, (Vector3){ frnd(-90, 90), frnd(-40, 110), frnd(-90, 90) }, frnd(0.8f, 2.2f), 2.5f, 1.0f, WHITE, 1.0f);
+}
+
+/* push one instance: matrix columns = (size, age01, kind, seed) (r, g, b, alpha) (stretch dir, stretch) (pos, 1) */
+static void bb_push(int batch, Vector3 p, float size, float age01, int kind, float seed, Vector3 rgb, float alpha, Vector3 dir, float stretch) {
+    if (bb_n[batch] >= NBB) return;
+    Matrix m = { 0 };
+    m.m0 = size; m.m1 = age01; m.m2 = (float)kind; m.m3 = seed;
+    m.m4 = rgb.x; m.m5 = rgb.y; m.m6 = rgb.z; m.m7 = alpha;
+    m.m8 = dir.x; m.m9 = dir.y; m.m10 = dir.z; m.m11 = stretch;
+    m.m12 = p.x; m.m13 = p.y; m.m14 = p.z; m.m15 = 1;
+    bb_xf[batch][bb_n[batch]++] = m;
+}
+
+/* ------------------------------------------------------------------ ribbons */
+#define NRIB 64
+#define RIBPTS 220
+typedef struct { Vector3 p[RIBPTS]; float t[RIBPTS]; int n, head, active, owner, kind; float last_t, life, width0, width1; Color col; } Ribbon;
+enum { RB_SMOKE = 0, RB_VORTEX };
+static Ribbon ribs[NRIB];
+static float fx_time;
+static int rib_new(int owner, int kind, Color col, float life, float w0, float w1) {
+    int best = -1; float oldest = 1e30f;
+    for (int i = 0; i < NRIB; i++) {
+        if (!ribs[i].n) { best = i; break; }
+        if (!ribs[i].active && ribs[i].last_t < oldest) { oldest = ribs[i].last_t; best = i; }
+    }
+    if (best < 0) best = 0;
+    Ribbon* r = &ribs[best]; memset(r, 0, sizeof(*r));
+    r->active = 1; r->owner = owner; r->kind = kind; r->col = col; r->life = life; r->width0 = w0; r->width1 = w1; r->last_t = fx_time;
+    return best;
+}
+static void rib_push(int i, Vector3 p) {
+    Ribbon* r = &ribs[i];
+    r->p[r->head] = p; r->t[r->head] = fx_time; r->head = (r->head + 1) % RIBPTS; if (r->n < RIBPTS) r->n++; r->last_t = fx_time;
+}
+static void rib_draw(const Ribbon* r, Vector3 cam) {
+    if (r->n < 2) return;
+    rlBegin(RL_TRIANGLES);
+    for (int k = 1; k < r->n; k++) {
+        int i1 = (r->head - k + 2 * RIBPTS) % RIBPTS, i0 = (r->head - 1 - k + 2 * RIBPTS) % RIBPTS;
+        float a1 = (fx_time - r->t[i1]) / r->life, a0 = (fx_time - r->t[i0]) / r->life;
+        if (a0 >= 1.0f) break;
+        Vector3 p1 = r->p[i1], p0 = r->p[i0];
+        if (r->kind == RB_SMOKE) { p1.y += 2.0f * (fx_time - r->t[i1]); p0.y += 2.0f * (fx_time - r->t[i0]); p1.x += 3.0f * (fx_time - r->t[i1]); p0.x += 3.0f * (fx_time - r->t[i0]); }
+        Vector3 tg = Vector3Subtract(p1, p0); if (Vector3Length(tg) < 0.01f) continue;
+        Vector3 sd = norm3(Vector3CrossProduct(tg, Vector3Subtract(cam, p1)));
+        float w1 = r->width0 + (r->width1 - r->width0) * sqrtf(fmaxf(a1, 0)), w0 = r->width0 + (r->width1 - r->width0) * sqrtf(fmaxf(a0, 0));
+        float al1 = (1.0f - a1) * (k < 3 ? (float)k / 3.0f : 1.0f), al0 = 1.0f - a0;
+        Color c1 = r->col, c0 = r->col; c1.a = (unsigned char)(r->col.a * al1 * al1); c0.a = (unsigned char)(r->col.a * al0 * al0);
+        Vector3 aL = Vector3Add(p0, Vector3Scale(sd, w0)), aR = Vector3Subtract(p0, Vector3Scale(sd, w0));
+        Vector3 bL = Vector3Add(p1, Vector3Scale(sd, w1)), bR = Vector3Subtract(p1, Vector3Scale(sd, w1));
+        rlColor4ub(c0.r, c0.g, c0.b, c0.a); rlVertex3f(aL.x, aL.y, aL.z); rlVertex3f(aR.x, aR.y, aR.z);
+        rlColor4ub(c1.r, c1.g, c1.b, c1.a); rlVertex3f(bL.x, bL.y, bL.z);
+        rlColor4ub(c0.r, c0.g, c0.b, c0.a); rlVertex3f(aR.x, aR.y, aR.z);
+        rlColor4ub(c1.r, c1.g, c1.b, c1.a); rlVertex3f(bR.x, bR.y, bR.z); rlVertex3f(bL.x, bL.y, bL.z);
+    }
+    rlEnd();
+}
+
+/* ------------------------------------------------------------------ per-frame emitters (read the simulation) */
+static int msl_rib[VIPER_MAX_MISSILES], msl_was[VIPER_MAX_MISSILES];
+static int vortex_rib[VIPER_MAX_JETS][2], gun_was[VIPER_MAX_JETS], cm_was[VIPER_MAX_JETS], fx_primed;
+static float rib_clock, gun_clock[VIPER_MAX_JETS];
+
+static void fx_reset(void) {
+    memset(bills, 0, sizeof(bills)); memset(ribs, 0, sizeof(ribs)); memset(msl_was, 0, sizeof(msl_was));
+    for (int i = 0; i < VIPER_MAX_JETS; i++) vortex_rib[i][0] = vortex_rib[i][1] = -1;
+    fx_primed = 0;
+}
+
+static void fx_update(float dt) {
+    if (dt <= 0.0f) return;
+    fx_time += dt;
+    if (!fx_primed) { for (int i = 0; i < VIPER_MAX_JETS; i++) { gun_was[i] = env.jets[i].gun_rounds; cm_was[i] = env.jets[i].cm_charges; vortex_rib[i][0] = vortex_rib[i][1] = -1; } fx_primed = 1; }
+    rib_clock += dt;
+    int sample = rib_clock > 0.05f; if (sample) rib_clock = 0;
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* ms = &env.missiles[m];
+        if (ms->active && ms->type != MSL_BOMB) {
+            if (!msl_was[m]) msl_rib[m] = rib_new(m, RB_SMOKE, (Color){ 235, 235, 238, 150 }, 6.0f, 0.6f, 4.0f);
+            if (sample) {
+                rib_push(msl_rib[m], ned2r(ms->pos));
+                Vector3 sp = ned2r(ms->pos);                                     /* lingering billowing smoke */
+                fx_emit(BK_SMOKE, sp, (Vector3){ frnd(-1.5f, 1.5f), frnd(0, 1.5f), frnd(-1.5f, 1.5f) }, frnd(18, 26), 2.5f, frnd(16, 26), (Color){ 215, 215, 218, 255 }, 0.55f);
+            }
+            Vector3 p = ned2r(ms->pos), d = norm3(ned2r(ms->vel));
+            bb_push(1, Vector3Subtract(p, Vector3Scale(d, 2.5f)), 2.8f, 0.1f, BK_FIRE, (float)m, (Vector3){ 1, 1, 1 }, 1.2f, (Vector3){ 0 }, 1);   /* motor */
+        } else if (msl_was[m]) ribs[msl_rib[m]].active = 0;
+        msl_was[m] = ms->active && ms->type != MSL_BOMB;
+    }
+    for (int i = 0; i < env.n_jets; i++) {
+        const JetState* j = &env.jets[i];
+        if (!j->alive) { vortex_rib[i][0] = vortex_rib[i][1] = -1; continue; }
+        /* wingtip vortices above 4.5 g or high and fast */
+        int on = j->nz > 4.5f || (-j->rb.pos.z > 9000.0f && j->mach > 0.8f);
+        for (int s = 0; s < 2; s++) {
+            if (on && vortex_rib[i][s] < 0) vortex_rib[i][s] = rib_new(100 + i, RB_VORTEX, (Color){ 255, 255, 255, 110 }, 1.5f, 0.2f, 0.9f);
+            if (!on && vortex_rib[i][s] >= 0) { ribs[vortex_rib[i][s]].active = 0; vortex_rib[i][s] = -1; }
+            if (on && sample) rib_push(vortex_rib[i][s], ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-4.0f, s ? 4.7f : -4.7f, 0.1f)))));
+        }
+        /* cannon: tracers when the round count drops */
+        gun_clock[i] -= dt;
+        if (j->gun_rounds < gun_was[i]) {
+            Vec3 nose = qrot(j->rb.q, v3(1, 0, 0));
+            for (int k = 0; k < 4; k++) {
+                Vec3 v = v3add(j->rb.vel, v3scale(nose, 1030.0f + frnd(-20, 20)));
+                Bill* b = fx_emit(BK_GLOW, ned2r(v3add(j->rb.pos, v3scale(nose, 8.0f + k * 25.0f))), ned2r(v), 1.4f, 1.1f, 1.1f, (Color){ 255, 200, 90, 255 }, 1.6f);
+                b->dir = norm3(ned2r(v)); b->stretch = 9.0f;
+            }
+        }
+        gun_was[i] = j->gun_rounds;
+        /* flares and chaff: cascading blackbody sparks */
+        if (j->cm_charges < cm_was[i]) {
+            Vector3 tail = ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-6, 0, 1))));
+            Vector3 vel = ned2r(j->rb.vel);
+            for (int k = 0; k < 8; k++) {
+                Vector3 v = Vector3Add(Vector3Scale(vel, 0.6f), (Vector3){ frnd(-40, 40), frnd(-60, 10), frnd(-40, 40) });
+                fx_emit(BK_SPARK, tail, v, frnd(2.5f, 4.0f), 5.0f, 3.0f, WHITE, 1.4f);
+                fx_emit(BK_SMOKE, tail, Vector3Scale(v, 0.8f), 6.0f, 2.0f, 9.0f, (Color){ 230, 230, 230, 255 }, 0.6f);
+            }
+        }
+        cm_was[i] = j->cm_charges;
+        /* damage smoke */
+        if (j->health < 0.7f && frnd(0, 1) < dt * 30) fx_emit(BK_SMOKE, ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-7, 0, 0)))), (Vector3){ 0, 3, 0 }, 6.0f, 3.0f, 16.0f, (Color){ 40, 38, 36, 255 }, 0.8f);
+        if (j->health < 0.35f && frnd(0, 1) < dt * 40) fx_emit(BK_FIRE, ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-7, 0, 0)))), (Vector3){ 0 }, 0.4f, 3.0f, 6.0f, WHITE, 1.0f);
+    }
+    for (int i = 0; i < NBB; i++) {
+        Bill* b = &bills[i];
+        if (!b->alive) continue;
+        b->age += dt; if (b->age >= b->life) { b->alive = 0; continue; }
+        float drag = b->kind == BK_GLOW ? 0.0f : (b->kind == BK_SPARK ? 0.5f : 1.0f);
+        b->v = Vector3Scale(b->v, expf(-drag * dt));
+        if (b->kind == BK_SPARK) b->v.y -= 9.8f * dt;
+        if (b->kind == BK_SMOKE) b->v.y += 1.2f * dt;
+        b->p = Vector3Add(b->p, Vector3Scale(b->v, dt));
+    }
+}
+
+/* afterburner plume (shock diamonds) and nav lights: immediate glow instances, re-made every frame */
+static void fx_jet_glows(const JetState* j, int team) {
+    if (!j->alive) return;
+    Vec3 ax = qrot(j->rb.q, v3(-1, 0, 0));
+    float ab = j->ab, flick = 0.85f + 0.15f * sinf(fx_time * 47.0f + team * 3.0f);
+    if (ab > 0.05f) {
+        for (int k = 0; k < 5; k++) {
+            Vec3 p = v3add(j->rb.pos, v3scale(ax, 7.5f + k * (1.6f + 1.4f * ab)));
+            float s = (1.6f - 0.22f * k) * (0.7f + 0.6f * ab) * flick;
+            bb_push(1, ned2r(p), s, 0.1f + 0.15f * k, BK_FIRE, k + team * 9.0f, (Vector3){ 1, 1, 1 }, (1.3f - 0.2f * k) * ab, (Vector3){ 0 }, 1);
+        }
+    } else if (j->power > 0.6f) bb_push(1, ned2r(v3add(j->rb.pos, v3scale(ax, 7.2f))), 0.9f, 0.6f, BK_GLOW, 0, (Vector3){ 1.0f, 0.5f, 0.25f }, 0.7f, (Vector3){ 0 }, 1);
+    for (int s = -1; s <= 1; s += 2) {
+        Vec3 tip = v3add(j->rb.pos, qrot(j->rb.q, v3(-4.4f, 4.7f * s, 0.15f)));
+        float blink = (fmodf(fx_time + team * 0.37f, 1.2f) < 0.08f) ? 2.5f : 1.0f;
+        bb_push(1, ned2r(tip), 0.7f, 0, BK_GLOW, 0, s < 0 ? (Vector3){ 1.0f, 0.15f, 0.1f } : (Vector3){ 0.15f, 1.0f, 0.3f }, 0.9f * blink, (Vector3){ 0 }, 1);
+    }
+}
+
+/* ------------------------------------------------------------------ clouds: hashed cells around the camera */
+static unsigned hash2(int x, int y) { unsigned h = (unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^ (unsigned)(seed * 83492791u); h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15; return h; }
+static void fx_clouds(Vector3 cam) {
+    const float cell = 7000.0f; const int R = 6;
+    int cx = (int)floorf(cam.x / cell), cz = (int)floorf(cam.z / cell);
+    float dark = PRESETS[preset_i].cloud_dark;
+    Vector3 tint = { 1.0f - 0.45f * dark, 1.0f - 0.45f * dark, 1.0f - 0.4f * dark };
+    for (int a = -R; a <= R; a++) for (int b = -R; b <= R; b++) {
+        unsigned h = hash2(cx + a, cz + b);
+        if ((h & 3u) < 2u) continue;                                                     /* a quarter of the cells stay clear */
+        float x0 = (cx + a + (float)((h >> 4) & 255) / 255.0f) * cell, z0 = (cz + b + (float)((h >> 12) & 255) / 255.0f) * cell;
+        float y0 = 3000.0f + (float)((h >> 20) & 255) / 255.0f * 2500.0f;
+        int puffs = 6 + (int)(h >> 28);
+        for (int k = 0; k < puffs; k++) {
+            unsigned g = hash2((int)h + k, k * 7);
+            Vector3 p = { x0 + ((float)(g & 1023) / 1023.0f - 0.5f) * 2600.0f, y0 + ((float)((g >> 10) & 255) / 255.0f) * 380.0f, z0 + ((float)((g >> 18) & 1023) / 1023.0f - 0.5f) * 2600.0f };
+            float s = 420.0f + (float)(g >> 28) * 70.0f;
+            float near = Vector3Distance(p, cam) / (2.5f * s);                      /* fade puffs the camera flies into */
+            bb_push(0, p, s, 0.5f, BK_SMOKE, (float)(g & 63), tint, 0.42f * fminf(1.0f, near * near), (Vector3){ 0 }, 1);
+        }
+    }
+}
+
+static void fx_draw(Camera3D cam) {
+    if (!fx_ready) return;
+    const Preset* P = &PRESETS[preset_i];
+    Vector3 f = norm3(Vector3Subtract(cam.target, cam.position)), r = norm3(Vector3CrossProduct(f, cam.up)), u = Vector3CrossProduct(r, f);
+    for (int i = 0; i < NBB; i++) {
+        const Bill* b = &bills[i];
+        if (!b->alive) continue;
+        float a = b->age / b->life, s = b->size + (b->size_end - b->size) * a;
+        bb_push(b->kind == BK_SMOKE ? 0 : 1, b->p, s, a, b->kind, b->seed, (Vector3){ b->col.r / 255.0f, b->col.g / 255.0f, b->col.b / 255.0f }, b->alpha * (b->kind == BK_GLOW ? 1.0f - a : 1.0f), b->dir, b->stretch);
+    }
+    for (int i = 0; i < env.n_jets; i++) fx_jet_glows(&env.jets[i], env.jets[i].team);
+    fx_clouds(cam.position);
+    set3(bb_sh, L_bb[0], r); set3(bb_sh, L_bb[1], u); set3(bb_sh, L_bb[2], cam.position); set3(bb_sh, L_bb[3], fx_sun());
+    set3(bb_sh, L_bb[4], P->sun_col); set3(bb_sh, L_bb[5], P->ambient_sky); set3(bb_sh, L_bb[6], P->fog);
+    SetShaderValue(bb_sh, L_bb[7], &fx_time, SHADER_UNIFORM_FLOAT);
+    rlDrawRenderBatchActive();
+    rlDisableBackfaceCulling(); rlDisableDepthMask();
+    /* ribbons (alpha) */
+    BeginBlendMode(BLEND_ALPHA);
+    for (int i = 0; i < NRIB; i++) if (ribs[i].n) rib_draw(&ribs[i], cam.position);
+    rlDrawRenderBatchActive();
+    /* smoke and clouds (alpha), then hot things (additive) */
+    if (bb_n[0]) DrawMeshInstanced(quad_mesh, bb_mat, bb_xf[0], bb_n[0]);
+    EndBlendMode();
+    BeginBlendMode(BLEND_ADDITIVE);
+    if (bb_n[1]) DrawMeshInstanced(quad_mesh, bb_mat, bb_xf[1], bb_n[1]);
+    EndBlendMode();
+    rlDrawRenderBatchActive();
+    rlEnableDepthMask();
+    bb_n[0] = bb_n[1] = 0;
+}
+
+/* ------------------------------------------------------------------ bloom post-process */
+static void fx_bloom_composite(void) {
+    Rectangle src = { 0, 0, (float)fx_w, (float)-fx_h };
+    if (bloom_on) {
+        float thr = 0.78f;
+        SetShaderValue(bright_sh, L_thr, &thr, SHADER_UNIFORM_FLOAT);
+        BeginTextureMode(bloom_a); ClearBackground(BLACK);
+        BeginShaderMode(bright_sh); DrawTexturePro(scene_rt.texture, src, (Rectangle){ 0, 0, (float)(fx_w / 2), (float)(fx_h / 2) }, (Vector2){ 0 }, 0, WHITE); EndShaderMode();
+        EndTextureMode();
+        for (int pass = 0; pass < 2; pass++) {
+            float dh[2] = { 1.0f / (fx_w / 2), 0 }, dv[2] = { 0, 1.0f / (fx_h / 2) };
+            Rectangle hs = { 0, 0, (float)(fx_w / 2), (float)-(fx_h / 2) }, hd = { 0, 0, (float)(fx_w / 2), (float)(fx_h / 2) };
+            BeginTextureMode(bloom_b); ClearBackground(BLACK);
+            SetShaderValue(blur_sh, L_dir, dh, SHADER_UNIFORM_VEC2);
+            BeginShaderMode(blur_sh); DrawTexturePro(bloom_a.texture, hs, hd, (Vector2){ 0 }, 0, WHITE); EndShaderMode();
+            EndTextureMode();
+            BeginTextureMode(bloom_a); ClearBackground(BLACK);
+            SetShaderValue(blur_sh, L_dir, dv, SHADER_UNIFORM_VEC2);
+            BeginShaderMode(blur_sh); DrawTexturePro(bloom_b.texture, hs, hd, (Vector2){ 0 }, 0, WHITE); EndShaderMode();
+            EndTextureMode();
+        }
+    }
+    DrawTexturePro(scene_rt.texture, src, (Rectangle){ 0, 0, (float)fx_w, (float)fx_h }, (Vector2){ 0 }, 0, WHITE);
+    if (bloom_on) {
+        BeginBlendMode(BLEND_ADDITIVE);
+        DrawTexturePro(bloom_a.texture, (Rectangle){ 0, 0, (float)(fx_w / 2), (float)-(fx_h / 2) }, (Rectangle){ 0, 0, (float)fx_w, (float)fx_h }, (Vector2){ 0 }, 0, (Color){ 255, 255, 255, 200 });
+        EndBlendMode();
+    }
+}
