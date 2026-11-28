@@ -139,11 +139,13 @@ int main(int argc, char** argv) {
     if (!nn) fprintf(stderr, "no brain weights at '%s': every pilot is the scripted tactician\n", weights);
     if (smoke) { sim_reset(); int bad = smoke_test(smoke); viper_nn_free(nn); return bad ? 1 : 0; }
 
-    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
+    SetConfigFlags(FLAG_MSAA_4X_HINT | (getenv("VIPER_NOVSYNC") ? 0 : FLAG_VSYNC_HINT) | FLAG_WINDOW_RESIZABLE);
     InitWindow(1440, 810, "VIPER - Neural Dogfight");
     SetExitKey(KEY_NULL);
     renderer_init();
     fx_init();
+    ui_init();
+    if (!shot && !test_tr) audio_init();
     SetTargetFPS(shot ? 0 : 144);
     g_cam.up = (Vector3){ 0, 1, 0 }; g_cam.fovy = g_fov; g_cam.projection = CAMERA_PERSPECTIVE;
 
@@ -183,9 +185,11 @@ int main(int argc, char** argv) {
         step_state(dt);
         if (g_state != ST_PAUSED) { missile_interp_frame(dt); fx_update(dt); }
         update_camera(dt);
+        g_listener = g_cam.position;
+        audio_update(dt, g_cam, (g_spectate || g_state == ST_MENU) ? follow_jet() : 0, g_state == ST_PLAYING || g_state == ST_COUNTDOWN || g_state == ST_MENU);
         render();
     }
-    fx_unload(); renderer_unload(); CloseWindow();
+    audio_unload(); fx_unload(); renderer_unload(); CloseWindow();
     viper_nn_free(nn);
     return 0;
 }

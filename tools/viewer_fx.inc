@@ -25,8 +25,8 @@ static const char* SKY_FS =
     " float h=max(d.y,0.0); vec3 c=mix(uHorizon,uZenith,pow(h,0.55));\n"
     " if(d.y<0.0) c=mix(uHorizon,uHorizon*0.82,min(-d.y*3.0,1.0));\n"
     " float s=max(dot(d,normalize(uSun)),0.0);\n"
-    " c+=uSunCol*(pow(s,8.0)*0.25+pow(s,64.0)*0.5);\n"          /* Mie halo */
-    " c+=uSunCol*smoothstep(0.9993,0.9997,s)*4.0;\n"             /* disc (blooms) */
+    " c=min(c+uSunCol*(pow(s,8.0)*0.18+pow(s,64.0)*0.3),vec3(0.96));\n"   /* Mie halo, kept under the bloom threshold */
+    " c+=uSunCol*smoothstep(0.9993,0.9997,s)*6.0;\n"             /* sun core: the only sky pixel that blooms */
     " finalColor=vec4(c,1.0);}\n";
 
 static const char* BB_VS =
@@ -37,6 +37,7 @@ static const char* BB_VS =
     " uv=vertexTexCoord; vec2 q=vertexTexCoord*2.0-1.0; float size=p0.x;\n"
     " vec3 r=uCamRight, u=uCamUp;\n"
     " if(length(st.xyz)>0.001){ vec3 ax=normalize(st.xyz); vec3 sd=normalize(cross(ax,normalize(uCamPos-c))); r=sd; u=ax; q.y*=st.w; }\n"  /* stretched (tracers) */
+    " else { q.x*=max(st.w,1.0); r=normalize(vec3(r.x,0.0,r.z)+1e-4); }\n"   /* wide, horizon-aligned (clouds) */
     " wpos=c+(r*q.x+u*q.y)*size; gl_Position=mvp*vec4(wpos,1.0);}\n";
 static const char* BB_FS =
     "#version 330\n in vec2 uv; in vec4 p0; in vec4 p1; in vec3 wpos; out vec4 finalColor;\n"
@@ -44,6 +45,8 @@ static const char* BB_FS =
     "float h(vec2 p){ vec3 q=fract(vec3(p.xyx)*0.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }\n"
     "float n2(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); }\n"
     "float fbm(vec2 p){ float a=0.5, s=0.0; for(int k=0;k<4;k++){ s+=a*n2(p); p=p*2.03+17.0; a*=0.5; } return s; }\n"
+    "vec2 h22(vec2 p){ p=vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3))); return fract(sin(p)*43758.5453); }\n"
+    "float worley(vec2 p){ vec2 i=floor(p), f=fract(p); float d=1.0; for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){ vec2 o=vec2(x,y); d=min(d,length(o+h22(i+o)-f)); } return d; }\n"
     "vec3 blackbody(float t){ return mix(vec3(0.9,0.12,0.02),mix(vec3(1.0,0.55,0.12),vec3(1.0,0.97,0.85),smoothstep(0.55,1.0,t)),smoothstep(0.0,0.55,t)); }\n"
     "void main(){ float age=p0.y, kind=p0.z, seed=p0.w; vec2 q=uv*2.0-1.0; float r=length(q);\n"
     " float n=fbm(q*2.3+vec2(seed*7.1,uTime*0.15+seed));\n"
@@ -51,37 +54,73 @@ static const char* BB_FS =
     "  float edge=1.0-smoothstep(0.35+0.35*n,1.0,r); float a=edge*p1.w*smoothstep(0.0,0.08,age)*(1.0-smoothstep(0.6,1.0,age));\n"
     "  vec3 nrm=normalize(vec3(q*0.8,0.6)); float lit=0.55+0.45*clamp(dot(nrm,normalize(uSun))*0.5+0.5,0.0,1.0)+0.15*n;\n"
     "  vec3 c=p1.rgb*(uAmbSky*1.2+uSunCol*lit*0.85);\n"
-    "  float d=distance(wpos,uCamPos); c=mix(c,uFog,smoothstep(12000.0,60000.0,d)); a*=1.0-smoothstep(40000.0,70000.0,d);\n"
-    "  if(a<0.004) discard; finalColor=vec4(c,a); }\n"
+    "  float d=distance(wpos,uCamPos); c=mix(c,uFog,smoothstep(12000.0,60000.0,d)); a*=(1.0-smoothstep(40000.0,70000.0,d))*smoothstep(8.0,45.0,d);\n"
+    "  if(a<0.004) discard; finalColor=vec4(min(c,vec3(0.94)),a); }\n"
     " else if(kind<1.5){ /* fire: hot core, flickering FBM edge, additive */\n"
     "  float t=1.0-age; float core=1.0-smoothstep(0.0,0.7+0.25*n,r); if(core<0.01) discard; vec3 c=blackbody(clamp(t*core*1.3,0.0,1.0))*core*(1.6*t+0.3);\n"
     "  finalColor=vec4(c*p1.w,1.0); }\n"
     " else if(kind<2.5){ /* spark / flare: blackbody cooling point */\n"
     "  float t=1.0-age; float g=exp(-r*r*9.0); if(g<0.01) discard; finalColor=vec4(blackbody(t)*g*(2.5*t+0.2)*p1.w,1.0); }\n"
-    " else { /* glow (tracer, nav light, shock diamond): tinted soft point */\n"
+    " else if(kind<3.5){ /* glow (tracer, nav light, shock diamond): tinted soft point */\n"
     "  float g=exp(-r*r*6.0); if(g<0.01) discard; finalColor=vec4(p1.rgb*g*p1.w,1.0); }\n"
+    " else { /* sculpted cumulus: domain-warped FBM + Worley carve an irregular edge, flat shadowed base, lit top */\n"
+    "  vec2 w=q*vec2(1.6,1.6)+vec2(seed*3.7,seed*1.3);\n"
+    "  vec2 wp=w+0.55*vec2(fbm(w+vec2(1.7,9.2)+uTime*0.004),fbm(w+vec2(8.3,2.8)));\n"
+    "  float n=fbm(wp*1.25), wv=worley(wp*2.1+seed);\n"
+    "  float shape=1.0-length(q*vec2(1.0,1.45))+0.55*(n-0.5)+0.40*(0.55-wv)+0.25*q.y;\n"
+    "  float base=smoothstep(-0.62,-0.38,q.y+0.08*(n-0.5));\n"
+    "  float dens=smoothstep(0.0,0.22,shape)*base;\n"
+    "  float d=distance(wpos,uCamPos); float a=dens*p1.w*smoothstep(120.0,420.0,d)*(1.0-smoothstep(42000.0,70000.0,d));\n"
+    "  if(a<0.004) discard;\n"
+    "  float top=clamp(0.5+0.9*q.y+0.6*(n-0.5)+0.25*dot(normalize(uSun).xz,q),0.0,1.0);\n"
+    "  vec3 under=vec3(0.52,0.58,0.68)*p1.rgb, lit=p1.rgb*(uAmbSky*0.6+uSunCol*0.85);\n"
+    "  vec3 c=mix(under,lit,top)*(0.88+0.12*n); c=mix(c,uFog,smoothstep(14000.0,60000.0,d));\n"
+    "  finalColor=vec4(min(c,vec3(0.92)),a); }\n"
     "}\n";
 
 static const char* BRIGHT_FS =
     "#version 330\n in vec2 fragTexCoord; uniform sampler2D texture0; uniform float uThreshold; out vec4 finalColor;\n"
-    "void main(){ vec3 c=texture(texture0,fragTexCoord).rgb; float l=max(max(c.r,c.g),c.b); finalColor=vec4(c*smoothstep(uThreshold,1.0,l),1.0);}\n";
+    "void main(){ vec3 c=texture(texture0,fragTexCoord).rgb; float l=max(max(c.r,c.g),c.b); finalColor=vec4(c*smoothstep(uThreshold,uThreshold+0.6,l),1.0);}\n";
 static const char* BLUR_FS =
     "#version 330\n in vec2 fragTexCoord; uniform sampler2D texture0; uniform vec2 uDir; out vec4 finalColor;\n"
     "void main(){ float w[5]=float[](0.227027,0.1945946,0.1216216,0.054054,0.016216); vec3 c=texture(texture0,fragTexCoord).rgb*w[0];\n"
-    " for(int i=1;i<5;i++){ c+=texture(texture0,fragTexCoord+uDir*float(i)*1.6).rgb*w[i]; c+=texture(texture0,fragTexCoord-uDir*float(i)*1.6).rgb*w[i]; }\n"
+    " for(int i=1;i<5;i++){ c+=texture(texture0,fragTexCoord+uDir*float(i)*1.15).rgb*w[i]; c+=texture(texture0,fragTexCoord-uDir*float(i)*1.15).rgb*w[i]; }\n"
     " finalColor=vec4(c,1.0);}\n";
 
-static Shader sky_sh, bb_sh, bright_sh, blur_sh;
+static const char* COMP_FS =
+    "#version 330\n in vec2 fragTexCoord; uniform sampler2D texture0; uniform sampler2D uBloom; uniform float uBloomK, uExposure; out vec4 finalColor;\n"
+    "vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }\n"
+    "void main(){ vec3 c=texture(texture0,fragTexCoord).rgb+texture(uBloom,fragTexCoord).rgb*uBloomK; finalColor=vec4(aces(c*uExposure),1.0);}\n";
+static Shader sky_sh, bb_sh, bright_sh, blur_sh, comp_sh; static int L_bloomtex, L_bloomk, L_expo, fx_hdr;
 static Mesh quad_mesh; static Material bb_mat;
 static RenderTexture2D scene_rt, bloom_a, bloom_b;
 static int fx_ready, fx_w, fx_h, bloom_on = 1;
 static int L_sky[8], L_bb[8], L_thr, L_dir;
 
+/* half-float colour target (values above 1 survive for bloom and tone mapping), optional depth renderbuffer */
+static RenderTexture2D load_rt_hdr(int w, int h, int depth) {
+    RenderTexture2D t = { 0 };
+    t.id = rlLoadFramebuffer();
+    if (!t.id) return LoadRenderTexture(w, h);
+    rlEnableFramebuffer(t.id);
+    t.texture.id = rlLoadTexture(NULL, w, h, PIXELFORMAT_UNCOMPRESSED_R16G16B16A16, 1);
+    t.texture.width = w; t.texture.height = h; t.texture.mipmaps = 1; t.texture.format = PIXELFORMAT_UNCOMPRESSED_R16G16B16A16;
+    rlFramebufferAttach(t.id, t.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+    if (depth) {
+        t.depth.id = rlLoadTextureDepth(w, h, true); t.depth.width = w; t.depth.height = h; t.depth.mipmaps = 1; t.depth.format = 19;
+        rlFramebufferAttach(t.id, t.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_RENDERBUFFER, 0);
+    }
+    int ok = rlFramebufferComplete(t.id);
+    rlDisableFramebuffer();
+    if (!ok) { fprintf(stderr, "HDR target unsupported: falling back to 8-bit\n"); UnloadRenderTexture(t); fx_hdr = 0; return LoadRenderTexture(w, h); }
+    return t;
+}
 static void fx_targets(void) {
     int w = GetScreenWidth(), h = GetScreenHeight();
     if (w == fx_w && h == fx_h) return;
     if (fx_w) { UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); }
-    scene_rt = LoadRenderTexture(w, h); bloom_a = LoadRenderTexture(w / 2, h / 2); bloom_b = LoadRenderTexture(w / 2, h / 2);
+    fx_hdr = 1;
+    scene_rt = load_rt_hdr(w, h, 1); bloom_a = load_rt_hdr(w / 2, h / 2, 0); bloom_b = load_rt_hdr(w / 2, h / 2, 0);
     SetTextureFilter(bloom_a.texture, TEXTURE_FILTER_BILINEAR); SetTextureFilter(bloom_b.texture, TEXTURE_FILTER_BILINEAR);
     fx_w = w; fx_h = h;
 }
@@ -91,7 +130,8 @@ static void fx_init(void) {
     bb_sh = LoadShaderFromMemory(BB_VS, BB_FS);
     bright_sh = LoadShaderFromMemory(NULL, BRIGHT_FS);
     blur_sh = LoadShaderFromMemory(NULL, BLUR_FS);
-    if (!IsShaderValid(sky_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
+    comp_sh = LoadShaderFromMemory(NULL, COMP_FS);
+    if (!IsShaderValid(sky_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh) || !IsShaderValid(comp_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
     const char* sk[8] = { "uFwd", "uRight", "uUp", "uSun", "uZenith", "uHorizon", "uSunCol", "uTan" };
     for (int k = 0; k < 8; k++) L_sky[k] = GetShaderLocation(sky_sh, sk[k]);
     const char* bk[8] = { "uCamRight", "uCamUp", "uCamPos", "uSun", "uSunCol", "uAmbSky", "uFog", "uTime" };
@@ -99,6 +139,7 @@ static void fx_init(void) {
     bb_sh.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(bb_sh, "mvp");
     bb_sh.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(bb_sh, "instanceTransform");
     L_thr = GetShaderLocation(bright_sh, "uThreshold"); L_dir = GetShaderLocation(blur_sh, "uDir");
+    L_bloomtex = GetShaderLocation(comp_sh, "uBloom"); L_bloomk = GetShaderLocation(comp_sh, "uBloomK"); L_expo = GetShaderLocation(comp_sh, "uExposure");
     quad_mesh = GenMeshPlane(1, 1, 1, 1);
     bb_mat = LoadMaterialDefault(); bb_mat.shader = bb_sh;
     fx_targets();
@@ -107,7 +148,7 @@ static void fx_init(void) {
 static void fx_unload(void) {
     if (!fx_ready) return;
     UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b);
-    UnloadShader(sky_sh); UnloadShader(bright_sh); UnloadShader(blur_sh); UnloadShader(bb_sh); UnloadMesh(quad_mesh);
+    UnloadShader(sky_sh); UnloadShader(bright_sh); UnloadShader(blur_sh); UnloadShader(comp_sh); UnloadShader(bb_sh); UnloadMesh(quad_mesh);
 }
 
 static void set3(Shader s, int loc, Vector3 v) { float f[3] = { v.x, v.y, v.z }; SetShaderValue(s, loc, f, SHADER_UNIFORM_VEC3); }
@@ -166,7 +207,7 @@ static float fx_time;
 static int rib_new(int owner, int kind, Color col, float life, float w0, float w1) {
     int best = -1; float oldest = 1e30f;
     for (int i = 0; i < NRIB; i++) {
-        if (!ribs[i].n) { best = i; break; }
+        if (!ribs[i].n && !ribs[i].active) { best = i; break; }      /* free: empty AND not just handed out (was the zig-zag) */
         if (!ribs[i].active && ribs[i].last_t < oldest) { oldest = ribs[i].last_t; best = i; }
     }
     if (best < 0) best = 0;
@@ -255,7 +296,7 @@ static void fx_update(float dt) {
         /* wingtip vortices above 4.5 g or high and fast */
         int on = j->nz > 4.5f || (-j->rb.pos.z > 9000.0f && j->mach > 0.8f);
         for (int s = 0; s < 2; s++) {
-            if (on && vortex_rib[i][s] < 0) vortex_rib[i][s] = rib_new(100 + i, RB_VORTEX, (Color){ 255, 255, 255, 110 }, 1.5f, 0.2f, 0.9f);
+            if (on && vortex_rib[i][s] < 0) vortex_rib[i][s] = rib_new(100 + i, RB_VORTEX, (Color){ 255, 255, 255, 80 }, 1.5f, 0.15f, 0.6f);
             if (!on && vortex_rib[i][s] >= 0) { ribs[vortex_rib[i][s]].active = 0; vortex_rib[i][s] = -1; }
             if (on && sample) rib_push(vortex_rib[i][s], ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-4.0f, s ? 4.7f : -4.7f, 0.1f)))));
         }
@@ -339,16 +380,15 @@ static void fx_clouds(Vector3 cam) {
     Vector3 tint = { 1.0f - 0.45f * dark, 1.0f - 0.45f * dark, 1.0f - 0.4f * dark };
     for (int a = -R; a <= R; a++) for (int b = -R; b <= R; b++) {
         unsigned h = hash2(cx + a, cz + b);
-        if ((h & 3u) < 2u) continue;                                                     /* a quarter of the cells stay clear */
+        if ((h & 7u) < 5u) continue;                                            /* scattered: ~3/8 of cells */                                                     /* a quarter of the cells stay clear */
         float x0 = (cx + a + (float)((h >> 4) & 255) / 255.0f) * cell, z0 = (cz + b + (float)((h >> 12) & 255) / 255.0f) * cell;
         float y0 = 3000.0f + (float)((h >> 20) & 255) / 255.0f * 2500.0f;
-        int puffs = 6 + (int)(h >> 28);
+        int puffs = 3 + (int)(h >> 29);
         for (int k = 0; k < puffs; k++) {
             unsigned g = hash2((int)h + k, k * 7);
-            Vector3 p = { x0 + ((float)(g & 1023) / 1023.0f - 0.5f) * 2600.0f, y0 + ((float)((g >> 10) & 255) / 255.0f) * 380.0f, z0 + ((float)((g >> 18) & 1023) / 1023.0f - 0.5f) * 2600.0f };
-            float s = 420.0f + (float)(g >> 28) * 70.0f;
-            float near = Vector3Distance(p, cam) / (2.5f * s);                      /* fade puffs the camera flies into */
-            bb_push(0, p, s, 0.5f, BK_SMOKE, (float)(g & 63), tint, 0.42f * fminf(1.0f, near * near), (Vector3){ 0 }, 1);
+            Vector3 p = { x0 + ((float)(g & 1023) / 1023.0f - 0.5f) * 3000.0f, y0 + ((float)((g >> 10) & 255) / 255.0f) * 300.0f, z0 + ((float)((g >> 18) & 1023) / 1023.0f - 0.5f) * 3000.0f };
+            float s = 380.0f + (float)(g >> 28) * 40.0f, aspect = 2.2f + (float)((g >> 24) & 15) / 15.0f;
+            bb_push(0, p, s, 0.5f, 4, (float)(g & 63), tint, 0.9f, (Vector3){ 0 }, aspect);
         }
     }
 }
@@ -389,12 +429,12 @@ static void fx_draw(Camera3D cam) {
 static void fx_bloom_composite(void) {
     Rectangle src = { 0, 0, (float)fx_w, (float)-fx_h };
     if (bloom_on) {
-        float thr = 0.78f;
+        float thr = fx_hdr ? 1.05f : 0.9f;
         SetShaderValue(bright_sh, L_thr, &thr, SHADER_UNIFORM_FLOAT);
         BeginTextureMode(bloom_a); ClearBackground(BLACK);
         BeginShaderMode(bright_sh); DrawTexturePro(scene_rt.texture, src, (Rectangle){ 0, 0, (float)(fx_w / 2), (float)(fx_h / 2) }, (Vector2){ 0 }, 0, WHITE); EndShaderMode();
         EndTextureMode();
-        for (int pass = 0; pass < 2; pass++) {
+        for (int pass = 0; pass < 1; pass++) {
             float dh[2] = { 1.0f / (fx_w / 2), 0 }, dv[2] = { 0, 1.0f / (fx_h / 2) };
             Rectangle hs = { 0, 0, (float)(fx_w / 2), (float)-(fx_h / 2) }, hd = { 0, 0, (float)(fx_w / 2), (float)(fx_h / 2) };
             BeginTextureMode(bloom_b); ClearBackground(BLACK);
@@ -407,10 +447,11 @@ static void fx_bloom_composite(void) {
             EndTextureMode();
         }
     }
+    /* composite: scene + bloom, ACES filmic tone map (highlights roll off instead of clipping) */
+    float k = bloom_on ? 0.9f : 0.0f, expo = 1.08f;
+    BeginShaderMode(comp_sh);
+    SetShaderValueTexture(comp_sh, L_bloomtex, bloom_a.texture);
+    SetShaderValue(comp_sh, L_bloomk, &k, SHADER_UNIFORM_FLOAT); SetShaderValue(comp_sh, L_expo, &expo, SHADER_UNIFORM_FLOAT);
     DrawTexturePro(scene_rt.texture, src, (Rectangle){ 0, 0, (float)fx_w, (float)fx_h }, (Vector2){ 0 }, 0, WHITE);
-    if (bloom_on) {
-        BeginBlendMode(BLEND_ADDITIVE);
-        DrawTexturePro(bloom_a.texture, (Rectangle){ 0, 0, (float)(fx_w / 2), (float)-(fx_h / 2) }, (Rectangle){ 0, 0, (float)fx_w, (float)fx_h }, (Vector2){ 0 }, 0, (Color){ 255, 255, 255, 200 });
-        EndBlendMode();
-    }
+    EndShaderMode();
 }

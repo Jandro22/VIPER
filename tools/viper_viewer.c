@@ -21,6 +21,35 @@
 #include "viper_math.h"
 #include "viper_nn.h"
 #include "viper_live.h"
+/* Crisp UI text: a system TTF (Bahnschrift, else Segoe UI) with mipmaps and bilinear filtering, a monospace font for
+ * telemetry, and a 1 px dark drop shadow under everything so labels stay legible over cloud, snow and bright sky.
+ * Every DrawText / MeasureText in the viewer goes through these. */
+static Font g_font, g_monof; static int g_font_ok, g_mono_ok, g_mono;
+static Font ui_load(const char* const* names, int* ok) {
+    for (int k = 0; names[k]; k++) if (FileExists(names[k])) {
+        Font f = LoadFontEx(names[k], 48, NULL, 0);
+        if (f.texture.id) { GenTextureMipmaps(&f.texture); SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR); *ok = 1; return f; }
+    }
+    *ok = 0; return GetFontDefault();
+}
+static void ui_init(void) {
+    static const char* ui[] = { "assets/fonts/ui.ttf", "C:/Windows/Fonts/bahnschrift.ttf", "C:/Windows/Fonts/segoeui.ttf", NULL };
+    static const char* mono[] = { "assets/fonts/mono.ttf", "C:/Windows/Fonts/consola.ttf", NULL };
+    g_font = ui_load(ui, &g_font_ok); g_monof = ui_load(mono, &g_mono_ok);
+}
+static Font ui_font(void) { return g_mono && g_mono_ok ? g_monof : g_font; }
+static void ui_text(const char* t, int x, int y, int size, Color c) {
+    if (!g_font_ok) { (DrawText)(t, x + 1, y + 1, size, (Color){ 0, 0, 0, (unsigned char)(c.a * 0.7f) }); (DrawText)(t, x, y, size, c); return; }
+    float sz = (float)size * 1.05f, sp = g_mono ? 0.0f : size * 0.04f;
+    DrawTextEx(ui_font(), t, (Vector2){ (float)x + 1, (float)y + 1 }, sz, sp, (Color){ 0, 0, 0, (unsigned char)(c.a * 0.75f) });
+    DrawTextEx(ui_font(), t, (Vector2){ (float)x, (float)y }, sz, sp, c);
+}
+static int ui_measure(const char* t, int size) {
+    if (!g_font_ok) return (MeasureText)(t, size);
+    return (int)MeasureTextEx(ui_font(), t, (float)size * 1.05f, g_mono ? 0.0f : size * 0.04f).x;
+}
+#define DrawText(...) ui_text(__VA_ARGS__)
+#define MeasureText(...) ui_measure(__VA_ARGS__)
 #include "viper_sim.h"
 #include "viper_fpec.h"
 #include "viper_dlz_lut.h"
@@ -58,7 +87,10 @@ static const char* TERRAIN_FS =
     " float rock=1.0-smoothstep(0.66,0.76,N.y+0.06*valueNoise(worldPos.xz*0.01)); base=mix(base,slate*(0.85+0.3*valueNoise(worldPos.xz*0.07)),rock);\n"
     " float cap=smoothstep(uSnowLine-70.0,uSnowLine+110.0,h+120.0*valueNoise(worldPos.xz*0.004))*smoothstep(0.45,0.7,N.y); base=mix(base,snow,cap);\n"
     " float grain=valueNoise(worldPos.xz*0.035)*0.6+valueNoise(worldPos.xz*0.31)*0.4; base*=0.86+0.28*grain;\n"
-    " float diffuse=max(dot(N,normalize(uSunDir)),0.0);\n"
+    " vec2 mp=worldPos.xz*0.11; float s0=valueNoise(mp), sx=valueNoise(mp+vec2(0.35,0.0)), sz=valueNoise(mp+vec2(0.0,0.35));\n"
+    " vec2 mq=worldPos.xz*0.9; float t0=valueNoise(mq), tx=valueNoise(mq+vec2(0.35,0.0)), tz=valueNoise(mq+vec2(0.0,0.35));\n"
+    " vec3 Nm=normalize(N+vec3(s0-sx,0.0,s0-sz)*(0.35+1.6*rock)+vec3(t0-tx,0.0,t0-tz)*0.25);\n"
+    " float diffuse=max(dot(Nm,normalize(uSunDir)),0.0);\n"
     " vec3 skyAmbient=vec3(0.19,0.27,0.39), warmAmbient=vec3(0.43,0.36,0.25);\n"
     " vec3 hemi=mix(skyAmbient,warmAmbient,smoothstep(-0.25,0.9,N.y));\n"
     " vec3 lit=base*(hemi+vec3(0.78,0.70,0.58)*diffuse);\n"
@@ -69,7 +101,7 @@ static const char* TERRAIN_FS =
     " lit=mix(lit,vec3(0.12,0.16,0.15),minorLine*0.28); lit=mix(lit,vec3(0.08,0.12,0.12),majorLine*0.64); }\n"
     " float d=distance(worldPos,uCameraPos); float dens=0.000022*exp(-max(h,0.0)/2600.0); float fog=1.0-exp(-d*dens);\n"
     " vec3 V=normalize(worldPos-uCameraPos); vec3 fogc=uFogColor+vec3(0.25,0.18,0.08)*pow(max(dot(V,normalize(uSunDir)),0.0),6.0);\n"
-    " finalColor=vec4(mix(lit,fogc,clamp(fog,0.0,0.97)),1.0);\n"
+    " finalColor=vec4(min(mix(lit,fogc,clamp(fog,0.0,0.97)),vec3(0.95)),1.0);\n"
     "}\n";
 
 static const char* UNIT_VS =
@@ -83,8 +115,10 @@ static const char* UNIT_FS =
     "void main(){ vec3 N=normalize(worldNormal), L=normalize(uSunDir), V=normalize(uCameraPos-worldPos);"
     " float diff=max(dot(N,L),0.0); vec3 H=normalize(L+V); float spec=pow(max(dot(N,H),0.0),48.0)*0.55+pow(max(dot(N,H),0.0),8.0)*0.08;"
     " float rim=pow(1.0-abs(dot(N,V)),3.0)*0.45;"
-    " vec3 amb=mix(vec3(0.15,0.20,0.28),vec3(0.34,0.29,0.22),max(N.y,0.0));"
-    " finalColor=vec4(tint.rgb*(amb+vec3(0.78,0.72,0.63)*diff)+vec3(spec)+vec3(0.55,0.7,0.9)*rim,tint.a); }\n";
+    " vec3 amb=mix(vec3(0.11,0.15,0.22),vec3(0.30,0.26,0.20),max(N.y,0.0));"
+    " float gloss=1.0-smoothstep(0.10,0.30,dot(tint.rgb,vec3(0.333))); float fr=pow(1.0-max(dot(N,V),0.0),4.0);"
+    " vec3 c=tint.rgb*(amb+vec3(0.82,0.76,0.66)*diff)+vec3(spec)*(1.0+2.0*gloss)+vec3(0.55,0.7,0.9)*rim+vec3(0.55,0.68,0.85)*fr*gloss*0.9;"
+    " finalColor=vec4(min(c,vec3(0.98)),tint.a); }\n";
 static const char* BLAST_VS =
     "#version 330\n in vec3 vertexPosition; in vec2 vertexTexCoord; uniform mat4 mvp; out vec2 uv; void main(){uv=vertexTexCoord; gl_Position=mvp*vec4(vertexPosition,1.0);}";
 static const char* BLAST_FS =
@@ -132,8 +166,11 @@ static Blast blasts[32];
 
 static Vector3 ned2r(Vec3 v) { Vector3 r = { v.y, -v.z, -v.x }; return r; }       /* NED -> raylib Y-up */
 static void fx_explosion(Vector3 p, float s);
+static Vector3 g_listener;
+static void audio_explosion(Vec3 pos, Vector3 cam);
 static void add_blast(Vec3 pos) {
     fx_explosion(ned2r(pos), 1.0f);
+    audio_explosion(pos, g_listener);
     for (int i=0;i<32;i++) if (!blasts[i].active) { blasts[i]=(Blast){ned2r(pos),0,1}; return; }
 }
 static Vec3 body2ned(const Pose* p, float bx, float by, float bz, float s) { Vec3 w = qrot(p->q, v3(bx * s, by * s, bz * s)); return v3add(p->pos, w); }
@@ -640,4 +677,5 @@ static int smoke_test(int ticks) {
 
 #include "viewer_fx.inc"
 #include "viewer_game.inc"
+#include "viper_audio.h"
 #include "viewer_main.inc"

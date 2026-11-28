@@ -42,6 +42,7 @@ typedef struct {
     float quiet_s;                                     /* seconds without a missile in the air or a gun burst */
 } GamePilot;
 static GamePilot gp;
+static float g_vol_master, g_vol_sfx; static void audio_reset(void);
 
 static int opponent_of(int jet) {
     int best = -1; float bd = 1e30f;
@@ -177,7 +178,7 @@ static void missile_interp_frame(float dt) {
 static Vector3 cam_dir, cam_upv;
 static void viewer_reset_match(int mode, int diff, int spectate, int state) {
     duel_start(mode, diff, spectate);
-    fx_reset(); clear_trails(); missile_interp_reset(); memset(blasts, 0, sizeof(blasts));
+    fx_reset(); clear_trails(); missile_interp_reset(); memset(blasts, 0, sizeof(blasts)); audio_reset();
     cam_dir = norm3(ned2r(env.jets[0].rb.vel)); cam_upv = (Vector3){ 0, 1, 0 };
     g_state = state;
     if (state == ST_MENU) g_menu_page = 0;
@@ -350,7 +351,7 @@ static void edge_arrow(Camera3D cam, Vec3 p, Color c, const char* label) {
     Vector2 c0 = { W * 0.5f + cosf(a) * W * 0.42f, H * 0.5f + sinf(a) * H * 0.40f };
     Vector2 t = { c0.x + cosf(a) * 16, c0.y + sinf(a) * 16 }, b1 = { c0.x + cosf(a + 2.4f) * 12, c0.y + sinf(a + 2.4f) * 12 }, b2 = { c0.x + cosf(a - 2.4f) * 12, c0.y + sinf(a - 2.4f) * 12 };
     DrawTriangle(t, b2, b1, c); DrawTriangle(t, b1, b2, c);
-    if (label) DrawText(label, (int)c0.x - 20, (int)c0.y + 14, 16, c);
+    if (label) DrawText(label, (int)vclampf(c0.x - 20, 6, W - 60), (int)c0.y + 14, 16, c);
 }
 static void diamond(Vector2 s, float r, Color c, int solid) {
     Vector2 d[5] = { { s.x, s.y - r }, { s.x + r, s.y }, { s.x, s.y + r }, { s.x - r, s.y }, { s.x, s.y - r } };
@@ -413,12 +414,14 @@ static void hud_world(Camera3D cam, int jet, int player) {
         } else edge_arrow(cam, o->rb.pos, dc, TextFormat("%.1f", r / 1000));
     }
     /* inbound missiles */
-    int inbound = 0;
+    int inbound = 0, offscreen = 0;
     for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
         const MissileState* ms = &env.missiles[m];
         if (!ms->active || ms->team == j->team || ms->target != jet) continue;
         inbound++;
-        if (proj(cam, ms->pos, &s)) diamond(s, 10, HR, 1); else edge_arrow(cam, ms->pos, HR, "MSL");
+        Vec3 mp = g_mrender_on ? g_mrender[m] : ms->pos;
+        if (proj(cam, mp, &s)) diamond(s, 10, HR, 1);
+        else { edge_arrow(cam, mp, HR, offscreen ? NULL : (inbound > 1 ? TextFormat("\nMSL x%d", inbound) : "\nMSL")); offscreen++; }   /* a line below the bandit's label */
     }
     if (inbound && ((int)(GetTime() * 4)) & 1) { const char* t = "MISSILE ALERT"; int w = MeasureText(t, 34); DrawRectangle(W / 2 - w / 2 - 12, 74, w + 24, 44, (Color){ 120, 0, 0, 150 }); DrawText(t, W / 2 - w / 2, 80, 34, HR); }
     /* G vignette */
@@ -478,10 +481,13 @@ static void telemetry_panel(int jet, int x, int y, const char* title) {
     const int32_t* a = gp.last[jet];
     static const char* WN[6] = { "HOLD", "AIM-120", "AIM-9X", "HARM", "BOMB", "GUN" };
     static const char* CMN[4] = { "-", "CHAFF", "FLARE", "BOTH" };
-    DrawRectangle(x, y, 300, 196, (Color){ 6, 12, 18, 190 }); DrawRectangleLines(x, y, 300, 196, (Color){ 255, 255, 255, 60 });
-    DrawText(title, x + 10, y + 8, 16, j->team ? HR : (Color){ 110, 190, 255, 255 });
-    int ty = y + 32;
-    #define TL(...) do { DrawText(TextFormat(__VA_ARGS__), x + 10, ty, 15, RAYWHITE); ty += 19; } while (0)
+    DrawRectangle(x, y, 300, 196, (Color){ 6, 14, 22, 200 });
+    DrawRectangleLinesEx((Rectangle){ (float)x, (float)y, 300, 196 }, 1, (Color){ 90, 200, 230, 140 });
+    DrawRectangle(x, y, 300, 26, (Color){ 20, 60, 80, 160 });
+    DrawText(title, x + 10, y + 5, 16, j->team ? HR : (Color){ 110, 190, 255, 255 });
+    int ty = y + 34;
+    g_mono = 1;
+    #define TL(...) do { DrawText(TextFormat(__VA_ARGS__), x + 12, ty, 14, (Color){ 215, 235, 240, 255 }); ty += 19; } while (0)
     TL("pilot     %s%s", gp.brainy[jet] ? "viper_pilot.bin" : "scripted", gp.latency[jet] ? " (+0.6 s)" : "");
     TL("reference %s", a[A_REF] >= 0 && a[A_REF] < VIPER_N_REF ? REF_NAMES[a[A_REF]] : "?");
     TL("target    slot %d", a[A_TGT]);
@@ -490,6 +496,7 @@ static void telemetry_panel(int jet, int x, int y, const char* title) {
     TL("G %.1f   M %.2f   alt %.0f m", j->nz, j->mach, -j->rb.pos.z);
     TL("%s", gp.brk[jet] > 0 ? "STALEMATE BREAK (vertical)" : (gp.hold ? "WEAPONS HOLD" : "engaged"));
     #undef TL
+    g_mono = 0;
 }
 
 /* ------------------------------------------------------------------ menus */
@@ -533,7 +540,11 @@ static void menu_screen(void) {
         if (button((Rectangle){ x, y + 162, 420, 46 }, g_tele ? "AI TELEMETRY  SHOWN" : "AI TELEMETRY  HIDDEN", NULL, 0)) g_tele ^= 1;
         snprintf(b, sizeof b, "LIGHTING  %s", PRESETS[preset_i].name);
         if (button((Rectangle){ x, y + 216, 420, 46 }, b, NULL, 0)) preset_i = (preset_i + 1) % 3;
-        if (button((Rectangle){ x, y + 270, 420, 46 }, bloom_on ? "BLOOM  ON" : "BLOOM  OFF", NULL, 0)) bloom_on ^= 1;
+        if (button((Rectangle){ x, y + 270, 205, 46 }, bloom_on ? "BLOOM  ON" : "BLOOM  OFF", NULL, 0)) bloom_on ^= 1;
+        snprintf(b, sizeof b, "MASTER %d%%", (int)(g_vol_master * 100 + 0.5f));
+        if (button((Rectangle){ x + 215, y + 270, 100, 46 }, b, NULL, 0)) g_vol_master = g_vol_master >= 0.99f ? 0.0f : g_vol_master + 0.1f;
+        snprintf(b, sizeof b, "SFX %d%%", (int)(g_vol_sfx * 100 + 0.5f));
+        if (button((Rectangle){ x + 320, y + 270, 100, 46 }, b, NULL, 0)) g_vol_sfx = g_vol_sfx >= 0.99f ? 0.0f : g_vol_sfx + 0.1f;
         DrawText("FLIGHT: mouse = aim circle | W/S pitch  A/D roll  Q/E rudder (override)\n"
                  "Shift / Ctrl / wheel throttle (>100% afterburner) | C free look | hold RMB padlock\n"
                  "LMB fire | 1-5 AIM-120 / AIM-9X / HARM / BOMB / GUN | F next target | X flares\n"
