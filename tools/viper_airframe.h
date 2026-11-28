@@ -1,0 +1,129 @@
+/* Viewer geometry in body coordinates: +X nose, +Y right, +Z down. */
+static Model showcase_f16;
+
+static void airframe_load(void) {
+    const char* paths[] = { "assets/models/f16.glb", "assets/models/f16.obj" };
+    for (int i = 0; i < 2; i++) {
+        if (!FileExists(paths[i])) continue;
+        Model model = LoadModel(paths[i]);
+        if (IsModelValid(model)) { showcase_f16 = model; return; }
+        UnloadModel(model);
+    }
+}
+
+static void airframe_unload(void) {
+    if (IsModelValid(showcase_f16)) UnloadModel(showcase_f16);
+}
+
+static void airframe_quad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color color, int two_sided) {
+    tri(a, b, c, color); tri(a, c, d, color);
+    if (two_sided) {
+        Color underside = shade(color, .76f);
+        tri(c, b, a, underside); tri(d, c, a, underside);
+    }
+}
+
+static Vector3 airframe_section(const Pose* p, float s, float x, float y, float z, float w, float h, int facet) {
+    float angle = (float)facet * PI_F / 6.0f;
+    return body2r(p, x, y + w * cosf(angle), z + h * sinf(angle), s);
+}
+
+static void airframe_shell(const Pose* p, float s, float y, const float (*sections)[4], int count,
+                          Color top, Color bottom, Color accent, int panel_style) {
+    for (int i = 0; i < count - 1; i++) {
+        const float* a = sections[i];
+        const float* b = sections[i + 1];
+        for (int k = 0; k < 12; k++) {
+            Color c = k < 6 ? bottom : top;
+            if (panel_style && ((i + k / 2) % 4 == 0)) c = accent;
+            c = shade(c, .87f + .22f * fabsf(sinf((k + .5f) * PI_F / 6.0f)));
+            Vector3 a0 = airframe_section(p, s, a[0], y, a[1], a[2], a[3], k);
+            Vector3 a1 = airframe_section(p, s, a[0], y, a[1], a[2], a[3], k + 1);
+            Vector3 b0 = airframe_section(p, s, b[0], y, b[1], b[2], b[3], k);
+            Vector3 b1 = airframe_section(p, s, b[0], y, b[1], b[2], b[3], k + 1);
+            airframe_quad(a0, b0, b1, a1, c, 0);
+        }
+    }
+}
+
+static void draw_jet(const Pose* p, float scale, const JetState* jet) {
+    #define B(x,y,z) body2r(p, x, y, z, scale)
+    int red = jet && jet->team != 0;
+    Color top = red ? (Color){ 55, 65, 77, 255 } : (Color){ 103, 112, 121, 255 };
+    Color lower = red ? (Color){ 83, 95, 108, 255 } : (Color){ 164, 171, 175, 255 };
+    Color accent = red ? (Color){ 39, 46, 54, 255 } : (Color){ 88, 99, 110, 255 };
+    Color flash = red ? (Color){ 234, 70, 36, 255 } : (Color){ 57, 106, 190, 255 };
+    Color radome = { 60, 65, 72, 255 }, frame = { 42, 47, 54, 255 };
+    if (IsModelValid(showcase_f16)) {
+        /* Imported models use meters, Y up and the nose pointing along -Z. */
+        Vector3 origin = B(0,0,0), x = Vector3Subtract(B(0,1,0), origin);
+        Vector3 y = Vector3Subtract(B(0,0,-1), origin), z = Vector3Subtract(B(-1,0,0), origin);
+        Matrix world = { .m0=x.x, .m1=x.y, .m2=x.z, .m4=y.x, .m5=y.y, .m6=y.z,
+                         .m8=z.x, .m9=z.y, .m10=z.z, .m12=origin.x, .m13=origin.y, .m14=origin.z, .m15=1 };
+        Matrix transform = MatrixMultiply(showcase_f16.transform, world);
+        for (int i = 0; i < showcase_f16.meshCount; i++)
+            DrawMesh(showcase_f16.meshes[i], showcase_f16.materials[showcase_f16.meshMaterial[i]], transform);
+    } else {
+        static const float hull[][4] = {
+            { 4.65f, .03f, .55f, .56f }, { 2.75f, .02f, .78f, .80f }, { .6f, .06f, .96f, .97f },
+            { -2.25f, .05f, .93f, .88f }, { -4.8f, 0, .73f, .71f }, { -6.2f, 0, .63f, .61f }
+        };
+        static const float nose[][4] = { { 7.75f,.21f,0,0 }, { 6.1f,.14f,.28f,.28f }, { 4.65f,.03f,.55f,.56f } };
+        static const float spine[][4] = { { 1.0f,-.85f,.44f,.14f }, { -.65f,-.85f,.42f,.31f }, { -4.7f,-.61f,.28f,.20f } };
+        static const float canopy[][4] = {
+            { 4.25f,-.49f,.14f,.12f }, { 3.15f,-.80f,.45f,.53f }, { 1.85f,-.91f,.54f,.69f },
+            { .75f,-.77f,.48f,.55f }, { -.45f,-.68f,.37f,.13f }
+        };
+        static const float lip[][4] = { { 2.7f,.91f,.65f,.37f }, { 1.9f,1.11f,.70f,.44f }, { -.85f,.79f,.69f,.38f } };
+        static const float duct[][4] = { { 1.96f,.99f,.03f,.02f }, { 2.72f,.91f,.54f,.27f } };
+        static const float nozzle[][4] = { { -6.1f,0,.65f,.64f }, { -6.65f,0,.63f,.62f }, { -7.32f,0,.55f,.55f } };
+        Color metal = { 111, 117, 120, 255 }, dark_metal = { 72, 77, 83, 255 };
+        airframe_shell(p, scale, 0, hull, 6, top, lower, accent, 1);
+        airframe_shell(p, scale, 0, nose, 3, radome, shade(radome,.82f), radome, 0);
+        airframe_shell(p, scale, 0, spine, 3, top, accent, accent, 0);
+        airframe_shell(p, scale, 0, canopy, 5, (Color){ 73, 104, 121, 255 }, frame, frame, 0);
+        airframe_shell(p, scale, 0, lip, 3, top, lower, accent, 0);
+        airframe_shell(p, scale, 0, duct, 2, (Color){ 16, 21, 24, 255 }, frame, frame, 0);
+        airframe_shell(p, scale, 0, nozzle, 3, metal, dark_metal, shade(metal,.63f), 1);
+        float ab = jet ? jet->ab : 0;
+        const float recess[][4] = { { -7.32f,0,.55f,.55f }, { -6.9f,0,.41f,.41f }, { -6.85f,0,0,0 } };
+        Color glow = shade((Color){ 251, 115, 43, 255 }, .16f + .84f * ab);
+        airframe_shell(p, scale, 0, recess, 3, glow, glow, glow, 0);
+        airframe_quad(B(-2.5f,0,-.75f), B(-5.45f,0,-3.55f), B(-7.02f,0,-3.55f), B(-7.13f,0,-.6f), top, 1);
+        for (int side = -1; side <= 1; side += 2) {
+            float y = .012f * side;
+            airframe_quad(B(-5.33f,y,-3.44f), B(-5.63f,y,-3.15f), B(-7.00f,y,-3.15f), B(-7.00f,y,-3.44f), flash, 1);
+            if (!red) airframe_quad(B(-5.64f,y,-3.15f), B(-5.73f,y,-3.07f), B(-7.00f,y,-3.07f), B(-7.00f,y,-3.15f), RAYWHITE, 1);
+        }
+        DrawCylinderEx(B(-5.25f,0,-3.56f), B(-7.32f,0,-3.56f), .12f*scale, .12f*scale, 6, frame);
+        for (int side = -1; side <= 1; side += 2) {
+            float d = (float)side;
+            airframe_quad(B(2.3f,.67f*d,.12f), B(-.5f,1.55f*d,.16f), B(-3.8f,1.48f*d,.17f), B(-3.8f,.62f*d,.12f), accent, 1);
+            airframe_quad(B(.2f,1.05f*d,.15f), B(-3.0f,4.55f*d,.24f), B(-4.18f,4.55f*d,.24f), B(-4.45f,1.02f*d,.16f), top, 1);
+            airframe_quad(B(-2.83f,4.36f*d,.21f), B(-3.0f,4.55f*d,.22f), B(-4.18f,4.55f*d,.22f), B(-4.20f,4.36f*d,.21f), flash, 1);
+            float roll = jet ? .65f * sinf(jet->da * d) : 0;
+            airframe_quad(B(-4.36f,1.45f*d,.17f), B(-4.20f,4.25f*d,.24f), B(-4.7f,4.25f*d,.24f+roll), B(-5.06f,1.45f*d,.17f+roll), accent, 1);
+            float pitch = jet ? 1.5f * sinf(jet->de) : 0;
+            airframe_quad(B(-4.85f,.64f*d,.18f), B(-6.5f,2.8f*d,.34f), B(-7.72f,2.55f*d,.35f+pitch), B(-7.49f,.62f*d,.18f+pitch), lower, 1);
+            tri(B(-4.45f,.52f*d,.49f), B(-6.52f,.63f*d,1.28f), B(-6.72f,.62f*d,.53f), accent);
+            tri(B(-6.72f,.62f*d,.53f), B(-6.52f,.63f*d,1.28f), B(-4.45f,.52f*d,.49f), accent);
+        }
+    }
+    if (jet) {
+        for (int kind = 0; kind < 2; kind++) {
+            int count = kind ? jet->n_amraam : jet->n_aim9;
+            for (int slot = 0; slot < count && slot < 4; slot++) {
+                float side = slot % 2 ? 1.0f : -1.0f;
+                float y = side * (kind ? (slot < 2 ? 1.55f : 2.30f) : (slot < 2 ? 4.60f : 3.32f));
+                float x = kind ? -.6f : -1.4f;
+                float z = slot < 2 && !kind ? .31f : .66f;
+                Color missile = { 184, 186, 178, 255 };
+                DrawCylinderEx(B(x,y,z), B(x-2.37f,y,z), .11f*scale, .11f*scale, 6, missile);
+                DrawCylinderEx(B(x+.38f,y,z), B(x,y,z), 0, .11f*scale, 6, frame);
+                tri(B(x-1.7f,y,z), B(x-2.25f,y,z-.28f), B(x-2.31f,y,z), missile);
+                tri(B(x-2.31f,y,z), B(x-2.25f,y,z-.28f), B(x-1.7f,y,z), missile);
+            }
+        }
+    }
+    #undef B
+}

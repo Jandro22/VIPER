@@ -14,10 +14,13 @@ static Music au_loop[SL_N]; static int au_loop_ok[SL_N];
 static Sound au_base[SO_N], au_voice[SO_N][SO_VOICES]; static int au_ok[SO_N], au_next[SO_N];
 static int au_ready;
 static float g_vol_master, g_vol_sfx;          /* set by audio_init */
+static int au_seeker_state;
+static float au_seeker_chirp;
 typedef struct { float t; Vec3 pos; int kind; float pitch; } AuEvent;
 static AuEvent au_q[32]; static int au_qn;
 static int au_was_active[VIPER_MAX_MISSILES], au_whooshed[VIPER_MAX_MISSILES], au_cm[VIPER_MAX_JETS], au_gun[VIPER_MAX_JETS], au_rwr_n, au_primed;
-static float au_gun_t[VIPER_MAX_JETS];
+static float au_gun_t[VIPER_MAX_JETS], au_prev_mach[VIPER_MAX_JETS];
+static unsigned int au_hit_serial;
 
 static void audio_init(void) {
     g_vol_master = 0.8f; g_vol_sfx = 1.0f;
@@ -48,7 +51,7 @@ static void audio_unload(void) {
     CloseAudioDevice();
 }
 
-static void audio_reset(void) { memset(au_was_active, 0, sizeof(au_was_active)); memset(au_whooshed, 0, sizeof(au_whooshed)); au_qn = 0; au_primed = 0; }
+static void audio_reset(void) { memset(au_was_active, 0, sizeof(au_was_active)); memset(au_whooshed, 0, sizeof(au_whooshed)); au_qn = 0; au_primed = 0; au_hit_serial=g_hit_serial; au_seeker_state=0; au_seeker_chirp=0; }
 
 /* listener-relative gain and pan for a world (NED) position */
 static float au_gain(Vec3 p, Vector3 cam, float ref) { float d = Vector3Distance(ned2r(p), cam); return 1.0f / (1.0f + powf(d / ref, 1.3f)); }
@@ -61,6 +64,19 @@ static void au_play(int k, float vol, float pitch, float pan) {
     if (!au_ready || !au_ok[k] || vol < 0.01f) return;
     Sound s = au_voice[k][au_next[k]]; au_next[k] = (au_next[k] + 1) % SO_VOICES;
     SetSoundVolume(s, fminf(1.0f, vol * g_vol_sfx)); SetSoundPitch(s, pitch); SetSoundPan(s, pan); PlaySound(s);
+}
+static void viewer_seeker_audio(int state) {
+    if (state == 0) au_seeker_state = 0;
+    else if (state == 1) {
+        au_seeker_state = 1;
+        if (au_seeker_chirp <= 0) {
+            au_play(SO_SEARCH, 0.42f, 1.38f, 0.5f);
+            au_seeker_chirp = 0.30f;
+        }
+    } else {
+        if (au_seeker_state != 2) au_play(SO_SEARCH, 0.7f, 1.9f, 0.5f);
+        au_seeker_state = 2;
+    }
 }
 static void audio_explosion(Vec3 pos, Vector3 cam) {               /* heard after the sound has travelled */
     if (au_qn < 32) au_q[au_qn++] = (AuEvent){ Vector3Distance(ned2r(pos), cam) / 343.0f, pos, SO_BOOM, 0.85f + 0.3f * (float)rand() / RAND_MAX };
@@ -76,8 +92,18 @@ static void audio_update(float dt, Camera3D cam, int me, int active) {
     SetMasterVolume(g_vol_master);
     for (int k = 0; k < SL_N; k++) if (au_loop_ok[k]) UpdateMusicStream(au_loop[k]);
     if (!active) { for (int k = 0; k < SL_N; k++) au_loop_set(k, 0, 1); return; }
-    if (!au_primed) { for (int i = 0; i < VIPER_MAX_JETS; i++) { au_cm[i] = env.jets[i].cm_charges; au_gun[i] = env.jets[i].gun_rounds; } au_primed = 1; }
+    if (!au_primed) { for (int i = 0; i < VIPER_MAX_JETS; i++) { au_cm[i] = env.jets[i].cm_charges; au_gun[i] = env.jets[i].gun_rounds; au_prev_mach[i]=env.jets[i].mach; } au_primed = 1; }
+    au_seeker_chirp -= dt;
     const JetState* j = &env.jets[me];
+    if(me==0 && !g_spectate && au_hit_serial!=g_hit_serial) {
+        au_play(SO_BOOM,.34f,1.55f,.5f);
+        au_hit_serial=g_hit_serial;
+    }
+    for(int i=0;i<env.n_jets;i++) {
+        if(i==me && au_prev_mach[i]<.995f && env.jets[i].mach>=.995f)
+            au_play(SO_BOOM,.28f,.48f,.5f);
+        au_prev_mach[i]=env.jets[i].mach;
+    }
     /* engine and airframe */
     float pw = j->alive ? j->power : 0.0f, ab = j->alive ? j->ab : 0.0f, buffet = j->alive ? vclampf((j->nz - 4.0f) / 5.0f, 0, 1) : 0.0f;
     au_loop_set(SL_HUM, 0.25f + 0.35f * pw, 0.8f + 0.35f * pw + 0.1f * ab);
@@ -115,11 +141,15 @@ static void audio_update(float dt, Camera3D cam, int me, int active) {
         int opp = opponent_of(me), slot = opp >= 0 ? viper_fcc_slot_of(&env, me, opp) : -1;
         float pk = slot >= 0 ? env.fcc[me].trk[slot].pk_ir : 0.0f;
         int ir_sel = me == 0 && !g_spectate ? g_weapon_sel == VWPN_IR && j->n_aim9 > 0 : j->n_aim9 > 0;
-        if (ir_sel && slot >= 0) { if (pk > 0.45f) lock = 0.5f; else growl = 0.35f; }
+        if (ir_sel && me != 0 && slot >= 0) { if (pk > 0.45f) lock = 0.5f; else growl = 0.35f; }
+        if (ir_sel && me == 0 && !g_spectate) {
+            if (g_seeker_state == 0) growl = 0.18f;
+            else if (g_seeker_state == 2) lock = 0.62f;
+        }
         for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (env.missiles[m].active && env.missiles[m].team != j->team && env.missiles[m].target == me) warn = 0.5f;
         ViperHud hud; viper_get_hud(&env, me, &hud);
         if (hud.n_rwr > au_rwr_n) au_play(SO_SEARCH, 0.45f, 1.0f, 0.5f);
         au_rwr_n = hud.n_rwr;
     }
-    au_loop_set(SL_GROWL, growl, 1.0f); au_loop_set(SL_LOCK, lock, 1.0f); au_loop_set(SL_LAUNCHWARN, warn, 1.0f);
+    au_loop_set(SL_GROWL, growl, 1.0f); au_loop_set(SL_LOCK, lock, au_seeker_state == 2 ? 1.85f : 1.0f); au_loop_set(SL_LAUNCHWARN, warn, 1.0f);
 }

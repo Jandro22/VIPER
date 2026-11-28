@@ -15,7 +15,7 @@
 #ifndef WVR_AIM9
 #define WVR_AIM9 4      /* showcase loadout: four Fox-2s so knife fights end in a kill, not a time limit */
 #endif
-enum { ST_MENU = 0, ST_COUNTDOWN, ST_PLAYING, ST_PAUSED, ST_DEBRIEF };
+enum { ST_MENU = 0, ST_COUNTDOWN, ST_PLAYING, ST_PAUSED, ST_DEBRIEF, ST_KILLCAM };
 enum { MODE_WVR = 0, MODE_BVR, MODE_GAUNTLET };
 enum { DIFF_ROOKIE = 0, DIFF_VETERAN, DIFF_ACE };
 static const char* MODE_NAMES[3] = { "WVR DOGFIGHT", "BVR TO MERGE", "ACE GAUNTLET" };
@@ -24,12 +24,25 @@ static const char* DIFF_NAMES[3] = { "ROOKIE", "VETERAN", "VIPER NEURAL ACE" };
 static const char* DIFF_DESC[3] = { "Scripted red", "Neural pilot, 0.6 s reaction latency", "Neural pilot unleashed" };
 
 static int g_state = ST_MENU, g_weapon_sel_unused, g_mode = MODE_WVR, g_diff = DIFF_ACE, g_spectate = 0, g_spec_red_script = 0, g_menu_page = 0;
-static int g_debug = 0, g_tele = 1, g_invert = 0, g_spec_cam = 0;
+static int g_debug = 0, g_tele = 0, g_tele_user_override = 0, g_invert = 0, g_spec_cam = 0, g_zoom;
+static int g_player_cam, g_rack_ir, g_rack_radar;
+static int g_radio_enabled = 1, radio_state;
+static float radio_until, radio_next;
+static const char* radio_line;
+static int g_seeker_state, g_seeker_target = -1;
+static int g_seeker_weapon = -1;
+static float g_seeker_dwell, g_hit_until;
+static int g_hit_flash;
+static unsigned int g_hit_serial;
 static float g_sens = 1.0f, g_fov = 62.0f, g_count = 0.0f, g_match_t = 0.0f, g_end_t = -1.0f, g_cur_fov = 62.0f;
 static const char* g_result = NULL;
 static char g_cause[64];
 static int g_shots, g_hits, g_quit;
 static float g_peak_g, g_gun_fired_t = -99.0f;
+static float g_closest_merge, aftermath_t, aftermath_smoke;
+static int aftermath_valid;
+static Vector3 aftermath_origin, aftermath_velocity;
+static Quat aftermath_attitude;
 
 /* ------------------------------------------------------------------ AI pilots */
 typedef struct {
@@ -177,7 +190,19 @@ static void missile_interp_frame(float dt) {
  * interpolation, trails, camera smoothing) cleared.  The terrain mesh is rebuilt from the new world on the next frame. */
 static Vector3 cam_dir, cam_upv;
 static void viewer_reset_match(int mode, int diff, int spectate, int state) {
+    terrain_dirty = 1;
+    aftermath_valid = 0; aftermath_t = aftermath_smoke = 0;
+    g_closest_merge = INFINITY; g_gun_fired_t = -99.0f;
+    radio_state = 0; radio_until = radio_next = 0; radio_line = NULL;
+    g_seeker_state = 0; g_seeker_target = -1; g_seeker_weapon = -1; g_seeker_dwell = 0;
+    g_hit_until = 0; g_hit_flash = 0;
+    g_hit_serial = 0;
+    g_zoom = 0;
+    g_player_cam = 0;
+    if (!g_tele_user_override) g_tele = !!spectate;
     duel_start(mode, diff, spectate);
+    g_rack_ir = env.jets[0].n_aim9;
+    g_rack_radar = env.jets[0].n_amraam;
     fx_reset(); clear_trails(); missile_interp_reset(); memset(blasts, 0, sizeof(blasts)); audio_reset();
     cam_dir = norm3(ned2r(env.jets[0].rb.vel)); cam_upv = (Vector3){ 0, 1, 0 };
     g_state = state;
@@ -198,6 +223,7 @@ static int enemies_alive(void) {
 
 static void game_sim(float dt) {
     if (dt <= 0.0f) return;
+    aftermath_valid = 0;
     uint8_t ja[VIPER_MAX_JETS], sa[VIPER_MAX_SAMS], ga[VIPER_MAX_GROUND]; float hp[VIPER_MAX_JETS];
     int msl_before = env.jets[0].n_amraam + env.jets[0].n_aim9 + env.jets[0].n_harm, gun_before = env.jets[0].gun_rounds;
     for (int i = 0; i < VIPER_MAX_JETS; i++) { ja[i] = env.jets[i].alive; hp[i] = env.jets[i].health; }
@@ -213,6 +239,9 @@ static void game_sim(float dt) {
     missile_interp_after_step();
     snapshot_prev();
     if (!g_spectate) {
+        int opp = opponent_of(0);
+        if (opp >= 0 && env.jets[0].alive)
+            g_closest_merge = fminf(g_closest_merge, v3len(v3sub(env.jets[opp].rb.pos, env.jets[0].rb.pos)));
         int msl_after = env.jets[0].n_amraam + env.jets[0].n_aim9 + env.jets[0].n_harm;
         if (msl_after < msl_before) g_shots += msl_before - msl_after;
         if (env.jets[0].gun_rounds < gun_before) { if (g_match_t - g_gun_fired_t > 0.5f) g_shots++; g_gun_fired_t = g_match_t; }
@@ -221,7 +250,15 @@ static void game_sim(float dt) {
     for (int i = 0; i < VIPER_MAX_JETS; i++) {
         if (!ja[i]) continue;
         int died = !env.jets[i].alive, hit = env.jets[i].health < hp[i] - 0.02f;
+        if (died && (!aftermath_valid || i == 0)) {
+            aftermath_valid = 1;
+            aftermath_origin = ned2r(env.jets[i].rb.pos);
+            aftermath_velocity = ned2r(env.jets[i].rb.vel);
+            aftermath_attitude = env.jets[i].rb.q;
+        }
         if (died || hit) add_blast(env.jets[i].rb.pos);
+        if (hit && env.jets[i].team != env.jets[0].team)
+            fx_record_hit(env.jets[i].rb.pos, env.jets[i].health < .5f);
         if (env.jets[i].team == 1 && (died || hit)) {
             g_hits += hit || died;
             if (died && !g_cause[0]) {
@@ -253,6 +290,31 @@ static void game_check_end(void) {
     if (g_result) g_end_t = g_match_t;
 }
 
+static void tactical_radio_update(void) {
+    int bandit = opponent_of(0), state = 0;
+    const char* call = NULL;
+    if (g_result && !strcmp(g_result, "VICTORY")) {
+        state = 7; call = "SPLASH ONE";
+    } else if (bandit >= 0 && gp.brainy[bandit] && !gp.hold) {
+        const int32_t* action = gp.last[bandit];
+        switch (action[A_REF]) {
+        case REF_NOTCH_L: state = 1; call = "BANDIT BREAKING LEFT"; break;
+        case REF_NOTCH_R: state = 2; call = "BANDIT BREAKING RIGHT"; break;
+        case REF_CRANK_L: state = 3; call = "BANDIT TURNING LEFT"; break;
+        case REF_CRANK_R: state = 4; call = "BANDIT TURNING RIGHT"; break;
+        default: break;
+        }
+        if (action[A_WPN] == VWPN_GUN) { state = 5; call = "BANDIT COMMITTING TO GUNS"; }
+        if (action[A_WPN] == VWPN_AAM) { state = 6; call = "BANDIT SELECTING RADAR MISSILE"; }
+    }
+    if (state != radio_state && call && (g_match_t >= radio_next || state == 7)) {
+        radio_line = call;
+        radio_until = g_match_t + 3.0f;
+        radio_next = g_match_t + 5.0f;
+    }
+    radio_state = state;
+}
+
 /* ------------------------------------------------------------------ camera rig */
 static float cam_roll, recenter_t, orbit_y = 0.6f, orbit_p = 0.25f, orbit_d = 90.0f;
 static int prev_pitch_ovr, prev_free;
@@ -273,13 +335,17 @@ static void rig_chase(Camera3D* cam, int jet, Vector3 want_dir, float dt, int wi
     cam->target = Vector3Add(pos, Vector3Add(Vector3Scale(cam_dir, 600.0f), Vector3Scale(rup, 55.0f)));  /* jet sits in the lower third */
     cam->up = rup;
     float want_fov = g_fov + 8.0f * j->ab + 6.0f * vclampf((j->nz - 4.0f) / 5.0f, 0.0f, 1.0f);
+    if (g_zoom && !g_spectate) want_fov = 32.0f;
     g_cur_fov += (want_fov - g_cur_fov) * (1.0f - expf(-dt * 2.5f));
     cam->fovy = g_cur_fov;
 }
 
 static void rig_orbit(Camera3D* cam, int jet, float dt) {
     Vector2 md = GetMouseDelta();
-    if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { orbit_y -= md.x * 0.005f; orbit_p = vclampf(orbit_p + md.y * 0.005f, -1.4f, 1.4f); }
+    if ((!g_spectate && IsKeyDown(KEY_C)) || IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        orbit_y = remainderf(orbit_y - md.x * 0.005f, 2.0f * PI_F);
+        orbit_p = vclampf(orbit_p + md.y * 0.005f, -1.4f, 1.4f);
+    }
     else orbit_y += dt * 0.08f;
     orbit_d = vclampf(orbit_d * expf(-GetMouseWheelMove() * 0.12f), 35.0f, 4000.0f);
     Vector3 pos = ned2r(env.jets[jet].rb.pos);
@@ -300,7 +366,10 @@ static void player_input(Camera3D* cam, float dt) {
         Vec3 cr = v3(-0, 0, 0), cu;
         Vector3 f = norm3(Vector3Subtract(cam->target, cam->position)), r = norm3(Vector3CrossProduct(f, cam->up)), u = Vector3CrossProduct(r, f);
         cr = v3(-r.z, r.x, -r.y); cu = v3(-u.z, u.x, -u.y);
-        float s = 0.0022f * g_sens;
+        float zoom_scale = tanf(cam->fovy * 0.5f * DEG2RAD) / tanf(g_fov * 0.5f * DEG2RAD);
+        float aim_angle = acosf(vclampf(v3dot(nose, m->aim), -1.0f, 1.0f));
+        float large_angle = 1.0f + 0.35f * vclampf((aim_angle - 12.0f * DEG2RAD) / (38.0f * DEG2RAD), 0.0f, 1.0f);
+        float s = 0.0022f * g_sens * fminf(1.0f, zoom_scale) * large_angle;
         viper_mouseaim_orbit(m, cr, cu, md.x * s, (g_invert ? md.y : -md.y) * s);
     }
     if (padlock) m->aim = v3scale(j->rb.vel, 1.0f / fmaxf(v3len(j->rb.vel), 1.0f));          /* WASD flies, the aim rides along */
@@ -319,20 +388,93 @@ static void player_input(Camera3D* cam, float dt) {
     m->throttle = vclampf(m->throttle + GetMouseWheelMove() * 0.05f, 0.0f, 1.5f);
     if (IsKeyPressed(KEY_B)) m->speedbrake ^= 1;
     if (IsKeyPressed(KEY_G)) m->gear ^= 1;
-    static int weapon = VWPN_IR; static float cool;
-    for (int k = 0; k < 5; k++) if (IsKeyPressed(KEY_ONE + k)) weapon = VWPN_AAM + k;
-    if (IsKeyPressed(KEY_F)) {                                         /* next target */
-        int start = j->target < 0 ? 0 : j->target;
-        for (int k = 1; k <= ENT_MISSILE0; k++) {
-            int c = (start + k) % ENT_MISSILE0; Vec3 p, v; float rc; int kd;
-            if (c && viper_entity(&env, c, 0, &p, &v, &rc, &kd) && (kd == EK_ENEMY_JET || kd == EK_SAM || kd == EK_HOSTILE_GND)) { j->target = (int8_t)c; break; }
+    if (IsKeyPressed(KEY_Z)) g_zoom ^= 1;
+    if (IsKeyPressed(KEY_V)) g_player_cam = (g_player_cam + 1) % 3;
+    if (IsKeyPressed(KEY_ONE)) g_weapon_sel = VWPN_IR;
+    if (IsKeyPressed(KEY_TWO)) g_weapon_sel = VWPN_AAM;
+    if (IsKeyPressed(KEY_X) || IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE)) {
+        float best_dot = cosf(55.0f * DEG2RAD);
+        int best = ENT_NONE;
+        Vec3 player_pos = j->rb.pos;
+        for (int c = 1; c < ENT_MISSILE0; c++) {
+            Vec3 p, v; float rc; int kd;
+            if (c == j->target || !viper_entity(&env, c, 0, &p, &v, &rc, &kd) ||
+                (kd != EK_ENEMY_JET && kd != EK_SAM && kd != EK_HOSTILE_GND)) continue;
+            Vec3 to_target = v3sub(p, player_pos);
+            float score = v3dot(m->aim, v3scale(to_target, 1.0f / fmaxf(v3len(to_target), 1.0f)));
+            if (score > best_dot) { best_dot = score; best = c; }
         }
+        if (best != ENT_NONE) j->target = (int8_t)best;
     }
-    cool -= dt;
+    int was_locked = g_seeker_state == 2 && g_seeker_target == j->target && g_seeker_weapon == g_weapon_sel;
+    g_seeker_state = 0;
+    const int target = j->target;
+    if (target >= 0 && target < env.n_jets && env.jets[target].alive) {
+        JetState* bandit = &env.jets[target];
+        Vec3 delta = v3sub(bandit->rb.pos, j->rb.pos);
+        float range = v3len(delta);
+        Vec3 los = v3scale(delta, 1.0f / fmaxf(range, 1.0f));
+        float nose_angle = acosf(vclampf(v3dot(nose, los), -1.0f, 1.0f));
+        Vec3 target_to_player = v3scale(los, -1.0f);
+        float aspect = v3dot(v3scale(bandit->rb.vel, 1.0f / fmaxf(bandit->V, 1.0f)), target_to_player);
+        float max_range;
+        float acquisition_angle;
+        float tracking_angle = 15.0f;
+        int valid_range;
+        int has_weapon;
+        if (g_weapon_sel == VWPN_IR) {
+            max_range = aspect < -0.5f ? 4500.0f : aspect > 0.5f ? 2200.0f : 2800.0f;
+            if (bandit->ab > 0.65f) max_range *= 1.12f;
+            acquisition_angle = 15.0f;
+            tracking_angle = 35.0f;
+            valid_range = range <= max_range;
+            has_weapon = j->n_aim9 > 0;
+        } else {
+            max_range = 22000.0f;
+            acquisition_angle = 35.0f;
+            tracking_angle = 35.0f;
+            valid_range = range <= max_range;
+            has_weapon = j->n_amraam > 0;
+        }
+        int same_target = target == g_seeker_target && g_seeker_weapon == g_weapon_sel;
+        float gimbal = was_locked && same_target ? tracking_angle : acquisition_angle;
+        int inside = has_weapon && valid_range && nose_angle <= gimbal * DEG2RAD;
+        if (inside) {
+            if (!same_target) { g_seeker_target = target; g_seeker_weapon = g_weapon_sel; g_seeker_dwell = 0.0f; }
+            g_seeker_dwell += dt;
+            g_seeker_state = g_seeker_dwell >= 0.75f ? 2 : 1;
+        } else {
+            g_seeker_dwell = 0.0f;
+            g_seeker_target = target;
+        }
+        (void)max_range;
+    } else {
+        g_seeker_target = target;
+        g_seeker_dwell = 0.0f;
+        g_seeker_weapon = g_weapon_sel;
+    }
+        viewer_seeker_audio(g_state == ST_PLAYING ? g_seeker_state : 0);
     int fire = 0;
-    if (g_state == ST_PLAYING && (weapon == VWPN_GUN ? IsMouseButtonDown(MOUSE_BUTTON_LEFT) && cool <= 0 : IsMouseButtonPressed(MOUSE_BUTTON_LEFT))) { fire = weapon; cool = 0.1f; }
-    viper_set_player(&env, 0, NULL, fire, IsKeyPressed(KEY_X) ? 1 : 0);
-    g_weapon_sel = weapon;
+    if (g_state == ST_PLAYING) {
+        if (IsKeyPressed(KEY_SPACE)) {
+            if (g_weapon_sel == VWPN_GUN) fire = VWPN_GUN;
+            else if (g_seeker_state == 2) fire = g_weapon_sel;
+        }
+        else if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) fire = VWPN_GUN;
+    }
+    viper_set_player(&env, 0, NULL, fire, IsKeyPressed(KEY_F) ? 1 : 0);
+}
+
+static void fx_record_hit(Vec3 position, int strong) {
+    Vector3 p = ned2r(position);
+    for (int i = 0; i < 16; i++) {
+        Vector3 velocity = { frnd(-28, 28), frnd(8, 38), frnd(-28, 28) };
+        fx_emit(BK_SPARK, p, velocity, frnd(.18f, .5f), 1.8f, 0.0f, (Color){ 255, 220, 140, 255 }, 2.3f);
+    }
+    fx_emit(BK_GLOW, p, (Vector3){ 0 }, .10f, 2.0f, 0, WHITE, 2.0f);
+    g_hit_until = g_match_t + .38f;
+    g_hit_flash = strong;
+    g_hit_serial++;
 }
 
 /* ------------------------------------------------------------------ HUD */
@@ -343,15 +485,22 @@ static int proj(Camera3D cam, Vec3 p, Vector2* s) {
     *s = GetWorldToScreen(r, cam);
     return s->x > -50 && s->y > -50 && s->x < GetScreenWidth() + 50 && s->y < GetScreenHeight() + 50;
 }
-static void edge_arrow(Camera3D cam, Vec3 p, Color c, const char* label) {
+static int hud_target_visible(Camera3D cam, Vec3 p, Vector2* s) {
+    return proj(cam, p, s) && s->x >= 28 && s->x <= GetScreenWidth() - 120
+        && s->y >= 28 && s->y <= GetScreenHeight() - 48;
+}
+static Vector2 edge_arrow(Camera3D cam, Vec3 p, Color c, const char* label, const Vector2* avoid) {
     Vector3 f = norm3(Vector3Subtract(cam.target, cam.position)), r = norm3(Vector3CrossProduct(f, cam.up)), u = Vector3CrossProduct(r, f);
     Vector3 d = Vector3Subtract(ned2r(p), cam.position);
     float x = Vector3DotProduct(d, r), y = Vector3DotProduct(d, u);
     float a = atan2f(-y, x); int W = GetScreenWidth(), H = GetScreenHeight();
     Vector2 c0 = { W * 0.5f + cosf(a) * W * 0.42f, H * 0.5f + sinf(a) * H * 0.40f };
+    if (avoid && Vector2Distance(c0, *avoid) < 45.0f)
+        c0.y = avoid->y + (avoid->y < H - 65.0f ? 26.0f : -26.0f);
     Vector2 t = { c0.x + cosf(a) * 16, c0.y + sinf(a) * 16 }, b1 = { c0.x + cosf(a + 2.4f) * 12, c0.y + sinf(a + 2.4f) * 12 }, b2 = { c0.x + cosf(a - 2.4f) * 12, c0.y + sinf(a - 2.4f) * 12 };
-    DrawTriangle(t, b2, b1, c); DrawTriangle(t, b1, b2, c);
-    if (label) DrawText(label, (int)vclampf(c0.x - 20, 6, W - 60), (int)c0.y + 14, 16, c);
+    DrawTriangle(t, b2, b1, c);
+    if (label) DrawText(label, (int)vclampf(c0.x - 20.0f, 6.0f, (float)(W - 60)), (int)c0.y + 14, 16, c);
+    return c0;
 }
 static void diamond(Vector2 s, float r, Color c, int solid) {
     Vector2 d[5] = { { s.x, s.y - r }, { s.x + r, s.y }, { s.x, s.y + r }, { s.x - r, s.y }, { s.x, s.y - r } };
@@ -363,8 +512,39 @@ static void hud_world(Camera3D cam, int jet, int player) {
     const JetState* j = &env.jets[jet];
     int W = GetScreenWidth(), H = GetScreenHeight();
     Vector2 s;
+    Vector2 bandit_edge;
+    int bandit_offscreen = 0;
     Vec3 nose = qrot(j->rb.q, v3(1, 0, 0)), vh = v3scale(j->rb.vel, 1.0f / fmaxf(v3len(j->rb.vel), 1));
     if (player && proj(cam, v3add(j->rb.pos, v3scale(env.player_aim.aim, 3000.0f)), &s)) DrawCircleLines((int)s.x, (int)s.y, 18, RAYWHITE), DrawCircleLines((int)s.x, (int)s.y, 19, (Color){ 255, 255, 255, 120 });
+    if (player) {
+        float cone_angle=(g_weapon_sel==VWPN_AAM || g_seeker_state==2)?35.0f:15.0f;
+        float radius = H * .5f * tanf(cone_angle * DEG2RAD) / tanf(cam.fovy * .5f * DEG2RAD);
+        if (g_seeker_state == 0) {
+            for (int k = 0; k < 36; k += 2) {
+                float a0 = k * 10.0f * DEG2RAD, a1 = (k + 1) * 10.0f * DEG2RAD;
+                DrawLineEx((Vector2){W*.5f+cosf(a0)*radius,H*.5f+sinf(a0)*radius},
+                           (Vector2){W*.5f+cosf(a1)*radius,H*.5f+sinf(a1)*radius},1.4f,(Color){190,229,236,145});
+            }
+            DrawText(g_weapon_sel == VWPN_AAM ? "RADAR SEARCH" : "IR SEARCH", (int)(W*.5f+radius+7), H/2-8, 11, HG);
+        } else if (g_seeker_state == 1) {
+            float pulse = 1.0f + .055f * sinf((float)GetTime() * 10.0f);
+            DrawCircleLines((int)(W*.5f),(int)(H*.5f),radius*pulse,HY);
+            float inner = 12.0f + 22.0f * (1.0f - vclampf(g_seeker_dwell/.75f,0,1));
+            DrawCircleLines((int)(W*.5f),(int)(H*.5f),inner,(Color){255,157,57,230});
+            DrawText("ACQUIRING", (int)(W*.5f+radius+7),H/2-8,11,HY);
+        } else {
+            DrawCircleLines((int)(W*.5f),(int)(H*.5f),radius,HR);
+            DrawCircleLines((int)(W*.5f),(int)(H*.5f),radius+2,HR);
+            DrawText("LOCK", (int)(W*.5f+radius+7),H/2-8,11,HR);
+        }
+        if (g_match_t < g_hit_until) {
+            int cx=W/2,cy=H/2; Color hit=g_hit_flash?HR:RAYWHITE;
+            DrawLineEx((Vector2){(float)cx-14,(float)cy-14},(Vector2){(float)cx-4,(float)cy-4},2,hit);
+            DrawLineEx((Vector2){(float)cx+14,(float)cy-14},(Vector2){(float)cx+4,(float)cy-4},2,hit);
+            DrawLineEx((Vector2){(float)cx-14,(float)cy+14},(Vector2){(float)cx-4,(float)cy+4},2,hit);
+            DrawLineEx((Vector2){(float)cx+14,(float)cy+14},(Vector2){(float)cx+4,(float)cy+4},2,hit);
+        }
+    }
     if (proj(cam, v3add(j->rb.pos, v3scale(nose, 3000.0f)), &s)) {
         DrawLineEx((Vector2){ s.x - 16, s.y }, (Vector2){ s.x - 5, s.y }, 2, HG); DrawLineEx((Vector2){ s.x + 5, s.y }, (Vector2){ s.x + 16, s.y }, 2, HG);
         DrawLineEx((Vector2){ s.x, s.y - 16 }, (Vector2){ s.x, s.y - 5 }, 2, HG); DrawLineEx((Vector2){ s.x, s.y + 5 }, (Vector2){ s.x, s.y + 16 }, 2, HG);
@@ -394,14 +574,36 @@ static void hud_world(Camera3D cam, int jet, int player) {
         float closure = -v3dot(v3sub(o->rb.vel, j->rb.vel), los);
         int slot = viper_fcc_slot_of(&env, jet, opp);
         float pk = slot >= 0 ? fmaxf(env.fcc[jet].trk[slot].pk_ir, env.fcc[jet].trk[slot].pk_aam) : 0.0f;
-        int wez = pk > 0.45f;
+        int wez = player ? g_seeker_state == 2 : pk > 0.45f;
         Color dc = wez ? HR : HG;
-        if (proj(cam, o->rb.pos, &s)) {
+        if (hud_target_visible(cam, o->rb.pos, &s)) {
             diamond(s, 16, dc, 0);
             if (wez) { diamond(s, 8, HR, 1); if (((int)(GetTime() * 8)) & 1) DrawCircleLines((int)s.x, (int)s.y, 26, HR); }
             DrawText(r > 2000 ? TextFormat("%.1f km", r / 1000) : TextFormat("%.0f m", r), (int)s.x + 22, (int)s.y - 16, 18, dc);
             DrawText(TextFormat("%+.0f kt", closure * 1.944f), (int)s.x + 22, (int)s.y + 2, 14, dc);
             if (wez) DrawText(player ? "SHOOT" : "LOCK", (int)s.x - 22, (int)s.y + 22, 18, HR);
+            if (player && g_seeker_target == opp) {
+                int radar = g_weapon_sel == VWPN_AAM;
+                float aspect_deg = acosf(vclampf(v3dot(v3scale(o->rb.vel, 1.0f / fmaxf(o->V, 1)), v3scale(los, -1)), -1, 1)) * RAD2DEG;
+                float max_range = radar ? 22000.0f : aspect_deg > 120 ? 4500.0f : aspect_deg < 60 ? 2200.0f : 2800.0f;
+                float rtr = radar ? 0.45f * max_range : 0.35f * max_range;
+                if (viper_dlz_loaded()) {
+                    float lut = viper_dlz_r50(radar ? 0 : 1, j->mach, -j->rb.pos.z, aspect_deg,
+                                             o->rb.pos.z - j->rb.pos.z, DLZ_DEF_NONE);
+                    if (lut > 0) max_range = lut;
+                    rtr = 0.45f * max_range;
+                }
+                int bx = (int)s.x + 89, by = (int)s.y - 27, bh = 54;
+                DrawRectangleLines(bx - 2, by - 2, 9, bh + 4, (Color){ 12, 24, 31, 210 });
+                DrawLine(bx, by, bx, by + bh, (Color){ 185, 213, 222, 200 });
+                int tr = by + bh - (int)(bh * vclampf(r / max_range, 0, 1));
+                int nr = by + bh - (int)(bh * vclampf(rtr / max_range, 0, 1));
+                DrawLine(bx - 3, nr, bx + 4, nr, HY);
+                DrawLine(bx - 4, tr, bx + 5, tr, g_seeker_state == 2 ? HR : HG);
+                DrawText("Rtr", bx + 9, nr - 6, 9, HY);
+                DrawText(TextFormat("%.0f", r / 1000.0f), bx + 9, tr - 6, 10, RAYWHITE);
+                DrawText(TextFormat("MAX %.1f", max_range / 1000), bx - 9, by - 17, 10, HG);
+            }
             if (r < 1800.0f) {                                         /* gun lead pipper */
                 float tof = r / 1050.0f;
                 Vec3 lead = v3add(o->rb.pos, v3scale(v3sub(o->rb.vel, j->rb.vel), tof));
@@ -411,7 +613,10 @@ static void hud_world(Camera3D cam, int jet, int player) {
                 if (proj(cam, v3add(j->rb.pos, v3scale(nose, r)), &ls)) { (void)aimp; }
                 if (proj(cam, lead, &ls)) { DrawCircleLines((int)ls.x, (int)ls.y, 10, HY); DrawCircle((int)ls.x, (int)ls.y, 2, HY); }
             }
-        } else edge_arrow(cam, o->rb.pos, dc, TextFormat("%.1f", r / 1000));
+        } else {
+            bandit_edge = edge_arrow(cam, o->rb.pos, dc, TextFormat("%.1f", r / 1000), NULL);
+            bandit_offscreen = 1;
+        }
     }
     /* inbound missiles */
     int inbound = 0, offscreen = 0;
@@ -420,8 +625,8 @@ static void hud_world(Camera3D cam, int jet, int player) {
         if (!ms->active || ms->team == j->team || ms->target != jet) continue;
         inbound++;
         Vec3 mp = g_mrender_on ? g_mrender[m] : ms->pos;
-        if (proj(cam, mp, &s)) diamond(s, 10, HR, 1);
-        else { edge_arrow(cam, mp, HR, offscreen ? NULL : (inbound > 1 ? TextFormat("\nMSL x%d", inbound) : "\nMSL")); offscreen++; }   /* a line below the bandit's label */
+        if (hud_target_visible(cam, mp, &s)) diamond(s, 10, HR, 1);
+        else { edge_arrow(cam, mp, HR, offscreen ? NULL : "MSL", bandit_offscreen ? &bandit_edge : NULL); offscreen++; }
     }
     if (inbound && ((int)(GetTime() * 4)) & 1) { const char* t = "MISSILE ALERT"; int w = MeasureText(t, 34); DrawRectangle(W / 2 - w / 2 - 12, 74, w + 24, 44, (Color){ 120, 0, 0, 150 }); DrawText(t, W / 2 - w / 2, 80, 34, HR); }
     /* G vignette */
@@ -433,18 +638,40 @@ static void hud_world(Camera3D cam, int jet, int player) {
     }
 }
 
+static void hud_text(const char* text, int x, int y, int size, Color color) {
+    DrawText(text, x + 1, y + 1, size, (Color){ 0, 0, 0, 205 });
+    DrawText(text, x, y, size, color);
+}
+
 static void tape(int x, int y, int h, float val, float step, int major, const char* unit, int right) {
-    DrawRectangle(x, y, 70, h, (Color){ 0, 0, 0, 60 });
     float per_px = step / 14.0f;
     for (int k = -h / 2; k <= h / 2; k += 14) {
         float v = val + k * per_px; int yy = y + h / 2 - k;
         float tick = roundf(v / step) * step; if (fabsf(tick - v) > per_px * 7) continue;
         int big = ((int)roundf(tick / step)) % major == 0;
-        DrawLine(right ? x : x + 70 - (big ? 14 : 7), yy, right ? x + (big ? 14 : 7) : x + 70, yy, (Color){ 140, 255, 170, 150 });
-        if (big) DrawText(TextFormat("%.0f", tick), right ? x + 18 : x + 4, yy - 6, 12, (Color){ 140, 255, 170, 170 });
+        if (abs(yy - (y + h / 2)) < 13) continue;
+        int width = big ? 14 : 7, left = right ? x : x + 70 - width;
+        DrawLine(left + 1, yy + 1, left + width + 1, yy + 1, (Color){ 0, 0, 0, 160 });
+        DrawLine(left, yy, left + width, yy, (Color){ 140, 255, 170, 165 });
+        if (big && abs(yy - (y + h / 2)) > 18)
+            hud_text(TextFormat("%.0f", tick), right ? x + 18 : x + 4, yy - 6, 12, (Color){ 140, 255, 170, 195 });
     }
-    DrawRectangle(x - 4, y + h / 2 - 12, 78, 24, (Color){ 0, 0, 0, 170 }); DrawRectangleLines(x - 4, y + h / 2 - 12, 78, 24, HG);
-    DrawText(TextFormat("%.0f", val), x + 6, y + h / 2 - 9, 18, HG); DrawText(unit, x + 10, y + h + 4, 12, HG);
+    DrawRectangleLines(x - 3, y + h / 2 - 11, 78, 24, (Color){ 0, 0, 0, 205 });
+    DrawRectangleLines(x - 4, y + h / 2 - 12, 78, 24, HG);
+    hud_text(TextFormat("%.0f", val), x + 6, y + h / 2 - 9, 18, HG);
+    hud_text(unit, x + 10, y + h + 4, 12, HG);
+}
+
+static void missile_rack(int x, int y, const char* name, int stores, int capacity, int selected) {
+    Color dim = { 140, 255, 170, 90 };
+    hud_text(name, x, y - 5, 14, selected ? HY : HG);
+    for (int slot = 0; slot < capacity; slot++) {
+        int px = x + 100 + slot * 15;
+        Color color = slot < stores ? HG : dim;
+        DrawLine(px, y - 5, px, y + 8, color);
+        DrawLine(px - 2, y + 5, px, y + 2, color);
+        DrawLine(px + 2, y + 5, px, y + 2, color);
+    }
 }
 
 static void hud_panel(int jet, int player) {
@@ -457,10 +684,15 @@ static void hud_panel(int jet, int player) {
     if (player) {
         const ViperMouseAim* m = &env.player_aim;
         DrawText(TextFormat("THR %3.0f%%%s", 100 * fminf(m->throttle, 1), m->throttle > 1 ? " AB" : ""), W / 2 + 290, H / 2 + 166, 18, m->throttle > 1 ? HY : HG);
-        static const char* WN[6] = { "-", "AIM-120", "AIM-9X", "HARM", "BOMB", "GUN" };
-        int cnt[6] = { 0, j->n_amraam, j->n_aim9, j->n_harm, j->n_bomb, j->gun_rounds };
-        DrawText(TextFormat("%s  %d", WN[g_weapon_sel], cnt[g_weapon_sel]), W / 2 - 60, H - 74, 22, HG);
-        DrawText(TextFormat("FLARE %d", j->cm_charges), W / 2 - 60, H - 48, 16, HG);
+        int x = W - 225, y = H - 106;
+        hud_text(TextFormat("VULCAN %d", j->gun_rounds), x, y, 14, HG);
+        DrawRectangleLines(x + 98, y + 3, 102, 7, (Color){ 140, 255, 170, 100 });
+        DrawRectangle(x + 99, y + 4, (int)(100 * vclampf(j->gun_rounds / 510.0f, 0, 1)), 5, HG);
+        missile_rack(x, y + 25, "AIM-9X", j->n_aim9, g_rack_ir, g_weapon_sel == VWPN_IR);
+        missile_rack(x, y + 45, "AMRAAM", j->n_amraam, g_rack_radar, g_weapon_sel == VWPN_AAM);
+        hud_text(TextFormat("FLARES %d", j->cm_charges), x, y + 61, 14, HG);
+        if (m->speedbrake) hud_text("AIRBRAKE", x + 97, y + 61, 14, HY);
+        if (j->ab > 0.1f) hud_text("AB", x + 180, y + 61, 14, HY);
     }
     /* RWR */
     ViperHud hud; viper_get_hud(&env, jet, &hud);
@@ -510,47 +742,149 @@ static int button(Rectangle r, const char* label, const char* sub, int selected)
     return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
+static void controls_reference(int x, int y, int font_size) {
+    DrawText("Mouse aim | W/S pitch | A/D roll | Q/E rudder\n"
+             "Wheel / Shift / Ctrl throttle | B airbrake | G gear\n"
+             "LMB cannon | Space missile | 1 AIM-9X | 2 AMRAAM\n"
+             "X / MMB target | F flares | RMB padlock | C free look\n"
+             "Z zoom | V camera | T telemetry | Esc pause\n"
+             "Spectate: Tab cycles cameras", x, y, font_size, LIGHTGRAY);
+}
+
+static int menu_action(Rectangle area, const char* label, int accent, float* slide) {
+    int hover = CheckCollisionPointRec(GetMousePosition(), area);
+    float target = hover ? 8.0f : 0.0f;
+    if (slide) {
+        *slide += (target - *slide) * (1.0f - expf(-18.0f * GetFrameTime()));
+        target = *slide;
+    }
+    Color color = accent ? (Color){ 255, 186, 78, 255 } : (Color){ 117, 227, 246, 255 };
+    DrawRectangleRec(area, (Color){ 8, 14, 22, (unsigned char)(hover || accent ? 184 : 130) });
+    DrawRectangleLinesEx(area, 1, (Color){ 140, 195, 225, 64 });
+    if (hover || accent) {
+        DrawRectangle((int)area.x - 3, (int)area.y + 4, 9, (int)area.height - 8, Fade(color, .15f));
+        DrawRectangle((int)area.x, (int)area.y + 4, 3, (int)area.height - 8, color);
+    }
+    DrawText(label, (int)(area.x + 14 + target), (int)(area.y + (area.height - 20) * .5f), 20,
+             RAYWHITE);
+    if (hover || accent) DrawText(">", (int)(area.x + area.width - 22), (int)(area.y + 12), 18, color);
+    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+static int menu_row(Rectangle area, const char* label, int accent, float* slide) {
+    int hover = CheckCollisionPointRec(GetMousePosition(), area);
+    float target = hover ? 8.0f : 0.0f;
+    if (slide) {
+        *slide += (target - *slide) * (1.0f - expf(-18.0f * GetFrameTime()));
+        target = *slide;
+    }
+    Color color = accent ? (Color){ 255, 186, 78, 255 } : (Color){ 117, 227, 246, 255 };
+    DrawRectangleRec(area, (Color){ 8, 14, 22, (unsigned char)(hover || accent ? 128 : 42) });
+    DrawLine((int)area.x, (int)(area.y + area.height), (int)(area.x + area.width),
+             (int)(area.y + area.height), (Color){ 140, 195, 225, 64 });
+    if (hover || accent) {
+        DrawRectangle((int)area.x - 3, (int)area.y + 4, 9, (int)area.height - 8, Fade(color, .15f));
+        DrawRectangle((int)area.x, (int)area.y + 4, 3, (int)area.height - 8, color);
+    }
+    DrawText(label, (int)(area.x + 14 + target), (int)(area.y + (area.height - 20) * .5f), 20, RAYWHITE);
+    if (hover || accent) DrawText(">", (int)(area.x + area.width - 22), (int)(area.y + 12), 18, color);
+    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+static int menu_pill(Rectangle area, const char* label, int selected, int size) {
+    int hover = CheckCollisionPointRec(GetMousePosition(), area);
+    Color color = selected ? (Color){ 255, 186, 78, 255 } : (Color){ 152, 220, 236, 255 };
+    DrawRectangleRec(area, Fade(color, selected ? .16f : hover ? .12f : .05f));
+    DrawRectangleLinesEx(area, 1, Fade(color, selected || hover ? .88f : .25f));
+    DrawText(label, (int)(area.x + (area.width - MeasureText(label, size)) * .5f),
+             (int)(area.y + (area.height - size) * .5f), size, color);
+    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+static void glass_card(Rectangle area, unsigned char alpha) {
+    DrawRectangleRec(area, (Color){ 8, 14, 22, alpha });
+    DrawRectangleLinesEx(area, 1, (Color){ 140, 195, 225, 64 });
+    int x=(int)area.x, y=(int)area.y, w=(int)area.width, h=(int)area.height;
+    Color tick={140,220,238,200};
+    DrawLine(x,y,x+6,y,tick); DrawLine(x,y,x,y+6,tick);
+    DrawLine(x+w-6,y,x+w,y,tick); DrawLine(x+w,y,x+w,y+6,tick);
+    DrawLine(x,y+h-6,x,y+h,tick); DrawLine(x,y+h,x+6,y+h,tick);
+    DrawLine(x+w-6,y+h,x+w,y+h,tick); DrawLine(x+w,y+h-6,x+w,y+h,tick);
+}
+
 static void menu_screen(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
-    DrawRectangleGradientH(0, 0, W * 2 / 3, H, (Color){ 4, 8, 14, 230 }, (Color){ 4, 8, 14, 0 });
-    DrawText("VIPER", 60, 50, 64, RAYWHITE);
-    DrawText("NEURAL DOGFIGHT", 64, 116, 22, (Color){ 140, 200, 255, 255 });
-    DrawText("viper_pilot.bin vs viper_pilot.bin - live", 64, 144, 14, (Color){ 180, 190, 200, 255 });
-    int x = 60, y = 200;
+    int x = W / 24, title_y = H < 680 ? 24 : H / 10, y = title_y + 130;
+    int span = 328;
+    DrawRectangleGradientH(0, 0, (int)(W * .42f), H, (Color){ 3, 9, 15, 225 }, (Color){ 3, 9, 15, 0 });
+    DrawText("VIPER", x, title_y, 67, RAYWHITE);
+    DrawText("VIPER", x + 1, title_y, 67, RAYWHITE);
+    DrawRectangleGradientH(x + 2, title_y + 76, span, 1, (Color){ 121, 225, 245, 230 }, (Color){ 121, 225, 245, 32 });
+    DrawText("// NEURAL AIR SUPERIORITY SHOWCASE", x + 2, title_y + 87, 14, (Color){ 151, 225, 239, 255 });
+    DrawText("MODEL: VIPER_PILOT.BIN  |  6-DOF  |  5 HZ GRU", x + 2, title_y + 108, 11, LIGHTGRAY);
     if (g_menu_page == 0) {
-        if (button((Rectangle){ x, y, 420, 56 }, "PLAY 1v1 DUEL", "fly against the neural pilot", 0)) g_menu_page = 1;
-        if (button((Rectangle){ x, y + 66, 420, 56 }, "SPECTATE AI vs AI", g_spec_red_script ? "brain vs script  (click to cycle)" : "brain vs brain", 0)) { viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); return; }
-        if (button((Rectangle){ x + 430, y + 66, 110, 56 }, g_spec_red_script ? "vs SCRIPT" : "vs BRAIN", NULL, 0)) g_spec_red_script ^= 1;
-        if (button((Rectangle){ x, y + 132, 420, 56 }, "CONTROLS / SETTINGS", "sensitivity, invert, FOV, lighting", 0)) g_menu_page = 2;
-        if (button((Rectangle){ x, y + 198, 420, 56 }, "QUIT", NULL, 0)) g_quit = 1;
+        static float slide[4];
+        if (menu_row((Rectangle){ (float)x, (float)y, (float)span, 44 }, "PLAY 1V1 DUEL", 1, &slide[0])) { viewer_reset_match(g_mode,g_diff,0,ST_COUNTDOWN); return; }
+        if (menu_row((Rectangle){ (float)x, (float)y + 54, (float)span, 44 }, "SPECTATE AI", 0, &slide[1])) { viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); return; }
+        if (menu_row((Rectangle){ (float)x, (float)y + 108, (float)span, 44 }, "SETTINGS", 0, &slide[2])) g_menu_page = 2;
+        if (menu_row((Rectangle){ (float)x, (float)y + 162, (float)span, 44 }, "QUIT", 0, &slide[3])) g_quit = 1;
+        int card_x=x, card_y=y+218;
+        int card_w=span;
+        Rectangle card={(float)card_x,(float)card_y,(float)card_w,286};
+        glass_card(card, 184);
+        DrawText("SORTIE CONFIG",card_x+16,card_y+13,15,(Color){155,223,238,255});
+        DrawText("MODE",card_x+16,card_y+43,11,LIGHTGRAY);
+        const int gap=5, inner=card_w-32, seg=(inner-2*gap)/3;
+        for(int k=0;k<3;k++) {
+            Rectangle item={(float)(card_x+16+k*(seg+gap)),(float)(card_y+59),(float)seg,31};
+            if(menu_pill(item,MODE_NAMES[k],g_mode==k,10)) g_mode=k;
+        }
+        DrawText("DIFFICULTY",card_x+16,card_y+103,11,LIGHTGRAY);
+        const char* diffs[3]={"ROOKIE","VETERAN","NEURAL ACE"};
+        for(int k=0;k<3;k++) {
+            Rectangle item={(float)(card_x+16+k*(seg+gap)),(float)(card_y+119),(float)seg,31};
+            if(menu_pill(item,diffs[k],g_diff==k,11)) g_diff=k;
+        }
+        DrawText("MATCHUP",card_x+16,card_y+163,11,LIGHTGRAY);
+        int half=(inner-gap)/2;
+        if(menu_pill((Rectangle){(float)(card_x+16),(float)(card_y+179),(float)half,31},
+                     "BRAIN VS BRAIN",!g_spec_red_script,10)) g_spec_red_script=0;
+        if(menu_pill((Rectangle){(float)(card_x+16+half+gap),(float)(card_y+179),(float)half,31},
+                     "BRAIN VS SCRIPTED",g_spec_red_script,9)) g_spec_red_script=1;
+        DrawText(TextFormat("%s  /  %s",MODE_NAMES[g_mode],DIFF_NAMES[g_diff]),
+                 card_x+16,card_y+226,11,(Color){193,210,219,255});
+        DrawText(g_spec_red_script?"MATCHUP: BRAIN VS SCRIPTED":"MATCHUP: BRAIN VS BRAIN",
+                 card_x+16,card_y+244,10,(Color){158,184,197,255});
     } else if (g_menu_page == 1) {
-        DrawText("MODE", x, y - 4, 16, LIGHTGRAY);
-        for (int k = 0; k < 3; k++) if (button((Rectangle){ x, y + 18 + k * 62, 420, 56 }, MODE_NAMES[k], MODE_DESC[k], g_mode == k)) g_mode = k;
-        DrawText("DIFFICULTY", x, y + 208, 16, LIGHTGRAY);
-        for (int k = 0; k < 3; k++) if (button((Rectangle){ x, y + 230 + k * 62, 420, 56 }, DIFF_NAMES[k], DIFF_DESC[k], g_diff == k)) g_diff = k;
-        if (button((Rectangle){ x, y + 430, 205, 50 }, "LAUNCH", NULL, 0)) viewer_reset_match(g_mode, g_diff, 0, ST_COUNTDOWN);
-        if (button((Rectangle){ x + 215, y + 430, 205, 50 }, "BACK", NULL, 0)) g_menu_page = 0;
+        float pill = (span - 16) / 3.0f;
+        DrawText("MODE", x, y, 14, LIGHTGRAY);
+        for (int k = 0; k < 3; k++)
+            if (menu_pill((Rectangle){ x + k * (pill + 8), (float)y + 23, pill, 34 }, MODE_NAMES[k], g_mode == k, 12)) g_mode = k;
+        DrawText(MODE_DESC[g_mode], x, y + 66, 14, LIGHTGRAY);
+        DrawText("DIFFICULTY", x, y + 104, 14, LIGHTGRAY);
+        for (int k = 0; k < 3; k++)
+            if (menu_pill((Rectangle){ x + k * (pill + 8), (float)y + 127, pill, 34 }, k == DIFF_ACE ? "NEURAL ACE" : DIFF_NAMES[k], g_diff == k, 12)) g_diff = k;
+        DrawText(DIFF_DESC[g_diff], x, y + 170, 14, LIGHTGRAY);
+        if (menu_action((Rectangle){ (float)x, (float)y + 212, 142, 46 }, "LAUNCH", 1, NULL)) viewer_reset_match(g_mode, g_diff, 0, ST_COUNTDOWN);
+        if (menu_action((Rectangle){ (float)x + 155, (float)y + 212, 105, 46 }, "BACK", 0, NULL)) g_menu_page = 0;
     } else {
         char b[64];
         snprintf(b, sizeof b, "MOUSE SENSITIVITY  %.2f", g_sens);
-        if (button((Rectangle){ x, y, 420, 46 }, b, NULL, 0)) g_sens = g_sens >= 2.0f ? 0.4f : g_sens + 0.2f;
-        if (button((Rectangle){ x, y + 54, 420, 46 }, g_invert ? "INVERT Y  ON" : "INVERT Y  OFF", NULL, 0)) g_invert ^= 1;
+        if (button((Rectangle){ (float)x, (float)y, 420, 46 }, b, NULL, 0)) g_sens = g_sens >= 2.0f ? 0.4f : g_sens + 0.2f;
+        if (button((Rectangle){ (float)x, (float)(y + 54), 420, 46 }, g_invert ? "INVERT Y  ON" : "INVERT Y  OFF", NULL, 0)) g_invert ^= 1;
         snprintf(b, sizeof b, "FIELD OF VIEW  %.0f", g_fov);
-        if (button((Rectangle){ x, y + 108, 420, 46 }, b, NULL, 0)) g_fov = g_fov >= 80 ? 50 : g_fov + 5;
-        if (button((Rectangle){ x, y + 162, 420, 46 }, g_tele ? "AI TELEMETRY  SHOWN" : "AI TELEMETRY  HIDDEN", NULL, 0)) g_tele ^= 1;
+        if (button((Rectangle){ (float)x, (float)(y + 108), 420, 46 }, b, NULL, 0)) g_fov = g_fov >= 80 ? 50 : g_fov + 5;
+        if (button((Rectangle){ (float)x, (float)(y + 162), 420, 46 }, g_tele ? "AI TELEMETRY  SHOWN" : "AI TELEMETRY  HIDDEN", NULL, 0)) { g_tele ^= 1; g_tele_user_override = 1; }
         snprintf(b, sizeof b, "LIGHTING  %s", PRESETS[preset_i].name);
-        if (button((Rectangle){ x, y + 216, 420, 46 }, b, NULL, 0)) preset_i = (preset_i + 1) % 3;
-        if (button((Rectangle){ x, y + 270, 205, 46 }, bloom_on ? "BLOOM  ON" : "BLOOM  OFF", NULL, 0)) bloom_on ^= 1;
+        if (button((Rectangle){ (float)x, (float)(y + 216), 420, 46 }, b, NULL, 0)) preset_i = (preset_i + 1) % 3;
+        if (button((Rectangle){ (float)x, (float)(y + 270), 205, 46 }, bloom_on ? "BLOOM  ON" : "BLOOM  OFF", NULL, 0)) bloom_on ^= 1;
         snprintf(b, sizeof b, "MASTER %d%%", (int)(g_vol_master * 100 + 0.5f));
-        if (button((Rectangle){ x + 215, y + 270, 100, 46 }, b, NULL, 0)) g_vol_master = g_vol_master >= 0.99f ? 0.0f : g_vol_master + 0.1f;
+        if (button((Rectangle){ (float)(x + 215), (float)(y + 270), 100, 46 }, b, NULL, 0)) g_vol_master = g_vol_master >= 0.99f ? 0.0f : g_vol_master + 0.1f;
         snprintf(b, sizeof b, "SFX %d%%", (int)(g_vol_sfx * 100 + 0.5f));
-        if (button((Rectangle){ x + 320, y + 270, 100, 46 }, b, NULL, 0)) g_vol_sfx = g_vol_sfx >= 0.99f ? 0.0f : g_vol_sfx + 0.1f;
-        DrawText("FLIGHT: mouse = aim circle | W/S pitch  A/D roll  Q/E rudder (override)\n"
-                 "Shift / Ctrl / wheel throttle (>100% afterburner) | C free look | hold RMB padlock\n"
-                 "LMB fire | 1-5 AIM-120 / AIM-9X / HARM / BOMB / GUN | F next target | X flares\n"
-                 "B speedbrake | G gear | T enemy brain panel | F9 debug vectors | Esc pause\n"
-                 "SPECTATE: Tab Blue / Red / orbit camera", x, y + 336, 14, LIGHTGRAY);
-        if (button((Rectangle){ x, y + 430, 205, 50 }, "BACK", NULL, 0)) g_menu_page = 0;
+        if (button((Rectangle){ (float)(x + 320), (float)(y + 270), 100, 46 }, b, NULL, 0)) g_vol_sfx = g_vol_sfx >= 0.99f ? 0.0f : g_vol_sfx + 0.1f;
+        if (menu_pill((Rectangle){ (float)x + 130, (float)y + 434, 144, 30 }, g_radio_enabled ? "TACTICAL RADIO ON" : "TACTICAL RADIO OFF", g_radio_enabled, 12)) g_radio_enabled ^= 1;
+        controls_reference(x, y + 329, 13);
+        if (menu_action((Rectangle){ (float)x, (float)y + 426, 118, 46 }, "BACK", 0, NULL)) g_menu_page = 0;
     }
 }
 
@@ -559,27 +893,39 @@ static void pause_screen(void) {
     DrawRectangle(0, 0, W, H, (Color){ 0, 0, 0, 150 });
     DrawText("PAUSED", W / 2 - MeasureText("PAUSED", 48) / 2, H / 2 - 190, 48, RAYWHITE);
     int x = W / 2 - 160, y = H / 2 - 120;
-    if (button((Rectangle){ x, y, 320, 48 }, "RESUME", NULL, 0)) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) DisableCursor(); }
-    if (button((Rectangle){ x, y + 58, 320, 48 }, "RESTART DUEL", NULL, 0)) { seed--; viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN); }
-    if (button((Rectangle){ x, y + 116, 320, 48 }, "SWITCH TO SPECTATE", NULL, 0)) viewer_reset_match(g_mode, g_diff, 1, ST_COUNTDOWN);
-    if (button((Rectangle){ x, y + 174, 320, 48 }, "MAIN MENU", NULL, 0)) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
-    if (button((Rectangle){ x, y + 232, 320, 48 }, "QUIT", NULL, 0)) g_quit = 1;
+    if (W >= 1100) controls_reference(x + 347, y + 12, 15);
+    else controls_reference(x - 50, y + 282, 12);
+    if (button((Rectangle){ (float)x, (float)y, 320, 48 }, "RESUME", NULL, 0)) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) DisableCursor(); }
+    if (button((Rectangle){ (float)x, (float)(y + 58), 320, 48 }, "RESTART DUEL", NULL, 0)) { seed--; viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN); }
+    if (button((Rectangle){ (float)x, (float)(y + 116), 320, 48 }, "SWITCH TO SPECTATE", NULL, 0)) viewer_reset_match(g_mode, g_diff, 1, ST_COUNTDOWN);
+    if (button((Rectangle){ (float)x, (float)(y + 174), 320, 48 }, "MAIN MENU", NULL, 0)) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
+    if (button((Rectangle){ (float)x, (float)(y + 232), 320, 48 }, "QUIT", NULL, 0)) g_quit = 1;
 }
 
 static void debrief_screen(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
-    DrawRectangle(0, 0, W, H, (Color){ 0, 0, 0, 120 });
+    DrawRectangleGradientH(0, 0, W * 2 / 3, H, (Color){ 3, 9, 15, 224 }, (Color){ 3, 9, 15, 0 });
     Color c = !strcmp(g_result, "VICTORY") || !strcmp(g_result, "BLUE WINS") ? HY : (!strcmp(g_result, "DRAW") ? RAYWHITE : HR);
-    DrawText(g_result, W / 2 - MeasureText(g_result, 72) / 2, H / 2 - 210, 72, c);
-    int x = W / 2 - 220, y = H / 2 - 110;
-    DrawRectangle(x, y, 440, 190, (Color){ 6, 12, 18, 200 });
-    #define DL(...) do { DrawText(TextFormat(__VA_ARGS__), x + 20, y, 20, RAYWHITE); y += 30; } while (0)
-    y += 14;
-    DL("%s  |  %s", MODE_NAMES[g_mode], g_spectate ? "SPECTATE" : DIFF_NAMES[g_diff]);
-    DL("match time      %d:%02d", (int)g_end_t / 60, (int)g_end_t % 60);
-    DL("outcome         %s", g_cause[0] ? g_cause : "-");
-    if (!g_spectate) { DL("shots / hits    %d / %d", g_shots, g_hits); DL("peak G pulled   %.1f", g_peak_g); }
-    #undef DL
-    if (button((Rectangle){ W / 2 - 220, H / 2 + 100, 210, 50 }, "REMATCH  [R]", NULL, 0) || IsKeyPressed(KEY_R)) viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN);
-    if (button((Rectangle){ W / 2 + 10, H / 2 + 100, 210, 50 }, "MAIN MENU  [M]", NULL, 0) || IsKeyPressed(KEY_M)) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
+    int x=W/24,y=H/2-170,w=400,h=g_spectate?266:306;
+    glass_card((Rectangle){(float)x,(float)y,(float)w,(float)h}, 199);
+    Color accent=!strcmp(g_result,"VICTORY")||!strcmp(g_result,"BLUE WINS")?(Color){70,213,236,255}:!strcmp(g_result,"DRAW")?HY:HR;
+    DrawRectangle(x,y,w,3,accent);
+    DrawText(g_result,x+18,y+15,40,c);
+    DrawText(TextFormat("%s  /  %s",MODE_NAMES[g_mode],g_spectate?"SPECTATE":DIFF_NAMES[g_diff]),x+18,y+62,13,LIGHTGRAY);
+    int row_y=y+94, label_x=x+18;
+    #define DROW(label,value) do { const char* value_text=(value); DrawText(label,label_x,row_y,13,(Color){153,174,187,255}); g_mono=1; int value_width=MeasureText(value_text,15); DrawText(value_text,x+w-18-value_width,row_y,15,RAYWHITE); g_mono=0; DrawLine(x+16,row_y+24,x+w-16,row_y+24,(Color){150,185,201,46}); row_y+=34; } while(0)
+    DROW("MATCH TIME",TextFormat("%d:%02d",(int)g_end_t/60,(int)g_end_t%60));
+    DROW("OUTCOME",g_cause[0]?g_cause:"-");
+    if(!g_spectate) {
+        DROW("SHOTS / HITS",TextFormat("%d / %d",g_shots,g_hits));
+        DROW("PEAK G",TextFormat("%.1f",g_peak_g));
+        DROW("CLOSEST MERGE",isfinite(g_closest_merge)?TextFormat("%.0f M",g_closest_merge):"-");
+    }
+    #undef DROW
+    int button_y=y+h+18;
+    if (menu_action((Rectangle){ (float)x, (float)button_y, 185, 46 }, "REMATCH  [R]", 1, NULL) || IsKeyPressed(KEY_R)) {
+        viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN);
+    } else if (menu_action((Rectangle){ (float)x + 195, (float)button_y, 205, 46 }, "MAIN MENU  [M]", 0, NULL) || IsKeyPressed(KEY_M)) {
+        viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
+    }
 }

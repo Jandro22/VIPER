@@ -25,9 +25,11 @@
  * telemetry, and a 1 px dark drop shadow under everything so labels stay legible over cloud, snow and bright sky.
  * Every DrawText / MeasureText in the viewer goes through these. */
 static Font g_font, g_monof; static int g_font_ok, g_mono_ok, g_mono;
-static Font ui_load(const char* const* names, int* ok) {
+static Font ui_load(const char* const* names, int* ok, int mono) {
+    int mono_codes[95], mono_count = 0;
+    if (mono) for (int cp = 32; cp <= 126; cp++) if (cp != '|') mono_codes[mono_count++] = cp;
     for (int k = 0; names[k]; k++) if (FileExists(names[k])) {
-        Font f = LoadFontEx(names[k], 48, NULL, 0);
+        Font f = LoadFontEx(names[k], 48, mono ? mono_codes : NULL, mono ? mono_count : 0);
         if (f.texture.id) { GenTextureMipmaps(&f.texture); SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR); *ok = 1; return f; }
     }
     *ok = 0; return GetFontDefault();
@@ -35,7 +37,7 @@ static Font ui_load(const char* const* names, int* ok) {
 static void ui_init(void) {
     static const char* ui[] = { "assets/fonts/ui.ttf", "C:/Windows/Fonts/bahnschrift.ttf", "C:/Windows/Fonts/segoeui.ttf", NULL };
     static const char* mono[] = { "assets/fonts/mono.ttf", "C:/Windows/Fonts/consola.ttf", NULL };
-    g_font = ui_load(ui, &g_font_ok); g_monof = ui_load(mono, &g_mono_ok);
+    g_font = ui_load(ui, &g_font_ok, 0); g_monof = ui_load(mono, &g_mono_ok, 1);
 }
 static Font ui_font(void) { return g_mono && g_mono_ok ? g_monof : g_font; }
 static void ui_text(const char* t, int x, int y, int size, Color c) {
@@ -53,6 +55,8 @@ static int ui_measure(const char* t, int size) {
 #include "viper_sim.h"
 #include "viper_fpec.h"
 #include "viper_dlz_lut.h"
+static void viewer_seeker_audio(int state);
+static void fx_record_hit(Vec3 position, int strong);
 
 #define PI_F 3.14159265f
 #if defined(_WIN32)
@@ -64,44 +68,77 @@ static const char* TERRAIN_VS =
     "#version 330\n"
     "in vec3 vertexPosition;\n"
     "in vec3 vertexNormal;\n"
-    "uniform mat4 mvp;\n"
+    "uniform mat4 mvp; uniform float uWaterLevel; uniform int uWaterPass;\n"
     ""
     "out vec3 worldPos;\n"
-    "out vec3 worldNormal;\n"
-    "void main(){ worldPos=vertexPosition;"
-    " worldNormal=normalize(vertexNormal); gl_Position=mvp*vec4(vertexPosition,1.0); }\n";
+    "out vec3 worldNormal; out float groundHeight;\n"
+    "void main(){ worldPos=vertexPosition; groundHeight=vertexPosition.y;"
+    " if(uWaterPass!=0) worldPos.y=uWaterLevel;"
+    " worldNormal=normalize(vertexNormal); gl_Position=mvp*vec4(worldPos,1.0); }\n";
 
 static const char* TERRAIN_FS =
     "#version 330\n"
-    "in vec3 worldPos; in vec3 worldNormal;\n"
+    "in vec3 worldPos; in vec3 worldNormal; in float groundHeight;\n"
     "uniform vec3 uCameraPos; uniform vec3 uSunDir; uniform vec3 uFogColor;\n"
-    "uniform float uSnowLine; uniform int uContours;\n"
+    "uniform vec3 uTerrainSunColor, uTerrainSky; uniform sampler2D texture0; uniform vec2 uGridOrigin;\n"
+    "uniform float uSnowLine, uWaterLevel, uTerrainTime; uniform int uContours, uWaterPass;\n"
     "out vec4 finalColor;\n"
     "float hash21(vec2 p){ vec3 q=fract(vec3(p.xyx)*0.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }\n"
     "float valueNoise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);"
     " return mix(mix(hash21(i),hash21(i+vec2(1,0)),f.x),mix(hash21(i+vec2(0,1)),hash21(i+vec2(1,1)),f.x),f.y); }\n"
+    "float ground(vec2 p){return texture(texture0,((p-uGridOrigin)*vec2(1.,-1.)/200.+.5)/255.).r;}\n"
+    "float sunlight(vec3 p,vec3 L){"
+    " float s=1.; float d=490.;"
+    " for(int i=0;i<6;i++){float over=ground(p.xz+L.xz*d)-(p.y+L.y*d);"
+    " s=min(s,1.-smoothstep(10.,34.+d*.008,over)); d*=1.77;} return s;}\n"
+    "float ripple(float phase){return sin(phase)*(1.-smoothstep(.35,1.55,fwidth(phase)));}\n"
     "void main(){\n"
     " vec3 N=normalize(worldNormal); float h=worldPos.y;\n"
-    " vec3 valley=vec3(0.25,0.43,0.18), pine=vec3(0.075,0.19,0.12), slate=vec3(0.32,0.35,0.39), snow=vec3(0.92,0.95,0.98);\n"
+    " vec3 L=normalize(uSunDir), V=normalize(uCameraPos-worldPos); float d=distance(worldPos,uCameraPos);\n"
+    " float air=1.-exp(-d*(.0000024+.000022*exp(-max(h,0.)/800.)));\n"
+    " vec3 lit;\n"
+    " float outAlpha=1.;"
+    " if(uWaterPass!=0){float depth=uWaterLevel-ground(worldPos.xz);"
+    " vec2 p=worldPos.xz; float t=uTerrainTime;"
+    " float w0=dot(p,vec2(.15,.11))+t*1.4, w1=p.y*.51-t*2., w2=dot(p,vec2(-.07,.21))-t*1.7+1.571;"
+    " float w3=dot(p,vec2(.47,-.31))+t*2.3, w4=dot(p,vec2(-.36,-.52))-t*1.9;"
+    " float w5=dot(p,vec2(.79,.66))+t*3.1, w6=dot(p,vec2(-.62,.81))-t*2.8;"
+    " vec3 n=normalize(vec3(.078*ripple(w0)+.034*ripple(w1)+.021*ripple(w3)+.008*ripple(w5),1.,.094*ripple(w2)+.031*ripple(w4)+.014*ripple(w6)));"
+    " float fr=.035+.88*pow(1.-max(dot(n,V),0.),5.);"
+    " vec3 sky=mix(uFogColor,uTerrainSky,sqrt(max(reflect(-V,n).y,0.)));"
+    " vec3 water=mix(vec3(.018,.075,.081), vec3(.009,.052,.085),smoothstep(0.,80.,depth));"
+    " float highlight=pow(max(dot(reflect(-L,n),V),0.),360.)*sunlight(worldPos,L);"
+    " float sparkle=pow(max(dot(reflect(-L,normalize(n+vec3(.025,0.,-.02))),V),0.),1100.)*sunlight(worldPos,L);"
+    " float foam=(1.-smoothstep(0.,15.,depth))*smoothstep(.48,.82,valueNoise(p*.037+t*.16));"
+    " lit=mix(water,sky,fr)+uTerrainSunColor*(highlight*.38+sparkle*1.25)+vec3(.004,.007,.009)*foam;"
+    " outAlpha=.94*smoothstep(-24.,190.,depth);"
+    " }else{\n"
+    " vec3 valley=vec3(0.055,0.16,0.083), pine=vec3(0.035,0.107,0.068), slate=vec3(0.13,0.16,0.20), snow=vec3(0.99,1.05,1.12);\n"
     " vec3 base=mix(valley,pine,smoothstep(250.0,1450.0,h));\n"
-    " float rock=1.0-smoothstep(0.66,0.76,N.y+0.06*valueNoise(worldPos.xz*0.01)); base=mix(base,slate*(0.85+0.3*valueNoise(worldPos.xz*0.07)),rock);\n"
-    " float cap=smoothstep(uSnowLine-70.0,uSnowLine+110.0,h+120.0*valueNoise(worldPos.xz*0.004))*smoothstep(0.45,0.7,N.y); base=mix(base,snow,cap);\n"
+    " float rock=1.0-smoothstep(0.88,0.97,N.y+0.055*valueNoise(worldPos.xz*0.01));"
+    " float band=sin(h*.045+5.*valueNoise(worldPos.xz*.013));"
+    " float strata=pow(1.-abs(band),1.7); float ridgeNoise=valueNoise(worldPos.xz*.055+vec2(h*.002,-h*.0015));"
+    " float ridge=1.-abs(2.*ridgeNoise-1.); float scree=valueNoise(worldPos.xz*.23+vec2(h*.006,-h*.004));"
+    " vec3 rockColor=slate*(.30+.46*strata+.34*ridge)*(.76+.30*scree); base=mix(base,rockColor,rock);\n"
+    " float cap=smoothstep(uSnowLine-36.,uSnowLine+47.,h+105.*valueNoise(worldPos.xz*.006))*smoothstep(.50,.76,N.y); base=mix(base,snow,cap);\n"
     " float grain=valueNoise(worldPos.xz*0.035)*0.6+valueNoise(worldPos.xz*0.31)*0.4; base*=0.86+0.28*grain;\n"
     " vec2 mp=worldPos.xz*0.11; float s0=valueNoise(mp), sx=valueNoise(mp+vec2(0.35,0.0)), sz=valueNoise(mp+vec2(0.0,0.35));\n"
     " vec2 mq=worldPos.xz*0.9; float t0=valueNoise(mq), tx=valueNoise(mq+vec2(0.35,0.0)), tz=valueNoise(mq+vec2(0.0,0.35));\n"
-    " vec3 Nm=normalize(N+vec3(s0-sx,0.0,s0-sz)*(0.35+1.6*rock)+vec3(t0-tx,0.0,t0-tz)*0.25);\n"
-    " float diffuse=max(dot(Nm,normalize(uSunDir)),0.0);\n"
-    " vec3 skyAmbient=vec3(0.19,0.27,0.39), warmAmbient=vec3(0.43,0.36,0.25);\n"
-    " vec3 hemi=mix(skyAmbient,warmAmbient,smoothstep(-0.25,0.9,N.y));\n"
-    " vec3 lit=base*(hemi+vec3(0.78,0.70,0.58)*diffuse);\n"
+    " vec3 Nm=normalize(N+vec3(s0-sx,0.0,s0-sz)*(.25+1.8*rock)+vec3(t0-tx,0.0,t0-tz)*(.30+.45*rock)+vec3(N.x,-.45,N.z)*band*rock*.28);\n"
+    " float diffuse=max(dot(Nm,L),0.)*sunlight(worldPos,L);\n"
+    " vec2 p=worldPos.xz; float basin=(ground(p+vec2(800.,0.))+ground(p-vec2(800.,0.))+ground(p+vec2(0.,800.))+ground(p-vec2(0.,800.)))*.25-h;"
+    " float ao=(1.-.48*smoothstep(15.,220.,basin))*(1.-.16*rock*(1.-strata));"
+    " vec3 hemi=mix(vec3(.11,.18,.31),vec3(.22,.31,.41),max(N.y,0.));"
+    " float shoreHeight=groundHeight-uWaterLevel; float wet=(uWaterLevel>0.)?1.-smoothstep(0.,110.,shoreHeight):0.;"
+    " float wetNoise=.92+.08*valueNoise(worldPos.xz*.023); base=mix(base,base*vec3(.46,.58,.62),wet*.76*wetNoise);"
+    " lit=base*(hemi*ao+uTerrainSunColor*(1.7*diffuse));\n"
     " if(uContours!=0){ float h250=h/250.0, h1000=h/1000.0;"
     " float w=max(fwidth(h250)*1.3,0.006), minorD=abs(fract(h250+0.5)-0.5);"
     " float minorLine=1.0-smoothstep(0.0,w,minorD);"
     " float majorD=abs(fract(h1000+0.5)-0.5), majorLine=1.0-smoothstep(0.0,max(fwidth(h1000)*1.5,0.006),majorD);"
     " lit=mix(lit,vec3(0.12,0.16,0.15),minorLine*0.28); lit=mix(lit,vec3(0.08,0.12,0.12),majorLine*0.64); }\n"
-    " float d=distance(worldPos,uCameraPos); float dens=0.000022*exp(-max(h,0.0)/2600.0); float fog=1.0-exp(-d*dens);\n"
-    " vec3 V=normalize(worldPos-uCameraPos); vec3 fogc=uFogColor+vec3(0.25,0.18,0.08)*pow(max(dot(V,normalize(uSunDir)),0.0),6.0);\n"
-    " finalColor=vec4(min(mix(lit,fogc,clamp(fog,0.0,0.97)),vec3(0.95)),1.0);\n"
+    " } vec3 fogc=uFogColor+uTerrainSunColor*.10*pow(max(dot(-V,L),0.),6.);\n"
+    " finalColor=vec4(mix(lit,fogc,air),outAlpha);\n"
     "}\n";
 
 static const char* UNIT_VS =
@@ -127,10 +164,12 @@ static Shader terrain_shader, unit_shader, blast_shader;
 static int blast_age_loc = -1;
 static Material terrain_material;
 static Mesh terrain_mesh;
+static Texture2D terrain_height_tex;
+static int terrain_grid_loc, terrain_water_loc, terrain_water_pass_loc, terrain_time_loc, terrain_light_loc, terrain_sky_loc, terrain_dirty = 1;
 static int terrain_camera_loc=-1, terrain_sun_loc=-1, terrain_fog_loc=-1, terrain_snow_loc=-1, terrain_contour_loc=-1;
 static int unit_camera_loc=-1, unit_sun_loc=-1;
 static int topo_lines;
-static const int TERRAIN_CELLS=128, TERRAIN_STRIDE=129, TERRAIN_VERTS=129*129;
+static const int TERRAIN_CELLS=254, TERRAIN_STRIDE=255, TERRAIN_VERTS=255*255;
 static const char* SCEN_NAMES[6] = { "traffic", "bvr", "wvr", "sead", "cas", "mixed" };
 static const char* REF_NAMES[VIPER_N_REF] = { "OWN_VEL", "TARGET_LOS", "LEAD", "CCIP", "ILS", "NOTCH_L", "NOTCH_R", "PUMP", "WAYPOINT", "CRANK_L", "CRANK_R" };
 static const char* SPD_NAMES[VIPER_N_SPEED] = { "VREF", "340", "440", "540", "640 MIL", "MAX AB" };
@@ -150,6 +189,7 @@ static ViperNN* nn;
 static int32_t last_act[VIPER_ACT_BRANCHES];
 static int use_nn = 1, red_nn = 0, scen_idx = 1, level = 2;
 static Vector3 g_sun = { -0.38f, 0.42f, -0.78f };
+static Vector3 g_terrain_sun_color, g_terrain_sky;
 static float g_fog[3] = { 0.55f, 0.72f, 0.86f };
 static int fx_active, g_weapon_sel = VWPN_IR;
 static Vec3 g_mrender[VIPER_MAX_MISSILES]; static int g_mrender_on;   /* display-rate missile positions */
@@ -253,7 +293,10 @@ static Color mix_color(Color a, Color b, float t) {
                     (unsigned char)(a.b + (b.b - a.b) * t), 255 };
 }
 
+#include "viper_airframe.h"
+
 static void renderer_init(void) {
+    airframe_load();
     terrain_shader=LoadShaderFromMemory(TERRAIN_VS,TERRAIN_FS);
     unit_shader=LoadShaderFromMemory(UNIT_VS,UNIT_FS);
     blast_shader=LoadShaderFromMemory(BLAST_VS,BLAST_FS);
@@ -269,6 +312,12 @@ static void renderer_init(void) {
     terrain_fog_loc=GetShaderLocation(terrain_shader,"uFogColor");
     terrain_snow_loc=GetShaderLocation(terrain_shader,"uSnowLine");
     terrain_contour_loc=GetShaderLocation(terrain_shader,"uContours");
+    terrain_grid_loc=GetShaderLocation(terrain_shader,"uGridOrigin");
+    terrain_water_loc=GetShaderLocation(terrain_shader,"uWaterLevel");
+    terrain_water_pass_loc=GetShaderLocation(terrain_shader,"uWaterPass");
+    terrain_time_loc=GetShaderLocation(terrain_shader,"uTerrainTime");
+    terrain_light_loc=GetShaderLocation(terrain_shader,"uTerrainSunColor");
+    terrain_sky_loc=GetShaderLocation(terrain_shader,"uTerrainSky");
     unit_camera_loc=GetShaderLocation(unit_shader,"uCameraPos"); unit_sun_loc=GetShaderLocation(unit_shader,"uSunDir");
 
     terrain_mesh.vertexCount=TERRAIN_VERTS; terrain_mesh.triangleCount=TERRAIN_CELLS*TERRAIN_CELLS*2;
@@ -283,10 +332,15 @@ static void renderer_init(void) {
         terrain_mesh.indices[q++]=c; terrain_mesh.indices[q++]=d; terrain_mesh.indices[q++]=b;
     }
     UploadMesh(&terrain_mesh,true);
-
+    static float empty[129][129];
+    terrain_height_tex=LoadTextureFromImage((Image){empty,TERRAIN_STRIDE,TERRAIN_STRIDE,1,PIXELFORMAT_UNCOMPRESSED_R32});
+    SetTextureFilter(terrain_height_tex,TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(terrain_height_tex,TEXTURE_WRAP_CLAMP);
+    terrain_material.maps[MATERIAL_MAP_DIFFUSE].texture=terrain_height_tex;
 }
 
 static void renderer_unload(void) {
+    airframe_unload();
     UnloadMesh(terrain_mesh); UnloadMaterial(terrain_material);
     /* UnloadMaterial releases terrain_shader in this raylib build. */
     if (IsShaderValid(unit_shader)) UnloadShader(unit_shader);
@@ -296,37 +350,6 @@ static void renderer_unload(void) {
 static Vector3 viewer_sun_dir(void) {
     Vector3 s=g_sun; float n=sqrtf(s.x*s.x+s.y*s.y+s.z*s.z)+1.0e-8f;
     return (Vector3){s.x/n,s.y/n,s.z/n};
-}
-
-/* low-poly F-16 in body coordinates (m); s = visual scale */
-static void draw_jet(const Pose* p, Color col, float s, float ab, float power) {
-    #define B(x, y, z) body2r(p, x, y, z, s)
-    Vector3 nose = B(8.0f, 0, 0.2f), tail = B(-7.0f, 0, 0), top = B(1.0f, 0, -1.3f), bot = B(1.0f, 0, 1.0f), lf = B(1.0f, -0.9f, 0), rt = B(1.0f, 0.9f, 0);
-    Vector3 top2 = B(-4.0f, 0, -0.9f), bot2 = B(-4.0f, 0, 0.7f), lf2 = B(-4.0f, -0.7f, 0), rt2 = B(-4.0f, 0.7f, 0);
-    tri(nose, top, rt, col); tri(nose, rt, bot, shade(col, 0.8f)); tri(nose, bot, lf, shade(col, 0.7f)); tri(nose, lf, top, shade(col, 0.9f));
-    tri(top, top2, rt2, shade(col, 1.1f)); tri(top, rt2, rt, col); tri(rt, rt2, bot2, shade(col, 0.8f)); tri(rt, bot2, bot, shade(col, 0.75f));
-    tri(bot, bot2, lf2, shade(col, 0.7f)); tri(bot, lf2, lf, shade(col, 0.7f)); tri(lf, lf2, top2, shade(col, 0.9f)); tri(lf, top2, top, col);
-    tri(top2, tail, rt2, shade(col, 1.0f)); tri(rt2, tail, bot2, shade(col, 0.8f)); tri(bot2, tail, lf2, shade(col, 0.7f)); tri(lf2, tail, top2, shade(col, 0.9f));
-    /* Raised canopy and chin intake give the fuselage a readable profile. */
-    Color glass = { 28, 40, 58, 255 };
-    tri(B(4.0f,0,-0.65f), B(0.2f,-0.55f,-1.05f), B(0.5f,0,-1.8f), glass);
-    tri(B(4.0f,0,-0.65f), B(0.5f,0,-1.8f), B(0.2f,0.55f,-1.05f), shade(glass,0.8f));
-    tri(B(2.5f,-0.6f,0.8f), B(2.5f,0.6f,0.8f), B(-1.5f,0,1.7f), (Color){38,43,49,255});
-    Color wing = shade(col, 0.85f);
-    for (int sd = -1; sd <= 1; sd += 2) {                                     /* swept delta wings + stabilators */
-        Vector3 w0 = B(2.5f, 0.8f * sd, 0.15f), w1 = B(-4.5f, 0.8f * sd, 0.15f), w2 = B(-4.5f, 4.6f * sd, 0.15f), w3 = B(0.0f, 0.8f * sd, 0.15f);
-        tri(w3, w1, w2, wing); tri(w2, w1, w3, shade(wing, 0.7f)); (void)w0;
-        Vector3 s0 = B(-5.0f, 0.8f * sd, 0.2f), s1 = B(-7.2f, 0.8f * sd, 0.2f), s2 = B(-7.6f, 2.8f * sd, 0.2f);
-        tri(s0, s1, s2, wing); tri(s2, s1, s0, shade(wing, 0.7f));
-    }
-    Vector3 f0 = B(-2.5f, 0, -0.9f), f1 = B(-7.0f, 0, -0.9f), f2 = B(-7.2f, 0, -3.6f);                     /* vertical fin */
-    tri(f0, f1, f2, shade(col, 1.15f)); tri(f2, f1, f0, shade(col, 0.8f));
-    if (power > 0.05f && !fx_active) {                                                                                    /* afterburner / exhaust cone */
-        float len = (ab > 0.3f) ? 4.0f + 6.0f * ab : 2.0f * power; Color fc = (ab > 0.3f) ? (Color){ 255, 150, 40, 230 } : (Color){ 120, 160, 255, 160 };
-        Vector3 e0 = B(-7.0f, 0, 0), e1 = B(-7.0f - len, 0, 0), a1 = B(-7.0f, 0.5f, 0), a2 = B(-7.0f, -0.5f, 0), a3 = B(-7.0f, 0, 0.5f), a4 = B(-7.0f, 0, -0.5f);
-        tri(a1, e1, a3, fc); tri(a3, e1, a2, fc); tri(a2, e1, a4, fc); tri(a4, e1, a1, fc); (void)e0;
-    }
-    #undef B
 }
 
 static void draw_trail(const Trail* t, Color c) {
@@ -388,25 +411,30 @@ static void draw_sam_site(Vector3 p, Color color, float scale, float phase) {
 }
 
 static void draw_terrain(Vec3 focus, Vector3 camera) {
-    const float cell=400.0f, radius=0.5f*TERRAIN_CELLS*cell;
+    const float cell=200.0f;
     float gx=floorf(focus.x/cell)*cell-(TERRAIN_CELLS/2)*cell;
     float gy=floorf(focus.y/cell)*cell-(TERRAIN_CELLS/2)*cell;
-    static float hgt[129][129]; float top=-1.0e30f;
-    for(int i=0;i<=TERRAIN_CELLS;i++) for(int j=0;j<=TERRAIN_CELLS;j++) {
-        float h=viper_ground_height(&env.world,gx+i*cell,gy+j*cell); hgt[i][j]=h; if(h>top) top=h;
-        int v=(i*TERRAIN_STRIDE+j)*3;
-        terrain_mesh.vertices[v+0]=gy+j*cell; terrain_mesh.vertices[v+1]=h; terrain_mesh.vertices[v+2]=-(gx+i*cell);
+    static float hgt[255][255], top, cached_gx, cached_gy;
+    if (terrain_dirty || gx != cached_gx || gy != cached_gy) {
+        top=-1.0e30f;
+        for(int i=0;i<=TERRAIN_CELLS;i++) for(int j=0;j<=TERRAIN_CELLS;j++) {
+            float h=viper_ground_height(&env.world,gx+i*cell,gy+j*cell); hgt[i][j]=h; if(h>top) top=h;
+            int v=(i*TERRAIN_STRIDE+j)*3;
+            terrain_mesh.vertices[v+0]=gy+j*cell; terrain_mesh.vertices[v+1]=h; terrain_mesh.vertices[v+2]=-(gx+i*cell);
+        }
+        for(int i=0;i<=TERRAIN_CELLS;i++) for(int j=0;j<=TERRAIN_CELLS;j++) {
+            int il=i>0?i-1:i, ir=i<TERRAIN_CELLS?i+1:i, jl=j>0?j-1:j, jr=j<TERRAIN_CELLS?j+1:j;
+            float dh_dn=(hgt[ir][j]-hgt[il][j])/(float)(ir-il?ir-il:1)/cell;
+            float dh_de=(hgt[i][jr]-hgt[i][jl])/(float)(jr-jl?jr-jl:1)/cell;
+            Vector3 n={-dh_de,1.0f,dh_dn}; float nl=sqrtf(n.x*n.x+n.y*n.y+n.z*n.z)+1.0e-8f;
+            int v=(i*TERRAIN_STRIDE+j)*3;
+            terrain_mesh.normals[v+0]=n.x/nl; terrain_mesh.normals[v+1]=n.y/nl; terrain_mesh.normals[v+2]=n.z/nl;
+        }
+        UpdateMeshBuffer(terrain_mesh,0,terrain_mesh.vertices,TERRAIN_VERTS*3*(int)sizeof(float),0);
+        UpdateMeshBuffer(terrain_mesh,2,terrain_mesh.normals,TERRAIN_VERTS*3*(int)sizeof(float),0);
+        UpdateTexture(terrain_height_tex, hgt);
+        terrain_dirty=0; cached_gx=gx; cached_gy=gy;
     }
-    for(int i=0;i<=TERRAIN_CELLS;i++) for(int j=0;j<=TERRAIN_CELLS;j++) {
-        int il=i>0?i-1:i, ir=i<TERRAIN_CELLS?i+1:i, jl=j>0?j-1:j, jr=j<TERRAIN_CELLS?j+1:j;
-        float dh_dn=(hgt[ir][j]-hgt[il][j])/(float)(ir-il?ir-il:1)/cell;
-        float dh_de=(hgt[i][jr]-hgt[i][jl])/(float)(jr-jl?jr-jl:1)/cell;
-        Vector3 n={-dh_de,1.0f,dh_dn}; float nl=sqrtf(n.x*n.x+n.y*n.y+n.z*n.z)+1.0e-8f;
-        int v=(i*TERRAIN_STRIDE+j)*3;
-        terrain_mesh.normals[v+0]=n.x/nl; terrain_mesh.normals[v+1]=n.y/nl; terrain_mesh.normals[v+2]=n.z/nl;
-    }
-    UpdateMeshBuffer(terrain_mesh,0,terrain_mesh.vertices,TERRAIN_VERTS*3*(int)sizeof(float),0);
-    UpdateMeshBuffer(terrain_mesh,2,terrain_mesh.normals,TERRAIN_VERTS*3*(int)sizeof(float),0);
     Vector3 sun=viewer_sun_dir(); float cam[3]={camera.x,camera.y,camera.z}, sunv[3]={sun.x,sun.y,sun.z};
     float fog[3]={g_fog[0],g_fog[1],g_fog[2]}, snowline=fmaxf(1650.0f,top-240.0f); int contours=topo_lines;
     SetShaderValue(terrain_shader,terrain_camera_loc,cam,SHADER_UNIFORM_VEC3);
@@ -414,8 +442,30 @@ static void draw_terrain(Vec3 focus, Vector3 camera) {
     SetShaderValue(terrain_shader,terrain_fog_loc,fog,SHADER_UNIFORM_VEC3);
     SetShaderValue(terrain_shader,terrain_snow_loc,&snowline,SHADER_UNIFORM_FLOAT);
     SetShaderValue(terrain_shader,terrain_contour_loc,&contours,SHADER_UNIFORM_INT);
-    (void)radius;
+    float grid[2]={gy,-gx}, water=0.0f, time=(float)GetTime();
+    float light[3]={g_terrain_sun_color.x,g_terrain_sun_color.y,g_terrain_sun_color.z};
+    float sky[3]={g_terrain_sky.x,g_terrain_sky.y,g_terrain_sky.z};
+    SetShaderValue(terrain_shader,terrain_grid_loc,grid,SHADER_UNIFORM_VEC2);
+    SetShaderValue(terrain_shader,terrain_light_loc,light,SHADER_UNIFORM_VEC3);
+    SetShaderValue(terrain_shader,terrain_sky_loc,sky,SHADER_UNIFORM_VEC3);
+    SetShaderValue(terrain_shader,terrain_time_loc,&time,SHADER_UNIFORM_FLOAT);
+    int water_enabled = env.world.terrain_id > 0 && top > 1000.0f && terrain_water_loc >= 0;
+    water = water_enabled ? 330.0f : 0.0f;
+    int water_pass = 0;
+    SetShaderValue(terrain_shader,terrain_water_loc,&water,SHADER_UNIFORM_FLOAT);
+    SetShaderValue(terrain_shader,terrain_water_pass_loc,&water_pass,SHADER_UNIFORM_INT);
     DrawMesh(terrain_mesh,terrain_material,MatrixIdentity());
+    if (water_enabled) {
+        water_pass = 1;
+        SetShaderValue(terrain_shader,terrain_water_pass_loc,&water_pass,SHADER_UNIFORM_INT);
+        BeginBlendMode(BLEND_ALPHA);
+        DrawMesh(terrain_mesh,terrain_material,MatrixIdentity());
+        EndBlendMode();
+        water_pass = 0;
+        water=0.0f;
+        SetShaderValue(terrain_shader,terrain_water_pass_loc,&water_pass,SHADER_UNIFORM_INT);
+        SetShaderValue(terrain_shader,terrain_water_loc,&water,SHADER_UNIFORM_FLOAT);
+    }
 }
 
 static void draw_runway(void) {
@@ -431,7 +481,23 @@ static void draw_runway(void) {
 
 static void draw_ring(Vector3 c, float r, Color col) { rlPushMatrix(); rlTranslatef(c.x, c.y, c.z); rlRotatef(90, 1, 0, 0); DrawCircle3D((Vector3){ 0, 0, 0 }, r, (Vector3){ 1, 0, 0 }, 90, col); rlPopMatrix(); }
 
-static void draw_world(float f, int overlay, float scale, Vector3 camera) {
+static void draw_mach_vapor(const Pose* pose, float scale, float mach) {
+    if (mach < .96f || mach > 1.04f) return;
+    float strength=1.0f-fabsf(mach-1.0f)/.04f;
+    unsigned char alpha=(unsigned char)(38.0f+42.0f*strength);
+    Color vapor={191,224,235,alpha};
+    const int sides=20;
+    for(int k=0;k<sides;k++) {
+        float a0=2.0f*PI_F*k/sides, a1=2.0f*PI_F*(k+1)/sides;
+        Vector3 near0=body2r(pose,2.2f,1.05f*cosf(a0),1.05f*sinf(a0),scale);
+        Vector3 near1=body2r(pose,2.2f,1.05f*cosf(a1),1.05f*sinf(a1),scale);
+        Vector3 far0=body2r(pose,-3.0f,4.2f*cosf(a0),4.2f*sinf(a0),scale);
+        Vector3 far1=body2r(pose,-3.0f,4.2f*cosf(a1),4.2f*sinf(a1),scale);
+        tri(near0,far0,far1,vapor); tri(near0,far1,near1,vapor);
+    }
+}
+
+static void draw_world(float f, int overlay, float scale, Vector3 camera, int hidden_jet) {
     scale = 1.0f; /* ground models use physical dimensions, independent of camera mode */
     draw_runway();
     for (int i = 0; i < VIPER_MAX_GROUND; i++) {
@@ -457,13 +523,16 @@ static void draw_world(float f, int overlay, float scale, Vector3 camera) {
             DrawLine3D(p, ned2r(bp), clear ? (Color){ 255, 80, 80, 255 } : (Color){ 90, 90, 90, 255 });
         }
     }
-    for (int i = 0; i < VIPER_MAX_TRAFFIC; i++) if (env.traffic[i].active) { Pose pp = lerp_pose(prev_t[i], (Pose){ env.traffic[i].rb.pos, env.traffic[i].rb.q }, f); draw_jet(&pp, (Color){ 170, 170, 175, 255 }, aircraft_scale(ned2r(pp.pos),camera), 0, 0.3f); }
+    for (int i = 0; i < VIPER_MAX_TRAFFIC; i++) if (env.traffic[i].active) { Pose pp = lerp_pose(prev_t[i], (Pose){ env.traffic[i].rb.pos, env.traffic[i].rb.q }, f); draw_jet(&pp, aircraft_scale(ned2r(pp.pos),camera), NULL); }
     for (int i = 0; i < env.n_jets; i++) {
         const JetState* j = &env.jets[i]; if (!j->alive) continue;
         Pose pp = lerp_pose(prev_j[i], (Pose){ j->rb.pos, j->rb.q }, f);
         float js=aircraft_scale(ned2r(pp.pos),camera);
         if (!fx_active) draw_trail_ribbon(&jtrail[i], j->team == 0 ? (Color){ 90, 190, 255, 255 } : (Color){ 255, 95, 85, 255 }, camera, fmaxf(0.5f,Vector3Distance(ned2r(pp.pos),camera)*0.00045f), ned2r(pp.pos), 12.0f*js);
-        draw_jet(&pp, j->team == 0 ? (Color){ 60, 130, 235, 255 } : (Color){ 225, 60, 60, 255 }, js, j->ab, j->power);
+        if (i != hidden_jet) {
+            draw_jet(&pp, js, j);
+            draw_mach_vapor(&pp,js,j->mach);
+        }
         if (overlay) {
             Vector3 c0 = ned2r(pp.pos), c1 = ned2r(v3add(pp.pos, v3scale(j->rb.vel, 6.0f)));
             Vector3 start=Vector3Add(c0,Vector3Scale(norm3(Vector3Subtract(c1,c0)),12.0f*js));

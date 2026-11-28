@@ -6,6 +6,61 @@
 static Camera3D g_cam;
 static int g_duels, g_timeouts; static float g_duel_time;
 static float menu_cine_t;
+static int g_inside_jet;
+static int follow_jet(void);
+static float camera_shake_level, camera_shake_phase, previous_ab;
+static int previous_gun_rounds, shock_was[VIPER_MAX_MISSILES];
+
+static void camera_shake(float dt) {
+    int followed=g_spectate?follow_jet():0;
+    if(followed>=0 && followed<env.n_jets) {
+        const JetState* jet=&env.jets[followed];
+        if(jet->alive) {
+            if(jet->ab>.5f && previous_ab<=.5f) camera_shake_level=fmaxf(camera_shake_level,.28f);
+            if(followed==0 && jet->gun_rounds<previous_gun_rounds) camera_shake_level=fmaxf(camera_shake_level,.19f);
+            if(followed==0) {
+                float buffet=vclampf((jet->nz-6.5f)/3.0f,0,1);
+                camera_shake_level=fmaxf(camera_shake_level,.08f+.34f*buffet);
+            }
+            previous_ab=jet->ab;
+            previous_gun_rounds=jet->gun_rounds;
+            for(int m=0;m<VIPER_MAX_MISSILES;m++) {
+                const MissileState* missile=&env.missiles[m];
+                if(!missile->active) { shock_was[m]=0; continue; }
+                float distance=v3len(v3sub(missile->pos,jet->rb.pos));
+                if(distance<350 && !shock_was[m]) camera_shake_level=fmaxf(camera_shake_level,.72f);
+                shock_was[m]=distance<500;
+            }
+        }
+    }
+    camera_shake_level*=expf(-dt*3.7f);
+    camera_shake_phase+=dt*75.0f;
+    Vector3 offset={camera_shake_level*(.11f*sinf(camera_shake_phase)+.045f*sinf(camera_shake_phase*2.31f)),
+                    camera_shake_level*(.08f*sinf(camera_shake_phase*1.37f)),
+                    camera_shake_level*(.10f*cosf(camera_shake_phase*.91f))};
+    g_cam.position=Vector3Add(g_cam.position,offset);
+    g_cam.target=Vector3Add(g_cam.target,Vector3Scale(offset,.45f));
+}
+
+static Vector3 wreck_position(void) {
+    float flight = 6.0f * (1.0f - expf(-aftermath_t / 6.0f));
+    Vector3 wreck = Vector3Add(aftermath_origin, Vector3Scale(aftermath_velocity, flight));
+    wreck.y -= 4.9f * aftermath_t * aftermath_t;
+    wreck.y = fmaxf(wreck.y, viper_ground_height(&env.world, -wreck.z, wreck.x) + 2.0f);
+    return wreck;
+}
+
+static void update_aftermath(float dt, float time_scale) {
+    if (!aftermath_valid || (g_state != ST_KILLCAM && g_state != ST_DEBRIEF)) return;
+    aftermath_t += dt * time_scale;
+    aftermath_smoke -= dt * time_scale;
+    if (aftermath_smoke <= 0) {
+        Vector3 p = wreck_position();
+        aftermath_smoke = .045f;
+        fx_emit(BK_SMOKE, p, (Vector3){ 2, 6, 2 }, 10, 4.5f, 40, (Color){ 48, 46, 48, 255 }, .7f);
+        if (aftermath_t < 10.0f) fx_emit(BK_FIRE, p, (Vector3){ 0, 3, 0 }, 5, .44f, 9, ORANGE, 1);
+    }
+}
 static int follow_jet(void) {
     int red = opponent_of(0);
     if (g_spec_cam == 1 && red >= 0) return red;
@@ -13,15 +68,37 @@ static int follow_jet(void) {
 }
 
 static void update_camera(float dt) {
+    g_inside_jet = 0;
+    if (aftermath_valid && (g_state == ST_KILLCAM || g_state == ST_DEBRIEF)) {
+        Vector3 at = wreck_position();
+        float angle = .8f + aftermath_t * .30f;
+        Vector3 eye = Vector3Add(at, (Vector3){ 85.0f * cosf(angle), 24, 85.0f * sinf(angle) });
+        float settle = 1.0f - expf(-7.0f * dt);
+        g_cam.position = Vector3Lerp(g_cam.position, eye, settle);
+        g_cam.target = Vector3Lerp(g_cam.target, at, settle);
+        g_cam.up = (Vector3){ 0, 1, 0 };
+        g_cam.fovy += (54.0f - g_cam.fovy) * settle;
+        camera_shake_level=fmaxf(camera_shake_level,.5f*(1.0f-aftermath_t/.275f));
+        camera_shake(dt);
+        return;
+    }
     int player = !g_spectate && g_state != ST_MENU;
     if (player) {
         const JetState* j = &env.jets[0];
-        if (IsKeyDown(KEY_C) && g_state != ST_PAUSED) { rig_orbit(&g_cam, 0, dt); return; }
+        if (IsKeyDown(KEY_C) && g_state != ST_PAUSED) { rig_orbit(&g_cam, 0, dt); camera_shake(dt); return; }
         if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && g_state != ST_PAUSED) {          /* padlock */
             int o = j->target >= 0 && j->target < VIPER_MAX_JETS && env.jets[j->target].alive ? j->target : opponent_of(0);
-            if (o >= 0) { rig_chase(&g_cam, 0, norm3(Vector3Subtract(ned2r(env.jets[o].rb.pos), ned2r(j->rb.pos))), dt, 0); return; }
+            if (o >= 0) { rig_chase(&g_cam, 0, norm3(Vector3Subtract(ned2r(env.jets[o].rb.pos), ned2r(j->rb.pos))), dt, 0); camera_shake(dt); return; }
         }
         rig_chase(&g_cam, 0, ned2r(env.player_aim.aim), dt, 1);
+        if (g_player_cam && j->alive) {
+            Pose pose = { j->rb.pos, j->rb.q };
+            g_cam.position = body2r(&pose, g_player_cam == 1 ? 6.0f : 2.1f, 0, -1.1f, 1);
+            g_cam.target = body2r(&pose, 1000.0f, 0, -1.1f, 1);
+            g_cam.up = ned2r(qrot(j->rb.q, v3(0, 0, -1)));
+            g_inside_jet = g_player_cam;
+        }
+        camera_shake(dt);
         return;
     }
     if (g_state == ST_MENU) {                                                          /* cinematic: cut every 8 s */
@@ -32,10 +109,20 @@ static void update_camera(float dt) {
     int jet = follow_jet();
     if (g_spec_cam == 2) rig_orbit(&g_cam, jet, dt);
     else rig_chase(&g_cam, jet, norm3(ned2r(env.jets[jet].rb.vel)), dt, 1);
+    camera_shake(dt);
 }
 
 static void step_state(float dt) {
     if (g_state == ST_PAUSED || g_state == ST_DEBRIEF) return;
+    if (g_state == ST_KILLCAM) {
+        if (aftermath_t >= .275f) { g_state = ST_DEBRIEF; EnableCursor(); }
+        else {
+            viper_step_live(&env, dt * .25f);
+            missile_interp_after_step();
+            snapshot_prev();
+        }
+        return;
+    }
     if (g_state == ST_COUNTDOWN || (g_state == ST_MENU && g_count > 0)) {
         g_count -= dt;
         gp.hold = 1;
@@ -56,6 +143,13 @@ static void step_state(float dt) {
     if (g_state == ST_PLAYING || g_state == ST_MENU) {
         g_match_t += dt;
         game_check_end();
+        if (g_state == ST_PLAYING) tactical_radio_update();
+        if (g_result && !g_spectate && g_state == ST_PLAYING) {
+            viper_set_player(&env, 0, NULL, 0, 0);
+            g_state = aftermath_valid ? ST_KILLCAM : ST_DEBRIEF;
+            if (g_state == ST_DEBRIEF) EnableCursor();
+            return;
+        }
         if (g_result && g_match_t - g_end_t > (g_spectate || g_state == ST_MENU ? 4.0f : 2.5f)) {
             if (g_state == ST_MENU) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
             else if (g_spectate) { g_duels++; g_timeouts += !strcmp(g_cause, "TIME LIMIT"); g_duel_time += g_end_t; viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); }   /* spectate: next duel */
@@ -64,9 +158,17 @@ static void step_state(float dt) {
     }
 }
 
+static void update_viewer_effects(float dt) {
+    float time_scale = g_state == ST_KILLCAM ? .25f : 1.0f;
+    update_aftermath(dt, time_scale);
+    missile_interp_frame(dt * time_scale);
+    fx_update(dt * time_scale);
+}
+
 static void render(void) {
     const Preset* P = &PRESETS[preset_i];
     g_sun = P->sun; g_fog[0] = P->fog.x; g_fog[1] = P->fog.y; g_fog[2] = P->fog.z;
+    g_terrain_sun_color = P->sun_col; g_terrain_sky = P->zenith;
     fx_active = fx_ready;
     if (fx_ready) { fx_targets(); BeginTextureMode(scene_rt); } else BeginDrawing();
     ClearBackground((Color){ (unsigned char)(255 * P->horizon.x), (unsigned char)(255 * P->horizon.y), (unsigned char)(255 * P->horizon.z), 255 });
@@ -74,14 +176,21 @@ static void render(void) {
     rlSetClipPlanes(2.0, 120000.0);
     BeginMode3D(g_cam);
     rlDisableBackfaceCulling();
-    draw_terrain(env.jets[follow_jet()].rb.pos, g_cam.position);
+    int aftermath = aftermath_valid && (g_state == ST_KILLCAM || g_state == ST_DEBRIEF);
+    Vector3 wreck = aftermath ? wreck_position() : (Vector3){0};
+    Vec3 focus = aftermath ? v3(-wreck.z, wreck.x, -wreck.y) : env.jets[follow_jet()].rb.pos;
+    draw_terrain(focus, g_cam.position);
     Vector3 sun = viewer_sun_dir(); float cpos[3] = { g_cam.position.x, g_cam.position.y, g_cam.position.z }, sdir[3] = { sun.x, sun.y, sun.z };
     SetShaderValue(unit_shader, unit_camera_loc, cpos, SHADER_UNIFORM_VEC3);
     SetShaderValue(unit_shader, unit_sun_loc, sdir, SHADER_UNIFORM_VEC3);
     rlDrawRenderBatchActive();
     if (IsShaderValid(unit_shader)) BeginShaderMode(unit_shader);
     rlDrawRenderBatchActive();
-    draw_world(1.0f, g_debug, 1.0f, g_cam.position);
+    draw_world(1.0f, g_debug, 1.0f, g_cam.position, g_inside_jet ? 0 : -1);
+    if (aftermath) {
+        Pose pose = { focus, aftermath_attitude };
+        draw_jet(&pose, 1.0f, NULL);
+    }
     rlDrawRenderBatchActive();
     if (IsShaderValid(unit_shader)) EndShaderMode();
     rlDrawRenderBatchActive();
@@ -94,25 +203,42 @@ static void render(void) {
     int red = opponent_of(0);
     if (g_state == ST_MENU) {
         menu_screen();
-        if (g_tele && red >= 0) telemetry_panel(red, W - 320, 20, "RED  viper_pilot.bin");
-        if (g_tele) telemetry_panel(0, W - 320, 226, "BLUE viper_pilot.bin");
+    } else if (g_state == ST_DEBRIEF) {
+        debrief_screen();
+    } else if (g_state == ST_KILLCAM) {
+        DrawText("REPLAY  /  0.25x", 32, 32, 16, HY);
     } else {
         int jet = g_spectate ? follow_jet() : 0;
+        if (g_inside_jet == 2) {
+            Color frame = { 23, 31, 37, 255 };
+            float w = (float)W, h = (float)H;
+            DrawLineEx((Vector2){ w * .22f, h }, (Vector2){ w * .31f, h * .12f }, 13, frame);
+            DrawLineEx((Vector2){ w * .78f, h }, (Vector2){ w * .69f, h * .12f }, 13, frame);
+            DrawLineEx((Vector2){ w * .31f, h * .12f }, (Vector2){ w * .69f, h * .12f }, 10, frame);
+        }
         if (env.jets[jet].alive) { hud_world(g_cam, jet, !g_spectate); hud_panel(jet, !g_spectate); }
+        if (g_radio_enabled && radio_line && g_match_t < radio_until && g_state == ST_PLAYING) {
+            const char* call = TextFormat("AWACS  /  %s", radio_line);
+            DrawText(call, (W - MeasureText(call, 16)) / 2, H - 38, 16, (Color){ 159, 223, 241, 255 });
+        }
         if (g_spectate) {
-            telemetry_panel(0, W - 320, 20, "BLUE  (Tab: camera)");
-            if (red >= 0) telemetry_panel(red, W - 320, 226, "RED");
+            if (g_tele) telemetry_panel(0, W - 320, 20, "BLUE  (Tab: camera)");
+            if (g_tele && red >= 0) telemetry_panel(red, W - 320, 226, "RED");
             DrawText(TextFormat("SPECTATE  %s  |  camera: %s", MODE_NAMES[g_mode], g_spec_cam == 0 ? "BLUE" : g_spec_cam == 1 ? "RED" : "ORBIT"), 20, 16, 18, RAYWHITE);
         } else if (g_tele && red >= 0) telemetry_panel(red, W - 320, 20, "ENEMY NEURAL BRAIN  [T]");
         if (g_state == ST_COUNTDOWN) {
             const char* t = g_count > 2 ? "3" : g_count > 1 ? "2" : "1";
             DrawText(t, W / 2 - MeasureText(t, 110) / 2, H / 2 - 160, 110, HY);
             DrawText("WEAPONS HOLD", W / 2 - MeasureText("WEAPONS HOLD", 24) / 2, H / 2 - 40, 24, HY);
-        } else if (g_state == ST_PLAYING && g_match_t < 1.2f) DrawText("ENGAGE!", W / 2 - MeasureText("ENGAGE!", 80) / 2, H / 2 - 150, 80, HR);
+        } else if (g_state == ST_PLAYING && g_match_t < 1.2f) {
+            int ey = H / 2 - 300; if (ey < 50) ey = 50;
+            DrawRectangle(W / 2 - 72, ey, 144, 30, (Color){ 8, 14, 22, 150 });
+            DrawRectangleLines(W / 2 - 72, ey, 144, 30, (Color){ 140, 195, 225, 100 });
+            DrawText("ENGAGE", W / 2 - MeasureText("ENGAGE", 17) / 2, ey + 6, 17, HY);
+        }
         if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) DrawText(TextFormat("%d:%02d", (int)g_match_t / 60, (int)g_match_t % 60), W / 2 - 24, 16, 22, RAYWHITE);
         if (g_result && g_state == ST_PLAYING) DrawText(g_result, W / 2 - MeasureText(g_result, 64) / 2, H / 3, 64, !strcmp(g_result, "VICTORY") ? HY : HR);
         if (g_state == ST_PAUSED) pause_screen();
-        if (g_state == ST_DEBRIEF) debrief_screen();
     }
     EndDrawing();
 }
@@ -157,7 +283,7 @@ int main(int argc, char** argv) {
     if (shot) {
         if (!strcmp(shot_state, "duel") || !strcmp(shot_state, "pause") || !strcmp(shot_state, "debrief")) viewer_reset_match(mode, diff, 0, ST_COUNTDOWN);
         else if (!strcmp(shot_state, "spectate")) viewer_reset_match(mode, diff, 1, ST_COUNTDOWN);
-        for (float t = 0; t < shot_s; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); update_camera(1.0f / 60.0f); missile_interp_frame(1.0f / 60.0f); fx_update(1.0f / 60.0f); }
+        for (float t = 0; t < shot_s; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); update_viewer_effects(1.0f / 60.0f); update_camera(1.0f / 60.0f); }
         if (!strcmp(shot_state, "pause")) g_state = ST_PAUSED;
         if (!strcmp(shot_state, "debrief")) { if (!g_result) { g_result = "VICTORY"; snprintf(g_cause, sizeof g_cause, "AIM-9X SPLASH"); g_end_t = g_match_t; } g_state = ST_DEBRIEF; }
         for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (env.missiles[m].active) printf("missile %d type %d team %d target %d owner %d\n", m, env.missiles[m].type, env.missiles[m].team, env.missiles[m].target, env.missiles[m].owner);
@@ -165,7 +291,7 @@ int main(int argc, char** argv) {
         printf("state %d  t %.1f s  result %s  jets alive %d/%d  dist %.0f m\n", g_state, g_match_t, g_result ? g_result : "-", env.jets[0].alive,
                opponent_of(0) >= 0, opponent_of(0) >= 0 ? v3len(v3sub(env.jets[0].rb.pos, env.jets[opponent_of(0)].rb.pos)) : -1.0f);
         double t0 = GetTime(); int frames = getenv("VIPER_FRAMES") ? atoi(getenv("VIPER_FRAMES")) : 4;
-        for (int k = 0; k < frames; k++) { if (k > 3 && strcmp(shot_state, "pause") && strcmp(shot_state, "debrief")) { step_state(1.0f / 60.0f); fx_update(1.0f / 60.0f); } update_camera(1.0f / 60.0f); render(); }
+        for (int k = 0; k < frames; k++) { if (k > 3 && g_state != ST_PAUSED) { step_state(1.0f / 60.0f); update_viewer_effects(1.0f / 60.0f); } update_camera(1.0f / 60.0f); render(); }
         printf("rendered %d frames, %.2f ms per frame (simulation included)\n", frames, (GetTime() - t0) * 1000.0 / frames);
         TakeScreenshot(shot);
         fx_unload(); renderer_unload(); CloseWindow(); viper_nn_free(nn);
@@ -179,11 +305,11 @@ int main(int argc, char** argv) {
             else if (g_state == ST_PAUSED) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) DisableCursor(); }
             else if (g_state == ST_MENU && g_menu_page) g_menu_page = 0;
         }
-        if (g_state != ST_MENU && IsKeyPressed(KEY_T)) g_tele ^= 1;
+        if (g_state != ST_MENU && IsKeyPressed(KEY_T)) { g_tele ^= 1; g_tele_user_override = 1; }
         if (g_spectate && g_state != ST_MENU && IsKeyPressed(KEY_TAB)) g_spec_cam = (g_spec_cam + 1) % 3;
         if (!g_spectate && (g_state == ST_PLAYING || g_state == ST_COUNTDOWN)) player_input(&g_cam, dt);
         step_state(dt);
-        if (g_state != ST_PAUSED) { missile_interp_frame(dt); fx_update(dt); }
+        if (g_state != ST_PAUSED) update_viewer_effects(dt);
         update_camera(dt);
         g_listener = g_cam.position;
         audio_update(dt, g_cam, (g_spectate || g_state == ST_MENU) ? follow_jet() : 0, g_state == ST_PLAYING || g_state == ST_COUNTDOWN || g_state == ST_MENU);

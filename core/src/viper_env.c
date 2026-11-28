@@ -972,7 +972,7 @@ void viper_env_step(ViperEnv* e) {
             m[VM_SAM_KILLS] = (float)(e->sams_total - sams_alive); m[VM_SAM_TOTAL] = e->sams_total;
             m[VM_ARMOR_KILLS] = (float)(e->armor_total - armor_alive); m[VM_ARMOR_TOTAL] = e->armor_total;
             m[VM_RED_SHOT] = (float)red_shot; m[VM_BLUE_LOST] = (float)blue_lost; m[VM_HARM_SHOTS] = e->m_harm_shots;
-            m[VM_DEPART] = e->m_dep_mask != 0; m[VM_NZ_HOLD] = e->m_nz_hold; m[VM_NZ_PEAK] = e->m_nz_peak;
+            m[VM_DEPART] = (float)(e->m_dep_mask != 0); m[VM_NZ_HOLD] = (float)e->m_nz_hold; m[VM_NZ_PEAK] = e->m_nz_peak;
             memcpy(e->last_dep_info, e->m_dep_info, sizeof(e->last_dep_info));
             memcpy(e->last_ovl_info, e->m_ovl_info, sizeof(e->last_ovl_info));
         }
