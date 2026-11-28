@@ -4,6 +4,12 @@
 #include <string.h>
 #include "viper_types.h"
 #include "viper_math.h"
+#if !defined(__CUDACC__)
+/* showcase-only flare model (viper_live.h); off unless the game viewer turns it on, so training and evaluation are unchanged */
+int viper_showcase_flares = 0;
+int viper_sc_flares[VIPER_MAX_JETS];
+float viper_sc_flare_age[VIPER_MAX_JETS];
+#endif
 #include "viper_sim.h"
 
 typedef struct { float burn, boost_t, a_boost, a_sus, maxg, N, fov, fuse, pk, life; } MslParams;
@@ -244,9 +250,25 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             /* chaff / flare decoys */
             if (have && m->type != MSL_HARM && m->target < ENT_SAM0 && r < 4000.0f && !m->rolled &&
                 e->jets[(int)m->target].cm_timer > 0.0f) {
+#if !defined(__CUDACC__)
+                if (viper_showcase_flares && m->type == MSL_AIM9X) {          /* showcase duel only (viewer): heat-aware flares */
+                    int t = m->target, n = viper_sc_flares[t] < 3 ? viper_sc_flares[t] : 3;
+                    if (n < 3 && viper_sc_flare_age[t] < 0.7f) goto decoy_later;   /* wait for the salvo to finish */
+                    const JetState* tj = &e->jets[t];
+                    Vec3 los = v3scale(R, 1.0f / r), tv_hat = v3scale(tj->rb.vel, 1.0f / fmaxf(v3len(tj->rb.vel), 1.0f));
+                    int pulling = tj->nz > 5.0f && fabsf(v3dot(los, tv_hat)) < 0.8f;   /* hard turn, beaming the seeker */
+                    float p = (tj->ab > 0.3f ? 0.15f : 0.35f) + 0.15f * (float)(n - 1) + (pulling ? 0.15f : 0.0f);
+                    m->rolled = 1;
+                    if (viper_rndf(e, 0, 1) < p) { m->target = ENT_NONE; have = 0; }
+                    goto decoy_later;
+                }
+#endif
                 m->rolled = 1;                                   /* one decoy roll per engagement */
                 if (viper_rndf(e, 0, 1) < (m->type == MSL_AIM9X ? 0.55f : 0.45f)) { m->target = ENT_NONE; have = 0; }
             }
+#if !defined(__CUDACC__)
+            decoy_later:;
+#endif
         }
         if (have && m->age > 0.4f) {
             /* HARM loft (terrain worlds): steer at a point above the site whose height shrinks with the remaining ground range, so the missile arcs over

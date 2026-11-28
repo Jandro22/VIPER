@@ -178,26 +178,41 @@ static void rib_push(int i, Vector3 p) {
     Ribbon* r = &ribs[i];
     r->p[r->head] = p; r->t[r->head] = fx_time; r->head = (r->head + 1) % RIBPTS; if (r->n < RIBPTS) r->n++; r->last_t = fx_time;
 }
+/* One continuous camera-facing strip per ribbon, oldest point to newest.  Each vertex has its own side vector from the
+ * averaged tangent of its two segments (so neighbouring quads share edges: no sawtooth), the strip is cut where two points
+ * are further apart than any aircraft can fly in one sample (a teleport / reset), and width and alpha taper with age. */
 static void rib_draw(const Ribbon* r, Vector3 cam) {
     if (r->n < 2) return;
+    static Vector3 P[RIBPTS]; static float A[RIBPTS];
+    int n = 0;
+    for (int k = r->n - 1; k >= 0; k--) {                                   /* oldest -> newest, no wrap from tail to head */
+        int i = (r->head - 1 - k + 2 * RIBPTS) % RIBPTS;
+        float age = (fx_time - r->t[i]) / r->life;
+        if (age >= 1.0f) continue;
+        Vector3 p = r->p[i];
+        if (r->kind == RB_SMOKE) { float dt = fx_time - r->t[i]; p.y += 2.0f * dt; p.x += 3.0f * dt; }   /* drifts with the wind */
+        P[n] = p; A[n] = age; n++;
+    }
     rlBegin(RL_TRIANGLES);
-    for (int k = 1; k < r->n; k++) {
-        int i1 = (r->head - k + 2 * RIBPTS) % RIBPTS, i0 = (r->head - 1 - k + 2 * RIBPTS) % RIBPTS;
-        float a1 = (fx_time - r->t[i1]) / r->life, a0 = (fx_time - r->t[i0]) / r->life;
-        if (a0 >= 1.0f) break;
-        Vector3 p1 = r->p[i1], p0 = r->p[i0];
-        if (r->kind == RB_SMOKE) { p1.y += 2.0f * (fx_time - r->t[i1]); p0.y += 2.0f * (fx_time - r->t[i0]); p1.x += 3.0f * (fx_time - r->t[i1]); p0.x += 3.0f * (fx_time - r->t[i0]); }
-        Vector3 tg = Vector3Subtract(p1, p0); if (Vector3Length(tg) < 0.01f) continue;
-        Vector3 sd = norm3(Vector3CrossProduct(tg, Vector3Subtract(cam, p1)));
-        float w1 = r->width0 + (r->width1 - r->width0) * sqrtf(fmaxf(a1, 0)), w0 = r->width0 + (r->width1 - r->width0) * sqrtf(fmaxf(a0, 0));
-        float al1 = (1.0f - a1) * (k < 3 ? (float)k / 3.0f : 1.0f), al0 = 1.0f - a0;
-        Color c1 = r->col, c0 = r->col; c1.a = (unsigned char)(r->col.a * al1 * al1); c0.a = (unsigned char)(r->col.a * al0 * al0);
-        Vector3 aL = Vector3Add(p0, Vector3Scale(sd, w0)), aR = Vector3Subtract(p0, Vector3Scale(sd, w0));
-        Vector3 bL = Vector3Add(p1, Vector3Scale(sd, w1)), bR = Vector3Subtract(p1, Vector3Scale(sd, w1));
-        rlColor4ub(c0.r, c0.g, c0.b, c0.a); rlVertex3f(aL.x, aL.y, aL.z); rlVertex3f(aR.x, aR.y, aR.z);
-        rlColor4ub(c1.r, c1.g, c1.b, c1.a); rlVertex3f(bL.x, bL.y, bL.z);
-        rlColor4ub(c0.r, c0.g, c0.b, c0.a); rlVertex3f(aR.x, aR.y, aR.z);
-        rlColor4ub(c1.r, c1.g, c1.b, c1.a); rlVertex3f(bR.x, bR.y, bR.z); rlVertex3f(bL.x, bL.y, bL.z);
+    Vector3 pl = { 0 }, pr = { 0 }; Color pc = { 0 }; int have = 0;
+    for (int k = 0; k < n; k++) {
+        Vector3 t0 = k > 0 ? Vector3Subtract(P[k], P[k - 1]) : Vector3Subtract(P[k + 1 < n ? k + 1 : k], P[k]);
+        Vector3 t1 = k + 1 < n ? Vector3Subtract(P[k + 1], P[k]) : t0;
+        int gap = k > 0 && Vector3Length(t0) > 400.0f;
+        if (gap) have = 0;
+        Vector3 tg = norm3(Vector3Add(norm3(t0), norm3(t1)));
+        Vector3 sd = norm3(Vector3CrossProduct(tg, norm3(Vector3Subtract(cam, P[k]))));
+        float w = r->width0 + (r->width1 - r->width0) * sqrtf(A[k]);
+        float fade = (1.0f - A[k]) * (k == n - 1 ? 0.0f : 1.0f);              /* newest point fades in */
+        Color c = r->col; c.a = (unsigned char)(r->col.a * fade * fade);
+        Vector3 L = Vector3Add(P[k], Vector3Scale(sd, w)), Rr = Vector3Subtract(P[k], Vector3Scale(sd, w));
+        if (have) {
+            rlColor4ub(pc.r, pc.g, pc.b, pc.a); rlVertex3f(pl.x, pl.y, pl.z); rlVertex3f(pr.x, pr.y, pr.z);
+            rlColor4ub(c.r, c.g, c.b, c.a); rlVertex3f(L.x, L.y, L.z);
+            rlColor4ub(pc.r, pc.g, pc.b, pc.a); rlVertex3f(pr.x, pr.y, pr.z);
+            rlColor4ub(c.r, c.g, c.b, c.a); rlVertex3f(Rr.x, Rr.y, Rr.z); rlVertex3f(L.x, L.y, L.z);
+        }
+        pl = L; pr = Rr; pc = c; have = 1;
     }
     rlEnd();
 }
@@ -205,10 +220,11 @@ static void rib_draw(const Ribbon* r, Vector3 cam) {
 /* ------------------------------------------------------------------ per-frame emitters (read the simulation) */
 static int msl_rib[VIPER_MAX_MISSILES], msl_was[VIPER_MAX_MISSILES];
 static int vortex_rib[VIPER_MAX_JETS][2], gun_was[VIPER_MAX_JETS], cm_was[VIPER_MAX_JETS], fx_primed;
-static float rib_clock, gun_clock[VIPER_MAX_JETS];
+static float rib_clock, gun_clock[VIPER_MAX_JETS], salvo_t[VIPER_MAX_JETS]; static int salvo_left[VIPER_MAX_JETS];
 
 static void fx_reset(void) {
     memset(bills, 0, sizeof(bills)); memset(ribs, 0, sizeof(ribs)); memset(msl_was, 0, sizeof(msl_was));
+    memset(salvo_left, 0, sizeof(salvo_left)); memset(viper_sc_flares, 0, sizeof(viper_sc_flares)); bb_n[0] = bb_n[1] = 0;
     for (int i = 0; i < VIPER_MAX_JETS; i++) vortex_rib[i][0] = vortex_rib[i][1] = -1;
     fx_primed = 0;
 }
@@ -224,11 +240,11 @@ static void fx_update(float dt) {
         if (ms->active && ms->type != MSL_BOMB) {
             if (!msl_was[m]) msl_rib[m] = rib_new(m, RB_SMOKE, (Color){ 235, 235, 238, 150 }, 6.0f, 0.6f, 4.0f);
             if (sample) {
-                rib_push(msl_rib[m], ned2r(ms->pos));
-                Vector3 sp = ned2r(ms->pos);                                     /* lingering billowing smoke */
+                rib_push(msl_rib[m], ned2r(g_mrender[m]));
+                Vector3 sp = ned2r(g_mrender[m]);                                /* lingering billowing smoke */
                 fx_emit(BK_SMOKE, sp, (Vector3){ frnd(-1.5f, 1.5f), frnd(0, 1.5f), frnd(-1.5f, 1.5f) }, frnd(18, 26), 2.5f, frnd(16, 26), (Color){ 215, 215, 218, 255 }, 0.55f);
             }
-            Vector3 p = ned2r(ms->pos), d = norm3(ned2r(ms->vel));
+            Vector3 p = ned2r(g_mrender[m]), d = norm3(ned2r(ms->vel));
             bb_push(1, Vector3Subtract(p, Vector3Scale(d, 2.5f)), 2.8f, 0.1f, BK_FIRE, (float)m, (Vector3){ 1, 1, 1 }, 1.2f, (Vector3){ 0 }, 1);   /* motor */
         } else if (msl_was[m]) ribs[msl_rib[m]].active = 0;
         msl_was[m] = ms->active && ms->type != MSL_BOMB;
@@ -254,6 +270,20 @@ static void fx_update(float dt) {
             }
         }
         gun_was[i] = j->gun_rounds;
+        /* flare program: every release becomes a 3-flare salvo 0.3 s apart (showcase), counted for the flare model */
+        viper_sc_flare_age[i] += dt;
+        if (viper_sc_flare_age[i] > 2.0f) viper_sc_flares[i] = 0;
+        if (j->cm_charges < cm_was[i]) {
+            if (viper_sc_flares[i] == 0) viper_sc_flare_age[i] = 0.0f;
+            viper_sc_flares[i] += cm_was[i] - j->cm_charges;
+            if (!salvo_left[i]) { salvo_left[i] = 2; salvo_t[i] = 0.3f; }
+        }
+        if (salvo_left[i]) {
+            salvo_t[i] -= dt;
+            if (salvo_t[i] <= 0.0f && env.jets[i].cm_charges > 0) {
+                env.jets[i].cm_charges--; viper_sc_flares[i]++; salvo_left[i]--; salvo_t[i] = 0.3f;
+            }
+        }
         /* flares and chaff: cascading blackbody sparks */
         if (j->cm_charges < cm_was[i]) {
             Vector3 tail = ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-6, 0, 1))));

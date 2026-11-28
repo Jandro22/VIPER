@@ -82,8 +82,12 @@ void viper_mouseaim_cmd(ViperMouseAim* m, const JetState* j, const ViperWorld* w
          * straight up and the wings stay near level by themselves; the roll gain is high in the manoeuvre regime and low in
          * the precision regime, where the pull is the exact projection of L on the current lift axis (no rolling for
          * small corrections, no wing rocking). */
-        float k_roll = VMA_ROLL_GAIN * (0.35f + 0.65f * blend);
-        float p = clampf(k_roll * (phi - 0.12f * j->rb.omega.x), -VMA_P_MAX, VMA_P_MAX);   /* roll-rate lead */
+        /* roll: proportional on the bank error with a strong roll-rate derivative term, and a smooth tanh limit instead of a
+         * hard clamp, so small corrections never whip the wings; the precision regime uses a much lower gain */
+        float k_roll = VMA_ROLL_GAIN * (0.22f + 0.78f * blend);
+        float kd = 0.16f + 0.10f * (1.0f - blend);
+        float p_lim = VMA_P_MAX * (0.35f + 0.65f * blend);
+        float p = p_lim * tanhf(k_roll * (phi - kd * j->rb.omega.x) / p_lim);
         float cphi = cosf(phi);
         float nz_man = fabsf(phi) > 100.0f * D2R ? 1.0f : (Lmag / VIPER_G0) * clampf(cphi, 0.3f, 1.0f);
         float nz_pre = (Lmag / VIPER_G0) * cphi;

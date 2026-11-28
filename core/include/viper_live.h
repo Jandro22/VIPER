@@ -41,6 +41,12 @@ void viper_preset_arcade(ViperPhysicsPreset* p);      /* ARCADE_ACE */
 void viper_live_init(ViperEnv* e, uint32_t seed, int n_agents, int scenario, int curriculum, int arcade);
 void viper_step_live(ViperEnv* e, float dt);          /* accumulator stepping; any frame dt */
 void viper_set_ai_hook(ViperEnv* e, ViperAiHook hook, void* user);     /* e.g. ONNX pilot for blue jets */
+/* showcase duel only: AIM-9X flare decoys depend on the target's afterburner, the size of the flare salvo (flares released in
+ * the last ~2 s, kept by the viewer in viper_sc_flares / viper_sc_flare_age) and a hard beaming turn: about 15 % for one flare
+ * in full afterburner, about 80 % for a three-flare salvo out of afterburner while pulling.  Off (0) by default. */
+extern int viper_showcase_flares;
+extern int viper_sc_flares[VIPER_MAX_JETS];
+extern float viper_sc_flare_age[VIPER_MAX_JETS];
 void viper_set_red_hook(ViperEnv* e, ViperAiHook hook, void* user);    /* pilot for the red jets (both stepping modes) */
 
 /* The exported brain (viper_nn.h) as the opponent in a game, at the env's decision rate (default 5 Hz):

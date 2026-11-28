@@ -118,21 +118,17 @@ static void duel_start(int mode, int diff, int spectate) {
     if (mode != MODE_GAUNTLET) {
         int red = -1;
         for (int i = 1; i < env.n_jets; i++) if (env.jets[i].team == 1 && red < 0) red = i; else if (i != 0) env.jets[i].alive = 0;
-        float sep = mode == MODE_WVR ? 9000.0f : 32000.0f;
+        float sep = mode == MODE_WVR ? 13000.0f : 32000.0f;
         float x0 = env.jets[0].rb.pos.x, y0 = env.jets[0].rb.pos.y, hdg = (float)(seed % 360) * DEG2RAD;
         float top = 0.0f;                                              /* clear the highest ground on the way */
-        for (float t = -0.6f; t <= 1.6f; t += 0.05f) top = fmaxf(top, viper_ground_height(&env.world, x0 + cosf(hdg) * sep * t, y0 + sinf(hdg) * sep * t));
+        for (float t = -0.4f; t <= 1.4f; t += 0.02f) top = fmaxf(top, viper_ground_height(&env.world, x0 + cosf(hdg) * sep * t, y0 + sinf(hdg) * sep * t));
         float alt = fmaxf(4500.0f + (float)(seed % 1000), top + 1800.0f);
-        int abeam = mode == MODE_WVR && (seed & 1);
-        if (abeam) {                                                     /* neutral abeam: parallel, opposite, 3 km apart */
-            float lx = -sinf(hdg) * 1500.0f, ly = cosf(hdg) * 1500.0f;
-            place_jet(0, x0 - cosf(hdg) * sep * 0.25f + lx, y0 - sinf(hdg) * sep * 0.25f + ly, alt, hdg, 0, WVR_AIM9);
-            if (red >= 0) place_jet(red, x0 + cosf(hdg) * sep * 0.25f - lx, y0 + sinf(hdg) * sep * 0.25f - ly, alt, hdg + PI_F, 0, WVR_AIM9);
-        } else {                                                         /* head-on with a small lateral offset */
-            float lx = -sinf(hdg) * 600.0f, ly = cosf(hdg) * 600.0f;
-            place_jet(0, x0 + lx, y0 + ly, alt, hdg, mode == MODE_BVR ? 4 : 0, WVR_AIM9);
-            if (red >= 0) place_jet(red, x0 + cosf(hdg) * sep - lx, y0 + sinf(hdg) * sep - ly, alt, hdg + PI_F, mode == MODE_BVR ? 4 : 0, WVR_AIM9);
-        }
+        /* bracket entry: both jets point 35-45 deg off the line of sight, to opposite sides, so neither starts in the
+         * other's lock cone; the 3 s hold keeps seekers cold, and both must turn in to earn the first lock */
+        float off = (35.0f + (float)(seed % 11)) * DEG2RAD * ((seed & 1) ? 1.0f : -1.0f);
+        int am = mode == MODE_BVR ? 4 : 0;
+        place_jet(0, x0, y0, alt, hdg + off, am, WVR_AIM9);
+        if (red >= 0) place_jet(red, x0 + cosf(hdg) * sep, y0 + sinf(hdg) * sep, alt, hdg + PI_F + off, am, WVR_AIM9);
         for (int i = 0; i < env.n_jets; i++) if (env.jets[i].alive) {
             int o = i == 0 ? red : 0;
             if (o >= 0) { env.agent[i].intent.mode = MODE_ENGAGE_AIR; env.agent[i].intent.roe = 1; env.agent[i].intent.wp = env.jets[o].rb.pos; env.agent[i].intent.des_alt = alt; env.agent[i].intent.des_speed = 221; }
@@ -154,6 +150,38 @@ static void duel_start(int mode, int diff, int spectate) {
     fx_reset(); clear_trails();
     g_count = 3.0f; g_match_t = 0.0f; g_end_t = -1.0f; g_result = NULL; g_cause[0] = 0; g_shots = g_hits = 0; g_peak_g = 1.0f;
     g_state = ST_COUNTDOWN;
+}
+
+/* missile interpolation: the simulator moves missiles at 20 Hz; the display draws them between the last two positions */
+static Vec3 mi_prev[VIPER_MAX_MISSILES], mi_cur[VIPER_MAX_MISSILES]; static float mi_t[VIPER_MAX_MISSILES]; static uint8_t mi_act[VIPER_MAX_MISSILES];
+static void missile_interp_reset(void) { memset(mi_act, 0, sizeof(mi_act)); memset(mi_t, 0, sizeof(mi_t)); for (int m = 0; m < VIPER_MAX_MISSILES; m++) g_mrender[m] = mi_prev[m] = mi_cur[m] = env.missiles[m].pos; g_mrender_on = 1; }
+static void missile_interp_after_step(void) {
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* ms = &env.missiles[m];
+        if (ms->active && !mi_act[m]) { mi_prev[m] = mi_cur[m] = ms->pos; mi_t[m] = 0.0f; }          /* fresh launch: never lerp from old data */
+        else if (ms->active && (ms->pos.x != mi_cur[m].x || ms->pos.y != mi_cur[m].y || ms->pos.z != mi_cur[m].z)) { mi_prev[m] = mi_cur[m]; mi_cur[m] = ms->pos; mi_t[m] = 0.0f; }
+        mi_act[m] = ms->active;
+    }
+}
+static void missile_interp_frame(float dt) {
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        mi_t[m] += dt;
+        float a = vclampf(mi_t[m] / 0.05f, 0.0f, 1.0f);
+        g_mrender[m] = mi_act[m] ? v3add(mi_prev[m], v3scale(v3sub(mi_cur[m], mi_prev[m]), a)) : env.missiles[m].pos;
+    }
+}
+
+/* Every way into a match (menu background, duel, spectate, restart, rematch, back to menu) goes through here: a full
+ * simulator reset with fresh spawns, ammo and held weapons, and every display-side table (ribbons, particles, missile
+ * interpolation, trails, camera smoothing) cleared.  The terrain mesh is rebuilt from the new world on the next frame. */
+static Vector3 cam_dir, cam_upv;
+static void viewer_reset_match(int mode, int diff, int spectate, int state) {
+    duel_start(mode, diff, spectate);
+    fx_reset(); clear_trails(); missile_interp_reset(); memset(blasts, 0, sizeof(blasts));
+    cam_dir = norm3(ned2r(env.jets[0].rb.vel)); cam_upv = (Vector3){ 0, 1, 0 };
+    g_state = state;
+    if (state == ST_MENU) g_menu_page = 0;
+    if (!spectate && state != ST_MENU) DisableCursor(); else EnableCursor();
 }
 
 /* ------------------------------------------------------------------ simulation step with event detection */
@@ -181,6 +209,7 @@ static void game_sim(float dt) {
     gp.quiet_s = (any_msl || guns) ? 0.0f : gp.quiet_s + dt;
     snapshot_prev();
     viper_step_live(&env, dt);
+    missile_interp_after_step();
     snapshot_prev();
     if (!g_spectate) {
         int msl_after = env.jets[0].n_amraam + env.jets[0].n_aim9 + env.jets[0].n_harm;
@@ -224,7 +253,6 @@ static void game_check_end(void) {
 }
 
 /* ------------------------------------------------------------------ camera rig */
-static Vector3 cam_dir = { 0, 0, -1 }, cam_upv = { 0, 1, 0 };
 static float cam_roll, recenter_t, orbit_y = 0.6f, orbit_p = 0.25f, orbit_d = 90.0f;
 static int prev_pitch_ovr, prev_free;
 
@@ -261,7 +289,10 @@ static void rig_orbit(Camera3D* cam, int jet, float dt) {
 static void player_input(Camera3D* cam, float dt) {
     ViperMouseAim* m = &env.player_aim;
     JetState* j = &env.jets[0];
-    Vector2 md = IsWindowFocused() ? GetMouseDelta() : (Vector2){ 0, 0 };
+    Vector2 raw = IsWindowFocused() ? GetMouseDelta() : (Vector2){ 0, 0 };
+    static Vector2 md_f; float k = 1.0f - expf(-dt / 0.020f);                  /* ~20 ms smoothing against DPI jitter */
+    md_f.x += (raw.x - md_f.x) * k; md_f.y += (raw.y - md_f.y) * k;
+    Vector2 md = md_f;
     int free_look = IsKeyDown(KEY_C), padlock = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
     Vec3 nose = qrot(j->rb.q, v3(1, 0, 0));
     if (!free_look && !padlock) {
@@ -481,7 +512,7 @@ static void menu_screen(void) {
     int x = 60, y = 200;
     if (g_menu_page == 0) {
         if (button((Rectangle){ x, y, 420, 56 }, "PLAY 1v1 DUEL", "fly against the neural pilot", 0)) g_menu_page = 1;
-        if (button((Rectangle){ x, y + 66, 420, 56 }, "SPECTATE AI vs AI", g_spec_red_script ? "brain vs script  (click to cycle)" : "brain vs brain", 0)) { duel_start(g_mode, DIFF_ACE, 1); return; }
+        if (button((Rectangle){ x, y + 66, 420, 56 }, "SPECTATE AI vs AI", g_spec_red_script ? "brain vs script  (click to cycle)" : "brain vs brain", 0)) { viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); return; }
         if (button((Rectangle){ x + 430, y + 66, 110, 56 }, g_spec_red_script ? "vs SCRIPT" : "vs BRAIN", NULL, 0)) g_spec_red_script ^= 1;
         if (button((Rectangle){ x, y + 132, 420, 56 }, "CONTROLS / SETTINGS", "sensitivity, invert, FOV, lighting", 0)) g_menu_page = 2;
         if (button((Rectangle){ x, y + 198, 420, 56 }, "QUIT", NULL, 0)) g_quit = 1;
@@ -490,7 +521,7 @@ static void menu_screen(void) {
         for (int k = 0; k < 3; k++) if (button((Rectangle){ x, y + 18 + k * 62, 420, 56 }, MODE_NAMES[k], MODE_DESC[k], g_mode == k)) g_mode = k;
         DrawText("DIFFICULTY", x, y + 208, 16, LIGHTGRAY);
         for (int k = 0; k < 3; k++) if (button((Rectangle){ x, y + 230 + k * 62, 420, 56 }, DIFF_NAMES[k], DIFF_DESC[k], g_diff == k)) g_diff = k;
-        if (button((Rectangle){ x, y + 430, 205, 50 }, "LAUNCH", NULL, 0)) { duel_start(g_mode, g_diff, 0); DisableCursor(); }
+        if (button((Rectangle){ x, y + 430, 205, 50 }, "LAUNCH", NULL, 0)) viewer_reset_match(g_mode, g_diff, 0, ST_COUNTDOWN);
         if (button((Rectangle){ x + 215, y + 430, 205, 50 }, "BACK", NULL, 0)) g_menu_page = 0;
     } else {
         char b[64];
@@ -518,9 +549,9 @@ static void pause_screen(void) {
     DrawText("PAUSED", W / 2 - MeasureText("PAUSED", 48) / 2, H / 2 - 190, 48, RAYWHITE);
     int x = W / 2 - 160, y = H / 2 - 120;
     if (button((Rectangle){ x, y, 320, 48 }, "RESUME", NULL, 0)) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) DisableCursor(); }
-    if (button((Rectangle){ x, y + 58, 320, 48 }, "RESTART DUEL", NULL, 0)) { seed--; duel_start(g_mode, g_diff, g_spectate); if (!g_spectate) DisableCursor(); }
-    if (button((Rectangle){ x, y + 116, 320, 48 }, "SWITCH TO SPECTATE", NULL, 0)) { duel_start(g_mode, g_diff, 1); EnableCursor(); }
-    if (button((Rectangle){ x, y + 174, 320, 48 }, "MAIN MENU", NULL, 0)) { g_state = ST_MENU; g_menu_page = 0; duel_start(g_mode, DIFF_ACE, 1); g_state = ST_MENU; EnableCursor(); }
+    if (button((Rectangle){ x, y + 58, 320, 48 }, "RESTART DUEL", NULL, 0)) { seed--; viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN); }
+    if (button((Rectangle){ x, y + 116, 320, 48 }, "SWITCH TO SPECTATE", NULL, 0)) viewer_reset_match(g_mode, g_diff, 1, ST_COUNTDOWN);
+    if (button((Rectangle){ x, y + 174, 320, 48 }, "MAIN MENU", NULL, 0)) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
     if (button((Rectangle){ x, y + 232, 320, 48 }, "QUIT", NULL, 0)) g_quit = 1;
 }
 
@@ -538,6 +569,6 @@ static void debrief_screen(void) {
     DL("outcome         %s", g_cause[0] ? g_cause : "-");
     if (!g_spectate) { DL("shots / hits    %d / %d", g_shots, g_hits); DL("peak G pulled   %.1f", g_peak_g); }
     #undef DL
-    if (button((Rectangle){ W / 2 - 220, H / 2 + 100, 210, 50 }, "REMATCH  [R]", NULL, 0) || IsKeyPressed(KEY_R)) { duel_start(g_mode, g_diff, g_spectate); if (!g_spectate) DisableCursor(); }
-    if (button((Rectangle){ W / 2 + 10, H / 2 + 100, 210, 50 }, "MAIN MENU  [M]", NULL, 0) || IsKeyPressed(KEY_M)) { duel_start(g_mode, DIFF_ACE, 1); g_state = ST_MENU; g_menu_page = 0; EnableCursor(); }
+    if (button((Rectangle){ W / 2 - 220, H / 2 + 100, 210, 50 }, "REMATCH  [R]", NULL, 0) || IsKeyPressed(KEY_R)) viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN);
+    if (button((Rectangle){ W / 2 + 10, H / 2 + 100, 210, 50 }, "MAIN MENU  [M]", NULL, 0) || IsKeyPressed(KEY_M)) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
 }

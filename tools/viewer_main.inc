@@ -39,7 +39,7 @@ static void step_state(float dt) {
     if (g_state == ST_COUNTDOWN || (g_state == ST_MENU && g_count > 0)) {
         g_count -= dt;
         gp.hold = 1;
-        for (int i = 0; i < env.n_jets; i++) env.agent[i].intent.roe = 0;          /* weapons hold: the FCC releases nothing */
+        for (int i = 0; i < env.n_jets; i++) { env.agent[i].intent.roe = 0; env.jets[i].target = ENT_NONE; }   /* weapons hold, seekers cold */
         if (g_count <= 0) {
             gp.hold = 0;
             for (int i = 0; i < env.n_jets; i++) env.agent[i].intent.roe = 1;
@@ -57,8 +57,8 @@ static void step_state(float dt) {
         g_match_t += dt;
         game_check_end();
         if (g_result && g_match_t - g_end_t > (g_spectate || g_state == ST_MENU ? 4.0f : 2.5f)) {
-            if (g_state == ST_MENU) { duel_start(g_mode, DIFF_ACE, 1); g_state = ST_MENU; }
-            else if (g_spectate) { g_duels++; g_timeouts += !strcmp(g_cause, "TIME LIMIT"); g_duel_time += g_end_t; duel_start(g_mode, DIFF_ACE, 1); }   /* spectate: next duel */
+            if (g_state == ST_MENU) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
+            else if (g_spectate) { g_duels++; g_timeouts += !strcmp(g_cause, "TIME LIMIT"); g_duel_time += g_end_t; viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); }   /* spectate: next duel */
             else { g_state = ST_DEBRIEF; EnableCursor(); }
         }
     }
@@ -117,14 +117,17 @@ static void render(void) {
     EndDrawing();
 }
 
+#include "viewer_test.inc"
+
 int main(int argc, char** argv) {
     const char* weights = "train/checkpoints/c99/brain.bin"; int smoke = 0;
     const char* shot = NULL; const char* shot_state = "menu"; float shot_s = 8.0f;
-    int mode = MODE_WVR, diff = DIFF_ACE;
+    int mode = MODE_WVR, diff = DIFF_ACE, test_tr = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
         else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
+        else if (!strcmp(argv[i], "--test-transitions")) test_tr = 1;
         else if (!strcmp(argv[i], "--state") && i + 1 < argc) shot_state = argv[++i];
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) shot_s = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--preset") && i + 1 < argc) preset_i = atoi(argv[++i]) % 3;
@@ -146,11 +149,13 @@ int main(int argc, char** argv) {
 
     /* the menu's background: a live neural vs neural duel */
     g_mode = mode;
-    duel_start(mode, DIFF_ACE, 1); g_state = ST_MENU;
+    viper_showcase_flares = 1;                                       /* showcase-only flare model (core default off) */
+    if (test_tr) return run_transition_test();
+    viewer_reset_match(mode, DIFF_ACE, 1, ST_MENU);
     if (shot) {
-        if (!strcmp(shot_state, "duel") || !strcmp(shot_state, "pause") || !strcmp(shot_state, "debrief")) duel_start(mode, diff, 0);
-        else if (!strcmp(shot_state, "spectate")) duel_start(mode, diff, 1);
-        for (float t = 0; t < shot_s; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); update_camera(1.0f / 60.0f); fx_update(1.0f / 60.0f); }
+        if (!strcmp(shot_state, "duel") || !strcmp(shot_state, "pause") || !strcmp(shot_state, "debrief")) viewer_reset_match(mode, diff, 0, ST_COUNTDOWN);
+        else if (!strcmp(shot_state, "spectate")) viewer_reset_match(mode, diff, 1, ST_COUNTDOWN);
+        for (float t = 0; t < shot_s; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); update_camera(1.0f / 60.0f); missile_interp_frame(1.0f / 60.0f); fx_update(1.0f / 60.0f); }
         if (!strcmp(shot_state, "pause")) g_state = ST_PAUSED;
         if (!strcmp(shot_state, "debrief")) { if (!g_result) { g_result = "VICTORY"; snprintf(g_cause, sizeof g_cause, "AIM-9X SPLASH"); g_end_t = g_match_t; } g_state = ST_DEBRIEF; }
         for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (env.missiles[m].active) printf("missile %d type %d team %d target %d owner %d\n", m, env.missiles[m].type, env.missiles[m].team, env.missiles[m].target, env.missiles[m].owner);
@@ -176,7 +181,7 @@ int main(int argc, char** argv) {
         if (g_spectate && g_state != ST_MENU && IsKeyPressed(KEY_TAB)) g_spec_cam = (g_spec_cam + 1) % 3;
         if (!g_spectate && (g_state == ST_PLAYING || g_state == ST_COUNTDOWN)) player_input(&g_cam, dt);
         step_state(dt);
-        if (g_state != ST_PAUSED) fx_update(dt);
+        if (g_state != ST_PAUSED) { missile_interp_frame(dt); fx_update(dt); }
         update_camera(dt);
         render();
     }

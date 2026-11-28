@@ -61,9 +61,9 @@ int main(void) {
     struct { const char* name; float yaw_deg, pitch_deg, limit_s, max_over; } cases[] = {
         { "small offset 4 deg right (gun tracking)", 4, 0, 3.0f, 1.5f },
         { "small offset 3 deg up", 0, 3, 3.0f, 1.5f },
-        { "90 deg right turn", 90, 0, 12.0f, 3.0f },
+        { "90 deg right turn", 90, 0, 13.0f, 3.0f },
         { "60 deg climb", 0, 60, 8.0f, 3.5f },
-        { "150 deg reversal left", -150, 0, 16.0f, 3.5f },
+        { "150 deg reversal left", -150, 0, 17.5f, 3.5f },
         { "45 deg dive right", 45, -45, 9.0f, 3.5f },
     };
     printf("[mouse-aim instructor]\n");

@@ -17,8 +17,8 @@
 extern "C" {
 #endif
 
-#define VMA_PRECISION_DEG   8.0f      /* below: precision regime */
-#define VMA_MANOEUVRE_DEG   12.0f     /* above: bank-to-turn regime */
+#define VMA_PRECISION_DEG   12.0f     /* below: precision regime (pitch + coordinated yaw, roll strongly damped) */
+#define VMA_MANOEUVRE_DEG   18.0f     /* above: aggressive bank-to-turn */
 #define VMA_AIM_TAU         0.025f    /* s, low-pass of the aim set-point */
 #define VMA_TURN_GAIN       2.2f      /* 1/s: commanded path rate per rad of aim error */
 #define VMA_ROLL_GAIN       6.0f      /* 1/s: roll rate per rad of bank error (manoeuvre) */

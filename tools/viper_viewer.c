@@ -118,6 +118,7 @@ static int use_nn = 1, red_nn = 0, scen_idx = 1, level = 2;
 static Vector3 g_sun = { -0.38f, 0.42f, -0.78f };
 static float g_fog[3] = { 0.55f, 0.72f, 0.86f };
 static int fx_active, g_weapon_sel = VWPN_IR;
+static Vec3 g_mrender[VIPER_MAX_MISSILES]; static int g_mrender_on;   /* display-rate missile positions */
 static ViperBrainPilot red_pilot, blue_pilot;
 static unsigned seed = 1;
 static Pose prev_j[VIPER_MAX_JETS], prev_m[VIPER_MAX_MISSILES], prev_t[VIPER_MAX_TRAFFIC];
@@ -435,7 +436,7 @@ static void draw_world(float f, int overlay, float scale, Vector3 camera) {
     }
     for (int i = 0; i < VIPER_MAX_MISSILES; i++) {
         const MissileState* m = &env.missiles[i]; if (!m->active) continue;
-        Vec3 p = v3add(prev_m[i].pos, v3scale(v3sub(m->pos, prev_m[i].pos), f));
+        Vec3 p = g_mrender_on ? g_mrender[i] : v3add(prev_m[i].pos, v3scale(v3sub(m->pos, prev_m[i].pos), f));
         Color c = m->type == MSL_BOMB ? (Color){ 230, 200, 60, 255 } : (m->team == 0 ? (Color){ 75, 220, 255, 255 } : (Color){ 255, 65, 35, 255 });
         Vector3 center=ned2r(p), dir=norm3(ned2r(m->vel)); float s=object_scale(center,camera,500.0f,80.0f);
         float cue_width=fmaxf(0.8f,Vector3Distance(center,camera)*0.0007f);
