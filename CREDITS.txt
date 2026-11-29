@@ -1,3 +1,8 @@
+raylib 6.2
+  https://github.com/raysan5/raylib
+  Created by Ramon Santamaria. Distributed under the zlib/libpng license.
+  Used for the viewer, window, rendering and audio.
+
 Viewer fonts
 Sources: https://github.com/google/fonts/tree/main/ofl/michroma
          https://github.com/google/fonts/tree/main/ofl/aldrich
