@@ -7,6 +7,7 @@ typedef struct { int rank; float best_time; int streak, best_streak, wins, sorti
 static ModeRecord g_profile[MODE_COUNT];
 static int g_profile_writable = 1;
 static float g_vol_music = 0.6f;
+static int g_fullscreen, g_skip_brief;
 static const char* PROFILE_KEYS[MODE_COUNT] = { "wvr", "bvr", "gauntlet", "furball" };
 
 static const char* profile_path(void) {
@@ -30,6 +31,8 @@ static void profile_load(void) {
     while (fgets(line, sizeof line, f)) {
         char key[32]; ModeRecord r; float v;
         if (sscanf(line, "music %f", &v) == 1) { if (v >= 0.0f && v <= 1.0f) g_vol_music = v; continue; }
+        if (sscanf(line, "fullscreen %f", &v) == 1) { g_fullscreen = v > 0.5f; continue; }
+        if (sscanf(line, "skip_brief %f", &v) == 1) { g_skip_brief = v > 0.5f; continue; }
         if (sscanf(line, "%31s rank=%d best_time=%f streak=%d best_streak=%d wins=%d sorties=%d", key, &r.rank, &r.best_time,
                    &r.streak, &r.best_streak, &r.wins, &r.sorties) != 7) continue;
         if (r.rank < RANK_NONE || r.rank > RANK_S || !(r.best_time >= 0.0f) || r.streak < 0 || r.wins < 0 || r.sorties < 0) continue;
@@ -42,7 +45,7 @@ static void profile_save(void) {
     if (!g_profile_writable) return;
     FILE* f = fopen(profile_path(), "w");
     if (!f) { fprintf(stderr, "profile: cannot write %s\n", profile_path()); return; }
-    fprintf(f, "# VIPER showcase profile\nmusic %.2f\n", g_vol_music);
+    fprintf(f, "# VIPER showcase profile\nmusic %.2f\nfullscreen %d\nskip_brief %d\n", g_vol_music, g_fullscreen, g_skip_brief);
     for (int m = 0; m < MODE_COUNT; m++) {
         const ModeRecord* r = &g_profile[m];
         fprintf(f, "%s rank=%d best_time=%.2f streak=%d best_streak=%d wins=%d sorties=%d\n", PROFILE_KEYS[m], r->rank,

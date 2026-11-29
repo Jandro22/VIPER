@@ -72,6 +72,23 @@ ViperNN* viper_nn_load(const char* path) {
     return nn;
 }
 
+ViperNN* viper_nn_load_memory(const void* data, size_t size) {
+    const unsigned char* p = (const unsigned char*)data;
+    uint32_t hdr[9];
+    if (!p || size < 40 || memcmp(p, "VNN3", 4)) { fprintf(stderr, "viper_nn: embedded data is not a VNN3 brain\n"); return 0; }
+    memcpy(hdr, p + 4, sizeof hdr);
+    if (hdr[0] != VNN_VERSION || hdr[1] != viper_schema_hash() || hdr[7] != V2_OWN_DIM || hdr[8] != V2_ENT_DIM) {
+        fprintf(stderr, "viper_nn: SCHEMA MISMATCH in the embedded brain\n"); return 0;
+    }
+    ViperNNShape s; s.d_in = hdr[2]; s.d = hdr[3]; s.o = hdr[4]; s.h = hdr[5]; s.self_attn = hdr[6] & 1u;
+    ViperNN* nn = alloc_nn(s);
+    if (!nn) return 0;
+    nn->flags = hdr[6];
+    if (size - 40 != sizeof(float) * (size_t)nn->n) { fprintf(stderr, "viper_nn: the embedded brain has the wrong size\n"); viper_nn_free(nn); return 0; }
+    memcpy(nn->mem, p + 40, size - 40);
+    return nn;
+}
+
 ViperNN* viper_nn_random(ViperNNShape s, uint32_t seed) {
     ViperNN* nn = alloc_nn(s);
     if (!nn) return 0;

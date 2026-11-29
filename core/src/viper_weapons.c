@@ -12,6 +12,29 @@ float viper_sc_flare_age[VIPER_MAX_JETS];
 #endif
 #include "viper_sim.h"
 
+#if !defined(__CUDACC__)
+/* showcase-only shared air-to-air envelope (viper_live.h): one set of Fox-2 / Fox-3 launch limits for the player and every
+ * AI jet in the game viewer.  Off by default, so training, evaluation and the DLZ tables keep the simulator's envelope. */
+int viper_showcase_envelope = 0;
+float viper_showcase_cone(int weapon) { return weapon == VWPN_AAM ? 0.6109f /* 35 deg */ : 0.5236f /* 30 deg */; }
+float viper_showcase_range(int weapon, Vec3 shooter, const JetState* target) {
+    if (weapon == VWPN_AAM) return 26000.0f;
+    Vec3 to = v3sub(shooter, target->rb.pos);
+    float c = v3dot(target->rb.vel, to) / (fmaxf(v3len(target->rb.vel), 1.0f) * fmaxf(v3len(to), 1.0f));   /* +1 nose on, -1 tail chase */
+    float range = c < 0.0f ? 4800.0f - 1200.0f * c : 4800.0f - 600.0f * c;      /* 6.0 km rear, 4.8 km beam, 4.2 km head on */
+    return target->ab > 0.5f ? range * 1.15f : range;
+}
+static int showcase_launch_ok(const ViperEnv* e, int jet, int weapon) {
+    const JetState* j = &e->jets[jet];
+    int t = j->target;
+    if (t < 0 || t >= e->n_jets || t == jet || !e->jets[t].alive) return 0;
+    Vec3 d = v3sub(e->jets[t].rb.pos, j->rb.pos);
+    float r = v3len(d);
+    float off = r < 1.0f ? 0.0f : acosf(vclampf(v3dot(d, qrot(j->rb.q, v3(1, 0, 0))) / r, -1.0f, 1.0f));
+    return off <= viper_showcase_cone(weapon) + 1e-3f && r <= viper_showcase_range(weapon, j->rb.pos, &e->jets[t]);
+}
+#endif
+
 typedef struct { float burn, boost_t, a_boost, a_sus, maxg, N, fov, fuse, pk, life; } MslParams;
 static const MslParams MP[6] = {
     {0},
@@ -136,6 +159,9 @@ static int air_target_ok(const ViperEnv* e, int jet, int t, float max_off, float
 int viper_weapon_fire(ViperEnv* e, int jet, int weapon) {
     JetState* j = &e->jets[jet];
     if (!j->alive) return 0;
+#if !defined(__CUDACC__)
+    if (viper_showcase_envelope && (weapon == VWPN_AAM || weapon == VWPN_IR) && !showcase_launch_ok(e, jet, weapon)) return 0;
+#endif
     switch (weapon) {
     case VWPN_GUN:
         if (j->gun_rounds < 10) return 0;

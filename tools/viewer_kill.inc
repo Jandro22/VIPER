@@ -69,7 +69,7 @@ static void wreck_impact(Wreck* w) {
             fx_emit(BK_SMOKE, p, v, frnd(1.8f, 4.2f), 4.0f, frnd(14, 26), (Color){ 235, 242, 246, 255 }, .75f);
         }
         for (int k = 0; k < 10; k++) fx_emit(BK_FIRE, p, (Vector3){ frnd(-14, 14), frnd(4, 22), frnd(-14, 14) }, frnd(.3f, .8f), 5, 16, WHITE, 1.0f);
-        w->column = 1.5f;
+        w->column = 3.5f;
     } else {
         Vector3 lift = { p.x, p.y + 10.0f, p.z };
         fx_fireball(lift, 1.25f, (Vector3){ 0, 38, 0 });
@@ -175,6 +175,24 @@ static void kill_update(float dt) {
                 }
             }
         }
+    }
+}
+
+/* an orbiting eye that always sees the wreck: the aim point stays above the surface and the eye climbs over any ridge
+ * between them (a jet that flew into a mountainside used to leave the camera staring into the rock) */
+static void kill_frame_wreck(Vector3* at, Vector3* eye) {
+    Vec3 a = v3(-at->z, at->x, -at->y);
+    at->y = fmaxf(at->y, fmaxf(viper_ground_height(&env.world, a.x, a.y), g_water_level) + 14.0f);
+    Vec3 e = v3(-eye->z, eye->x, -eye->y);
+    eye->y = fmaxf(eye->y, fmaxf(viper_ground_height(&env.world, e.x, e.y), g_water_level) + 30.0f);
+    for (int k = 0; k < 24; k++) {
+        int clear = 1;
+        for (int s = 1; s < 16 && clear; s++) {
+            Vector3 p = Vector3Lerp(*at, *eye, s / 16.0f);
+            clear = p.y > viper_ground_height(&env.world, -p.z, p.x) + 4.0f;
+        }
+        if (clear) return;
+        eye->y += 35.0f;
     }
 }
 

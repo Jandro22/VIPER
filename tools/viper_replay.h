@@ -44,7 +44,8 @@ static struct {
     char name[REPLAY_JETS][16];
     uint8_t team[REPLAY_JETS];
     /* 3D playback */
-    int view, hud_off, focus, fx_dirty;
+    int view, hud_off, focus, fx_dirty, scrubbing, orbiting;
+    Vector2 press;
     float fx_cursor, orbit_yaw, orbit_pitch, orbit_dist;
     Camera3D cam;
     const char* shot_name;
@@ -259,7 +260,7 @@ static void replay_open(int end) {
     replay.speed = 1;
     replay.playing = !end;
     replay.auto_frame = 1;
-    replay.hud_off = 0; replay.focus = 0; replay.fx_dirty = 1;
+    replay.hud_off = 0; replay.focus = 0; replay.fx_dirty = 1; replay.scrubbing = replay.orbiting = 0;
     replay.orbit_yaw = .7f; replay.orbit_pitch = .22f; replay.orbit_dist = 110;
     replay.shot_name = ""; replay.shot_jet = 0;
     viewer_cursor(1);
@@ -302,28 +303,66 @@ static void replay_cycle_focus(void) {
 
 static void replay_camera(void);
 
+/* one layout for drawing and clicking: view tabs along the top, scrubber and buttons in a bar that always keeps a margin
+ * above the bottom edge, whatever the window size */
+typedef struct { Rectangle tab[RV_COUNT], bar, track, play, speed[3], hud, rematch, back; } ReplayUI;
+static ReplayUI replay_ui(void) {
+    ReplayUI u;
+    float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
+    float tw = vclampf((W - 640.0f) / RV_COUNT, 104.0f, 150.0f), tx = floorf((W - tw * RV_COUNT) * .5f);
+    for (int v = 0; v < RV_COUNT; ++v) u.tab[v] = (Rectangle){ tx + v * tw, 22, tw - 4, 30 };
+    u.bar = (Rectangle){ 24, H - 108, W - 48, 84 };                      /* 24 px clear below */
+    u.track = (Rectangle){ 44, u.bar.y + 8, W - 88, 26 };
+    float by = u.bar.y + 42;
+    u.play = (Rectangle){ 44, by, 118, 30 };
+    for (int k = 0; k < 3; ++k) u.speed[k] = (Rectangle){ 172.0f + k * 50, by, 46, 30 };
+    u.back = (Rectangle){ W - 44 - 112, by, 112, 30 };
+    u.rematch = (Rectangle){ u.back.x - 136, by, 130, 30 };
+    u.hud = (Rectangle){ u.rematch.x - 106, by, 100, 30 };
+    return u;
+}
+
+static void replay_toggle_play(void) {
+    if (!replay.playing && replay.cursor >= replay_end()) replay.cursor = 0;
+    replay.playing ^= 1;
+}
+
 static void replay_update(float dt) {
-    if (IsKeyPressed(KEY_ESCAPE)) { replay_close(); return; }
+    if (g_controls) return;                             /* the controls sheet is up */
+    if (IsKeyPressed(KEY_ESCAPE) && !g_esc_used) { replay_close(); return; }
     if (IsKeyPressed(KEY_R)) { viewer_reset_match(g_mode,g_diff,g_spectate,ST_COUNTDOWN); return; }
     if (IsKeyPressed(KEY_C)) replay_set_view((replay.view + 1) % RV_COUNT);
     if (IsKeyPressed(KEY_H)) replay.hud_off ^= 1;
     if (IsKeyPressed(KEY_TAB)) replay_cycle_focus();
-    if (IsKeyPressed(KEY_SPACE)) {
-        if (!replay.playing && replay.cursor >= replay_end()) replay.cursor = 0;
-        replay.playing ^= 1;
-    }
+    if (IsKeyPressed(KEY_SPACE)) replay_toggle_play();
     if (IsKeyPressed(KEY_ONE)) replay.speed = 1;
     if (IsKeyPressed(KEY_TWO)) replay.speed = 2;
     if (IsKeyPressed(KEY_THREE)) replay.speed = 4;
     if (IsKeyPressed(KEY_F)) replay.auto_frame ^= 1;
     if (IsKeyPressed(KEY_LEFT)) { replay.cursor -= 10; replay.playing = 0; }
     if (IsKeyPressed(KEY_RIGHT)) { replay.cursor += 10; replay.playing = 0; }
-    if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !IsWindowHidden()) {
-        Vector2 point = GetMousePosition();
-        if (point.y > GetScreenHeight()-66) {
-            replay.cursor = (point.x-36)*replay_end()/fmaxf(GetScreenWidth()-72.f,1);
+    if (!IsWindowHidden() || g_test_mouse) {
+        ReplayUI u = replay_ui();
+        Vector2 point = viewer_mouse();
+        if (viewer_mouse_pressed()) {
+            replay.press = point; replay.scrubbing = replay.orbiting = 0;
+            if (replay.hud_off) replay.orbiting = 1;
+            else {
+                int used = 0;
+                for (int v = 0; v < RV_COUNT; ++v) if (CheckCollisionPointRec(point, u.tab[v])) { replay_set_view(v); audio_ui_click(); used = 1; }
+                if (CheckCollisionPointRec(point, u.play)) { replay_toggle_play(); audio_ui_click(); used = 1; }
+                for (int k = 0; k < 3; ++k) if (CheckCollisionPointRec(point, u.speed[k])) { replay.speed = (float)(1 << k); audio_ui_click(); used = 1; }
+                if (CheckCollisionPointRec(point, u.hud)) { replay.hud_off = 1; audio_ui_click(); used = 1; }
+                if (CheckCollisionPointRec(point, u.rematch)) { audio_ui_confirm(); viewer_reset_match(g_mode,g_diff,g_spectate,ST_COUNTDOWN); return; }
+                if (CheckCollisionPointRec(point, u.back)) { audio_ui_click(); replay_close(); return; }
+                if (CheckCollisionPointRec(point, u.track)) replay.scrubbing = 1;
+                else if (!used && !CheckCollisionPointRec(point, u.bar)) replay.orbiting = 1;
+            }
+        }
+        if (replay.scrubbing && viewer_mouse_down()) {
+            replay.cursor = (point.x - u.track.x) / u.track.width * replay_end();
             replay.playing = 0;
-        } else {
+        } else if (replay.orbiting && viewer_mouse_down()) {
             Vector2 movement = GetMouseDelta();
             if (replay.view == RV_HOLOGRAM) {
                 replay.yaw -= movement.x*.006f;
@@ -332,6 +371,10 @@ static void replay_update(float dt) {
                 replay.orbit_yaw -= movement.x*.005f;
                 replay.orbit_pitch = vclampf(replay.orbit_pitch+movement.y*.005f,-1.3f,1.4f);
             }
+        }
+        if (viewer_mouse_released()) {
+            if (replay.hud_off && replay.orbiting && Vector2Distance(point, replay.press) < 6) replay.hud_off = 0;   /* a plain click brings the HUD back */
+            replay.scrubbing = replay.orbiting = 0;
         }
     }
     float wheel = GetMouseWheelMove();
@@ -380,6 +423,7 @@ static void replay_kill_shot(Camera3D* c, int victim, int k, float t, float radi
     Vector3 at = replay_wreck_position(victim, k, t);
     float age = (t - k) * .1f, angle = .9f + victim * 1.7f + age * .45f;
     c->position = Vector3Add(at, (Vector3){ radius * cosf(angle), radius * .22f + 5.0f * age, radius * sinf(angle) });
+    kill_frame_wreck(&at, &c->position);
     c->target = at; c->fovy = 52;
 }
 
@@ -409,8 +453,9 @@ static void replay_camera(void) {
             Vector3 p = ned2r(ms->pos), d = norm3(ned2r(ms->vel));
             Vector3 side = norm3(Vector3CrossProduct(d, c.up)), up = Vector3CrossProduct(side, d);
             replay.shot_name = "MISSILE TRACK"; replay.shot_jet = ms->owner >= 0 ? ms->owner : 0;
-            c.position = Vector3Add(Vector3Subtract(p, Vector3Scale(d, 10.5f)), Vector3Add(Vector3Scale(up, 2.3f), Vector3Scale(side, 3.4f)));
-            c.target = Vector3Add(p, Vector3Scale(d, 55.0f)); c.fovy = 60;
+            float young = 1.0f - vclampf((ms->age - 0.3f) / 1.4f, 0.0f, 1.0f); young *= young;
+            c.position = Vector3Add(Vector3Subtract(p, Vector3Scale(d, 10.5f)), Vector3Add(Vector3Scale(up, 2.3f + 8.0f * young), Vector3Scale(side, 3.4f + 24.0f * young)));
+            c.target = Vector3Add(p, Vector3Scale(d, 55.0f - 48.0f * young)); c.fovy = 60;
         } else if (n) {
             int i = alive[seg % n], shot = seg % 4;
             ReplayJet s = replay_sample(i, t);
@@ -518,25 +563,51 @@ static Color replay_colour(int i) {
     return replay.team[i] ? red[nth & 1] : blue[nth & 1];
 }
 
-static void replay_timeline(void) {
-    int W = GetScreenWidth(), H = GetScreenHeight();
+static void replay_button(Rectangle r, const char* label, int selected, int size) {
+    int hover = CheckCollisionPointRec(viewer_mouse(), r);
+    DrawRectangleRec(r, selected ? (Color){ 226, 240, 255, 240 } : hover ? (Color){ 52, 98, 150, 230 } : (Color){ 6, 16, 34, 205 });
+    DrawRectangleLinesEx(r, 1, (Color){ 154, 209, 255, selected || hover ? 255 : 120 });
+    while (size > 9 && MeasureText(label, size) > r.width - 8) --size;
+    DrawText(label, (int)(r.x + (r.width - MeasureText(label, size)) * .5f), (int)(r.y + (r.height - size) * .5f), size,
+             selected ? (Color){ 6, 16, 34, 255 } : (Color){ 220, 238, 255, 255 });
+}
+
+/* view tabs, timeline scrubber and transport buttons, shared by all five views */
+static void replay_controls(void) {
+    ReplayUI u = replay_ui();
     Color ice={153,214,255,255}, amber={255,189,91,255};
-    int left=36, width=W-72, y=H-57;
+    for (int v = 0; v < RV_COUNT; ++v) replay_button(u.tab[v], v == RV_DIRECTOR ? "3D DIRECTOR" : v == RV_CHASE_BLUE ? "CHASE BLUE" :
+                                                     v == RV_CHASE_RED ? "CHASE RED" : v == RV_ORBIT ? "FREE ORBIT" : "HOLOGRAM", replay.view == v, 13);
+    DrawRectangleRec(u.bar, (Color){ 3, 10, 24, 190 });
+    DrawRectangleLinesEx(u.bar, 1, Fade(ice, .35f));
     float end = fmaxf(1.0f, replay_end());
-    DrawLine(left,y,left+width,y,ice);
+    int left = (int)u.track.x, width = (int)u.track.width, y = (int)(u.track.y + u.track.height * .5f);
+    DrawRectangle(left, y - 1, width, 2, Fade(ice, .45f));
+    DrawRectangle(left, y - 2, (int)(width * replay.cursor / end), 4, ice);
     for (int k=0;k<replay.count;++k) {
         int flags = 0;
         for (int i = 0; i < REPLAY_JETS; ++i) flags |= replay.frame[k].jet[i].events;
         if (!flags && k!=replay.merge_frame) continue;
-        Color tick=flags&RP_KILL?RED:flags&RP_LAUNCH?amber:flags&RP_FLARE?RAYWHITE:ice;
-        int x=left+(int)(k*width/end);
-        DrawLine(x,y-(flags&RP_KILL?11:7),x,y+6,tick);
+        Color tick=flags&RP_KILL?(Color){255,62,90,255}:flags&RP_LAUNCH?amber:flags&RP_FLARE?Fade(RAYWHITE,.55f):ice;
+        int x=left+(int)(k*width/end), h = flags & RP_KILL ? 20 : flags & RP_LAUNCH ? 13 : 8;
+        DrawRectangle(x, y - h / 2, flags & RP_KILL ? 3 : 1, h, tick);
     }
-    DrawRectangle(left+(int)(replay.cursor*width/end)-2,y-9,5,19,RAYWHITE);
-    DrawText(TextFormat("[SPACE] %s   [LEFT/RIGHT] 1 S   [1/2/3] %.0fX   [C] VIEW MODE: %s%s   [H] HUD   [R] REMATCH   [ESC] BACK",
-                        replay.playing?"PAUSE":"PLAY",replay.speed,REPLAY_VIEWS[replay.view],
-                        replay.view==RV_HOLOGRAM?(replay.auto_frame?"   [F] AUTO":"   [F] FIXED"):replay.view==RV_DIRECTOR?"":"   [TAB] JET"),left,y+15,13,ice);
+    int hx = left + (int)(replay.cursor * width / end);
+    DrawRectangle(hx - 3, y - 11, 6, 22, RAYWHITE);
+    replay_button(u.play, replay.playing ? "PAUSE  [SPACE]" : "PLAY  [SPACE]", 0, 13);
+    for (int k = 0; k < 3; ++k) replay_button(u.speed[k], k == 0 ? "1X" : k == 1 ? "2X" : "4X", replay.speed == (float)(1 << k), 13);
+    replay_button(u.hud, "HIDE HUD  [H]", 0, 12);
+    replay_button(u.rematch, "REMATCH  [R]", 0, 12);
+    replay_button(u.back, "BACK  [ESC]", 0, 12);
+    const char* clock = TextFormat("%05.1f / %05.1f S", replay.cursor * .1f, replay_end() * .1f);
+    int cx = (int)u.speed[2].x + 62, room = (int)u.hud.x - cx - 12;
+    if (MeasureText(clock, 15) < room) DrawText(clock, cx, (int)u.play.y + 8, 15, ice);
+    const char* keys = "[LEFT/RIGHT] 1 S   [C] NEXT VIEW   [TAB] JET";
+    int used = MeasureText(clock, 15) + 26;
+    if (MeasureText(keys, 11) < room - used) DrawText(keys, cx + used, (int)u.play.y + 10, 11, Fade(ice, .75f));
 }
+
+static void viewer_end_frame(void);
 
 static void replay_render_3d(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
@@ -544,19 +615,19 @@ static void replay_render_3d(void) {
     render_world(replay.cam, lead.pos, -1);
     cloud_overlay();
     if (!replay.hud_off) {
+        ReplayUI u = replay_ui();
         if (replay.view == RV_DIRECTOR) {
-            DrawRectangle(0, 0, W, 34, (Color){ 0, 0, 0, 215 });
-            DrawRectangle(0, H - 92, W, 92, (Color){ 0, 0, 0, 215 });
-        } else DrawRectangleGradientV(0, H - 100, W, 100, (Color){ 0, 0, 0, 0 }, (Color){ 0, 0, 0, 190 });
+            DrawRectangle(0, 0, W, 64, (Color){ 0, 0, 0, 215 });
+            DrawRectangle(0, (int)u.bar.y - 10, W, H - (int)u.bar.y + 10, (Color){ 0, 0, 0, 215 });
+        } else DrawRectangleGradientV(0, 0, W, 80, (Color){ 0, 0, 0, 150 }, (Color){ 0, 0, 0, 0 });
         int i = replay.shot_jet;
         ReplayJet s = replay_sample(i, replay.cursor);
-        DrawText(TextFormat("REPLAY THEATER  //  %s", REPLAY_VIEWS[replay.view]), 36, 10, 15, RAYWHITE);
-        const char* clock = TextFormat("%05.1f / %05.1f S", replay.cursor * .1f, replay_end() * .1f);
-        DrawText(clock, W - 36 - MeasureText(clock, 15), 10, 15, RAYWHITE);
-        DrawRectangle(36, H - 134, 4, 34, replay_colour(i));
-        DrawText(g_callsign[i], 48, H - 136, 20, RAYWHITE);
+        if (u.tab[0].x > 230) DrawText("REPLAY THEATER", 36, 30, 15, RAYWHITE);
+        int ny = (int)u.bar.y - 62;
+        DrawRectangle(36, ny + 2, 4, 36, replay_colour(i));
+        DrawText(g_callsign[i], 48, ny, 20, RAYWHITE);
         DrawText(s.health > 0 ? TextFormat("%s   M %.2f   %.1f G   %.0f M", replay.shot_name, s.mach, s.g, -s.pos.z)
-                              : TextFormat("%s   AIRCRAFT LOST", replay.shot_name), 48, H - 114, 12, replay_colour(i));
+                              : TextFormat("%s   AIRCRAFT LOST", replay.shot_name), 48, ny + 24, 12, replay_colour(i));
         if (replay.view != RV_DIRECTOR) for (int k = 0; k < REPLAY_JETS; ++k) {
             ReplayJet o = replay_sample(k, replay.cursor);
             if (k == i || !o.present || o.health <= 0) continue;
@@ -566,9 +637,115 @@ static void replay_render_3d(void) {
                 DrawText(g_callsign[k], (int)sc.x - MeasureText(g_callsign[k], 11) / 2, (int)sc.y - 24, 11, replay_colour(k));
             }
         }
-        replay_timeline();
+        replay_controls();
     }
-    EndDrawing();
+    viewer_end_frame();
+}
+
+/* ------------------------------------------------------------------ the hologram, drawn as anti-aliased screen-space vectors */
+typedef struct { Matrix m; float W, H; } HoloView;
+static int holo_project(const HoloView* v, Vector3 p, Vector2* s) {
+    const Matrix* m = &v->m;
+    float x = m->m0 * p.x + m->m4 * p.y + m->m8 * p.z + m->m12, y = m->m1 * p.x + m->m5 * p.y + m->m9 * p.z + m->m13;
+    float w = m->m3 * p.x + m->m7 * p.y + m->m11 * p.z + m->m15;
+    if (w < 60.0f) return 0;
+    s->x = (x / w * .5f + .5f) * v->W; s->y = (.5f - y / w * .5f) * v->H;
+    return s->x > -200 && s->y > -200 && s->x < v->W + 200 && s->y < v->H + 200;
+}
+
+/* a polyline with soft edges: opaque down the middle, clear at both sides, brightness running from a0 at the tail to a1 */
+static void holo_strip(const Vector2* p, int n, float half, Color c, float a0, float a1) {
+    if (n < 2) return;
+    Vector2 pl = { 0 }, pr = { 0 }, pc = { 0 }; unsigned char pa = 0;
+    rlBegin(RL_TRIANGLES);
+    for (int k = 0; k < n; ++k) {
+        Vector2 d = Vector2Subtract(p[k + 1 < n ? k + 1 : k], p[k > 0 ? k - 1 : k]);
+        float len = sqrtf(d.x * d.x + d.y * d.y);
+        Vector2 nn = len > 1e-4f ? (Vector2){ -d.y / len, d.x / len } : (Vector2){ 0, 1 };
+        Vector2 l = { p[k].x + nn.x * half, p[k].y + nn.y * half }, r = { p[k].x - nn.x * half, p[k].y - nn.y * half };
+        unsigned char a = (unsigned char)(c.a * (a0 + (a1 - a0) * (float)k / (float)(n - 1)));
+        #define HV(q, alpha) do { rlColor4ub(c.r, c.g, c.b, alpha); rlVertex2f((q).x, (q).y); } while (0)
+        if (k) {
+            rlCheckRenderBatchLimit(12);
+            HV(pl, 0); HV(pc, pa); HV(p[k], a);   HV(pl, 0); HV(p[k], a); HV(l, 0);
+            HV(pc, pa); HV(pr, 0); HV(r, 0);      HV(pc, pa); HV(r, 0); HV(p[k], a);
+        }
+        #undef HV
+        pl = l; pr = r; pc = p[k]; pa = a;
+    }
+    rlEnd();
+}
+
+static void holo_ring(Vector2 c, float r, float half, Color col) {
+    Vector2 p[66];
+    for (int k = 0; k < 66; ++k) { float a = 6.2831853f * k / 64.0f; p[k] = (Vector2){ c.x + cosf(a) * r, c.y + sinf(a) * r }; }
+    holo_strip(p, 66, half, col, 1, 1);
+}
+
+static Texture2D holo_dot_texture(void) {
+    static Texture2D dot;
+    if (!dot.id) {
+        Image img = GenImageColor(32, 32, BLANK);
+        for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+            float dx = (x - 15.5f) / 15.5f, dy = (y - 15.5f) / 15.5f, d = sqrtf(dx * dx + dy * dy);
+            ImageDrawPixel(&img, x, y, (Color){ 255, 255, 255, (unsigned char)(255 * vclampf((1.0f - d) * 2.2f, 0, 1)) });
+        }
+        dot = LoadTextureFromImage(img); UnloadImage(img);
+        GenTextureMipmaps(&dot); SetTextureFilter(dot, TEXTURE_FILTER_TRILINEAR);
+    }
+    return dot;
+}
+
+#define HOLO_N 121
+/* evenly spaced terrain dot grid on a world-anchored lattice, with elevation contours picking out the ridges */
+static void holo_terrain(const HoloView* view, Vector3 center, float radius, Vector3 eye) {
+    static float height[HOLO_N][HOLO_N]; static Vector2 scr[HOLO_N][HOLO_N]; static unsigned char seen[HOLO_N][HOLO_N];
+    static float cached_x = 1e30f, cached_z, cached_step; static const float* cached_map; static unsigned cached_seed;
+    float step = 200.0f * fmaxf(1.0f, roundf(radius / 64.0f / 200.0f));
+    float x0 = (floorf(center.x / step) - HOLO_N / 2) * step, z0 = (floorf(center.z / step) - HOLO_N / 2) * step;
+    if (x0 != cached_x || z0 != cached_z || step != cached_step || cached_map != env.world.heightmap || cached_seed != seed) {
+        for (int a = 0; a < HOLO_N; ++a) for (int b = 0; b < HOLO_N; ++b)
+            height[a][b] = replay_ground((Vector3){ x0 + a * step, 0, z0 + b * step });
+        cached_x = x0; cached_z = z0; cached_step = step; cached_map = env.world.heightmap; cached_seed = seed;
+    }
+    float sea = g_water_level, reach = step * (HOLO_N / 2 - 1);
+    static float fade[HOLO_N][HOLO_N];
+    for (int a = 0; a < HOLO_N; ++a) for (int b = 0; b < HOLO_N; ++b) {
+        Vector3 p = { x0 + a * step, fmaxf(height[a][b], sea), z0 + b * step };
+        seen[a][b] = (unsigned char)holo_project(view, p, &scr[a][b]);
+        float dx = p.x - center.x, dz = p.z - center.z, d = sqrtf(dx * dx + dz * dz) / reach;
+        float edge = 1.0f - cl_smooth(.52f, .98f, d);
+        float far_ = 1.0f - .55f * vclampf((Vector3Distance(p, eye) - radius * .8f) / (radius * 1.4f), 0, 1);
+        fade[a][b] = edge * far_;
+    }
+    Texture2D dot = holo_dot_texture();
+    Rectangle src = { 0, 0, 32, 32 };
+    for (int a = 1; a < HOLO_N - 1; ++a) for (int b = 1; b < HOLO_N - 1; ++b) {
+        if (!seen[a][b] || fade[a][b] < .03f) continue;
+        float h = height[a][b], peak = vclampf((h - sea) / 2600.0f, 0, 1);
+        float shade_ = vclampf(.62f - (height[a + 1][b] - height[a - 1][b] + .7f * (height[a][b + 1] - height[a][b - 1])) / (step * 2.6f), .22f, 1.0f);
+        Color c = h <= sea ? (Color){ 28, 74, 168, (unsigned char)(110 * fade[a][b]) }
+                           : (Color){ (unsigned char)(34 + 120 * peak * shade_), (unsigned char)fminf(250.0f, 104 + 140 * peak * shade_ + 30 * shade_), 255,
+                                      (unsigned char)((105 + 150 * shade_) * fade[a][b]) };
+        float size = h <= sea ? 2.4f : 3.0f + 1.2f * peak;
+        DrawTexturePro(dot, src, (Rectangle){ scr[a][b].x - size * .5f, scr[a][b].y - size * .5f, size, size }, (Vector2){ 0 }, 0, c);
+    }
+    /* contour lines every 450 m (marching squares on the same lattice) */
+    for (int level = 1; level <= 8; ++level) {
+        float iso = sea + 60.0f + 450.0f * (level - 1);
+        for (int a = 0; a < HOLO_N - 1; ++a) for (int b = 0; b < HOLO_N - 1; ++b) {
+            if (!(seen[a][b] && seen[a + 1][b] && seen[a][b + 1] && seen[a + 1][b + 1]) || fade[a][b] < .06f) continue;
+            const int ca[4] = { a, a + 1, a + 1, a }, cb[4] = { b, b, b + 1, b + 1 };
+            Vector2 cut[4]; int n = 0;
+            for (int e = 0; e < 4; ++e) {
+                float h0 = height[ca[e]][cb[e]], h1 = height[ca[(e + 1) & 3]][cb[(e + 1) & 3]];
+                if ((h0 < iso) == (h1 < iso)) continue;
+                cut[n++] = Vector2Lerp(scr[ca[e]][cb[e]], scr[ca[(e + 1) & 3]][cb[(e + 1) & 3]], (iso - h0) / (h1 - h0));
+            }
+            Color c = { 70, 168, 255, (unsigned char)((level >= 4 ? 96 : 54) * fade[a][b]) };
+            for (int k = 0; k + 1 < n; k += 2) DrawLineV(cut[k], cut[k + 1], c);
+        }
+    }
 }
 
 static void replay_render(void) {
@@ -583,133 +760,150 @@ static void replay_render(void) {
     for (int i = 0; i < n_jets; ++i) if (frame->jet[i].health > 0) { mean = Vector3Add(mean, aircraft[i]); ++living; }
     if (living) mean = Vector3Scale(mean, 1.0f / living); else mean = aircraft[0];
     for (int i = 0; i < n_jets; ++i) if (frame->jet[i].health > 0) spread = fmaxf(spread, 2.0f * Vector3Distance(aircraft[i], mean));
-    Color ice={153,214,255,255};
+    Color ice={153,214,255,255}, amber={255,189,91,255};
     Vector3 center = replay.auto_frame ? mean : ned2r(replay.frame[0].jet[0].pos);
     center.y *= .38f;
     float radius = replay.zoom*fmaxf(1,spread/20000.f);
-    Camera3D camera = {0};
-    camera.target = center;
-    camera.position = Vector3Add(center,(Vector3){cosf(replay.yaw)*cosf(replay.pitch)*radius,sinf(replay.pitch)*radius,sinf(replay.yaw)*cosf(replay.pitch)*radius});
-    camera.up = (Vector3){0,1,0}; camera.fovy = 47; camera.projection = CAMERA_PERSPECTIVE;
+    Vector3 eye = Vector3Add(center,(Vector3){cosf(replay.yaw)*cosf(replay.pitch)*radius,sinf(replay.pitch)*radius,sinf(replay.yaw)*cosf(replay.pitch)*radius});
+    Camera3D camera = { eye, center, { 0, 1, 0 }, 47, CAMERA_PERSPECTIVE };
+    HoloView view = { MatrixMultiply(MatrixLookAt(eye, center, camera.up), MatrixPerspective(47.0f * DEG2RAD, (double)W / H, 20.0, 140000.0)), (float)W, (float)H };
     BeginDrawing();
-    DrawRectangleGradientV(0,0,W,H,(Color){2,9,24,255},(Color){5,22,51,255});
-    rlSetClipPlanes(20,140000);
-    BeginMode3D(camera);
-    const int grid_step = 450, grid_radius = 39;
-    float x0 = floorf(center.x/grid_step)*grid_step, z0 = floorf(center.z/grid_step)*grid_step;
-    rlBegin(RL_LINES);
-    for (int a=-grid_radius; a<=grid_radius; ++a) {
-        for (int b=-grid_radius; b<=grid_radius; ++b) {
-            Vector3 p = {x0+a*grid_step,0,z0+b*grid_step};
-            p.y = replay_ground(p);
-            float peak = vclampf((p.y+350)/3700,0,1);
-            float edge = 1.f-.53f*(float)(abs(a)>abs(b)?abs(a):abs(b))/grid_radius;
-            rlColor4ub((unsigned char)(18+43*peak),(unsigned char)((70+115*peak)*edge),(unsigned char)((156+90*peak)*edge),255);
-            rlVertex3f(p.x-30,p.y,p.z); rlVertex3f(p.x+30,p.y,p.z);
-        }
-    }
-    rlEnd();
-    for (int k=1;k<=index;++k) {
-        const ReplayFrame* curr=&replay.frame[k];
-        const ReplayFrame* last=curr-1;
-        for (int i=0;i<n_jets;++i) {
-            const ReplayJet* j=&curr->jet[i];
-            if (j->gen != last->jet[i].gen || last->jet[i].health <= 0) continue;
-            Vector3 p = ned2r(j->pos);
-            DrawLine3D(ned2r(last->jet[i].pos),p,replay_colour(i));
-            if (j->ref != last->jet[i].ref || j->events) {
-                Color event = j->events&RP_KILL ? RED : j->events&RP_LAUNCH ? (Color){255,189,91,255} : j->events&RP_FLARE ? RAYWHITE : replay_colour(i);
-                DrawCircle3D(p,j->events?160.f:65.f,(Vector3){1,0,0},90,event);
-                if (j->events&(RP_LAUNCH|RP_KILL)) replay_drop(p,Fade(event,.5f));
-            }
-        }
-        if ((k&1) == 0) continue;
-        for (int q=0;q<curr->missile_count;++q) {
-            const ReplayMissile* m=&replay.missile[curr->missile_start+q];
-            for (int p=0;p<last->missile_count;++p) {
-                const ReplayMissile* before=&replay.missile[last->missile_start+p];
-                if (m->serial==before->serial) {
-                    DrawLine3D(ned2r(before->pos),ned2r(m->pos),m->team?ORANGE:(Color){255,189,91,255});
-                    break;
-                }
-            }
-        }
-    }
-    /* faint bloom around the flight ribbons and the splash rings */
-    rlDrawRenderBatchActive(); rlDisableDepthMask(); rlDisableBackfaceCulling(); BeginBlendMode(BLEND_ADDITIVE);
-    for (int i=0;i<n_jets;++i) {
+    DrawRectangleGradientV(0,0,W,H,(Color){2,8,22,255},(Color){4,20,48,255});
+    rlDrawRenderBatchActive(); rlDisableBackfaceCulling();
+    BeginBlendMode(BLEND_ADDITIVE);
+    holo_terrain(&view, center, radius, eye);
+    static Vector2 path[REPLAY_FRAMES + 1];
+    /* flight ribbons: one continuous glow per aircraft (split only where a wave replaced it or it was lost) */
+    for (int i = 0; i < n_jets; ++i) {
         Color c = replay_colour(i);
-        for (int k=3;k<=index;k+=3) {
-            const ReplayJet* a=&replay.frame[k-3].jet[i], * b=&replay.frame[k].jet[i];
-            if (a->gen != b->gen || a->health <= 0) continue;
-            float fresh = vclampf(1.0f - (index-k)/600.0f, .35f, 1.0f);
-            bold_segment(ned2r(a->pos),ned2r(b->pos),camera.position,radius*.0050f,Fade(c,.14f*fresh));
-            bold_segment(ned2r(a->pos),ned2r(b->pos),camera.position,radius*.0017f,Fade(c,.26f*fresh));
+        int n = 0;
+        for (int k = 0; k <= index + 1; ++k) {
+            Vector3 p; int ok = 0, split = k > 0 && k <= index && replay.frame[k].jet[i].gen != replay.frame[k - 1].jet[i].gen;
+            if (k <= index) { const ReplayJet* j = &replay.frame[k].jet[i]; p = ned2r(j->pos); ok = j->present && (k == 0 || replay.frame[k - 1].jet[i].health > 0 || split); }
+            else { p = aircraft[i]; ok = frame->jet[i].health > 0; }
+            Vector2 s_;
+            if (ok) ok = holo_project(&view, p, &s_);
+            if ((!ok || split || k == index + 1) && n) {
+                if (ok && !split && k == index + 1) path[n++] = s_;
+                float tail = vclampf(1.0f - n / 900.0f, .28f, .75f);
+                holo_strip(path, n, 7.0f, (Color){ c.r, c.g, c.b, 58 }, tail * .6f, 1);
+                holo_strip(path, n, 1.7f, (Color){ c.r, c.g, c.b, 245 }, tail, 1);
+                n = 0;
+                if (!ok || k == index + 1) continue;
+            }
+            if (ok && (!n || fabsf(s_.x - path[n - 1].x) + fabsf(s_.y - path[n - 1].y) > 2.2f)) path[n++] = s_;
         }
     }
-    for (int k=0;k<=index;++k) for (int i=0;i<n_jets;++i) if (replay.frame[k].jet[i].events&RP_KILL) {
-        Vector3 p = ned2r(replay.frame[k].jet[i].pos);
-        float age = (replay.cursor-k)*.1f, grow = 1.0f-expf(-1.7f*fmaxf(age,0.0f)), pulse = vclampf(1.0f-age/3.0f,0,1);
-        Vector3 ax = {1,0,0}, az = {0,0,1};
-        ring_strip(p,ax,az,260.0f+460.0f*grow,120.0f,(Color){232,24,58,235});
-        if (pulse > 0) ring_strip(p,ax,az,360.0f+1800.0f*grow,80.0f+230.0f*grow,(Color){255,40,72,(unsigned char)(230*pulse)});
+    /* missile tracks */
+    for (int k = 2; k <= index; k += 2) {
+        const ReplayFrame* curr = &replay.frame[k], * last = curr - 2;
+        for (int q = 0; q < curr->missile_count; ++q) {
+            const ReplayMissile* m = &replay.missile[curr->missile_start + q];
+            for (int p = 0; p < last->missile_count; ++p) {
+                const ReplayMissile* b = &replay.missile[last->missile_start + p];
+                if (m->serial != b->serial) continue;
+                Vector2 a_, b_;
+                if (holo_project(&view, ned2r(b->pos), &a_) && holo_project(&view, ned2r(m->pos), &b_)) {
+                    Vector2 seg[2] = { a_, b_ };
+                    holo_strip(seg, 2, 1.3f, m->team ? (Color){ 255, 118, 40, 220 } : (Color){ 255, 205, 110, 220 }, 1, 1);
+                }
+                break;
+            }
+        }
     }
-    rlDrawRenderBatchActive(); EndBlendMode(); rlEnableDepthMask(); rlEnableBackfaceCulling();
-    for (int i=0;i<n_jets;++i) {
+    /* events and aircraft */
+    for (int k = 1; k <= index; ++k) for (int i = 0; i < n_jets; ++i) {
+        const ReplayJet* j = &replay.frame[k].jet[i];
+        Vector2 s_;
+        if ((j->events & RP_LAUNCH) && holo_project(&view, ned2r(j->pos), &s_)) DrawPolyLinesEx(s_, 4, 6.0f, 0, 1.3f, amber);
+        else if ((j->events & RP_FLARE) && !(replay.frame[k - 1].jet[i].events & RP_FLARE) && !(k > 3 && (replay.frame[k - 3].jet[i].events & RP_FLARE)) &&
+                 holo_project(&view, ned2r(j->pos), &s_)) holo_ring(s_, 2.6f, 1.4f, Fade(RAYWHITE, .75f));
+    }
+    for (int i = 0; i < n_jets; ++i) {
         ReplayJet j = replay_sample(i, replay.cursor);
         if (j.health <= 0) continue;
-        Vector3 f = ned2r(qrot(j.q,v3(1,0,0))), up = ned2r(qrot(j.q,v3(0,0,-1)));
-        Vector3 right = Vector3CrossProduct(f,up);
-        Vector3 nose=Vector3Add(aircraft[i],Vector3Scale(f,420));
-        Vector3 tail=Vector3Subtract(aircraft[i],Vector3Scale(f,240));
-        DrawLine3D(nose,Vector3Add(tail,Vector3Scale(right,210)),replay_colour(i));
-        DrawLine3D(nose,Vector3Subtract(tail,Vector3Scale(right,210)),replay_colour(i));
-        replay_drop(aircraft[i],Fade(ice,.75f));
+        Color c = replay_colour(i);
+        Vector2 at, ahead, foot;
+        if (!holo_project(&view, aircraft[i], &at)) continue;
+        Vector3 ground = { aircraft[i].x, fmaxf(replay_ground(aircraft[i]), g_water_level), aircraft[i].z };
+        if (holo_project(&view, ground, &foot)) {
+            Vector2 drop[2] = { at, foot };
+            holo_strip(drop, 2, 1.0f, Fade(ice, .55f), 1, .5f);
+            holo_ring(foot, 3.5f, 1.2f, Fade(ice, .5f));
+        }
+        Vector2 d = { 1, 0 };
+        if (holo_project(&view, Vector3Add(aircraft[i], Vector3Scale(replay_dir(&j), 400.0f)), &ahead)) d = Vector2Normalize(Vector2Subtract(ahead, at));
+        Vector2 side = { -d.y, d.x };
+        Vector2 nose = Vector2Add(at, Vector2Scale(d, 13)), notch = Vector2Subtract(at, Vector2Scale(d, 3));
+        Vector2 left = Vector2Add(Vector2Subtract(at, Vector2Scale(d, 9)), Vector2Scale(side, 8)), right = Vector2Subtract(Vector2Subtract(at, Vector2Scale(d, 9)), Vector2Scale(side, 8));
+        DrawTriangle(nose, left, notch, Fade(c, .75f)); DrawTriangle(nose, notch, left, Fade(c, .75f));
+        DrawTriangle(nose, notch, right, Fade(c, .75f)); DrawTriangle(nose, right, notch, Fade(c, .75f));
+        Vector2 outline[5] = { nose, left, notch, right, nose };
+        for (int k = 0; k < 4; ++k) { Vector2 e[2] = { outline[k], outline[k + 1] }; holo_strip(e, 2, 1.4f, RAYWHITE, 1, 1); }
     }
-    EndMode3D();
-    for (int k=0;k<=index;++k) for (int i=0;i<n_jets;++i) if (replay.frame[k].jet[i].events&RP_KILL) {
-        Vector2 s;
-        if (hud_target_visible(camera, replay.frame[k].jet[i].pos, &s)) {
-            DrawText("SPLASH", (int)s.x+14, (int)s.y-20, 17, (Color){255,62,90,255});
-            DrawText(g_callsign[i], (int)s.x+14, (int)s.y, 11, (Color){255,150,160,255});
+    /* one thin expanding ring at each kill, settling to a small marker */
+    for (int k = 0; k <= index; ++k) for (int i = 0; i < n_jets; ++i) if (replay.frame[k].jet[i].events & RP_KILL) {
+        Vector2 s_;
+        if (!holo_project(&view, ned2r(replay.frame[k].jet[i].pos), &s_)) continue;
+        float age = (replay.cursor - k) * .1f;
+        holo_ring(s_, 13.0f, 1.8f, (Color){ 255, 48, 84, 255 });
+        if (age >= 0 && age < 2.6f) holo_ring(s_, 13.0f + 62.0f * (1.0f - expf(-1.8f * age)), 1.8f, (Color){ 255, 48, 84, (unsigned char)(255 * (1.0f - age / 2.6f)) });
+    }
+    rlDrawRenderBatchActive(); EndBlendMode(); rlDrawRenderBatchActive(); rlEnableBackfaceCulling();
+    for (int i = 0; i < n_jets; ++i) {
+        Vector2 at;
+        if (frame->jet[i].health > 0 && holo_project(&view, aircraft[i], &at)) {
+            const char* who = frame->jet[i].gen >= 1 && frame->jet[i].gen <= 3 ? ACES[frame->jet[i].gen - 1].name : replay.name[i];
+            DrawText(who, (int)at.x + 14, (int)at.y + 6 + 2 * i, 11, replay_colour(i));
         }
     }
-    /* CRT: scanlines, a slow refresh band and a soft vignette */
-    for (int y=3;y<H;y+=4) DrawLine(0,y,W,y,(Color){1,5,13,52});
-    int band = (int)fmod(GetTime()*85.0, (double)(H+260)) - 130;
-    DrawRectangleGradientV(0,band-70,W,70,(Color){110,190,255,0},(Color){110,190,255,15});
-    DrawRectangleGradientV(0,band,W,26,(Color){110,190,255,15},(Color){110,190,255,0});
-    DrawRectangleGradientH(0,0,W/6,H,(Color){0,3,10,140},(Color){0,3,10,0});
-    DrawRectangleGradientH(W-W/6,0,W/6,H,(Color){0,3,10,0},(Color){0,3,10,140});
-    if (replay.hud_off) { EndDrawing(); return; }
-    DrawRectangleLines(18,18,W-36,H-36,Fade(ice,.76f));
-    DrawRectangleLines(W/2-194,H/2-97,388,194,(Color){194,53,59,69});
-    replay_box(34,34,252,120,"FLIGHT RECORD");
-    DrawText(TextFormat("TIME > %05.1f S",replay.cursor*.1f),45,62,14,ice);
-    DrawText(TextFormat("SCENARIO > %s",MODE_NAMES[g_mode]),45,84,14,ice);
+    int placed_n = 0; Rectangle placed[16];
+    for (int k = 0; k <= index; ++k) for (int i = 0; i < n_jets; ++i) if (replay.frame[k].jet[i].events & RP_KILL) {
+        Vector2 s_;
+        if (placed_n >= 16 || !holo_project(&view, ned2r(replay.frame[k].jet[i].pos), &s_)) continue;
+        const char* who = replay.frame[k].jet[i].gen >= 1 && replay.frame[k].jet[i].gen <= 3 ? ACES[replay.frame[k].jet[i].gen - 1].name : replay.name[i];
+        const char* tag = TextFormat("SPLASH  %s", who);
+        Rectangle box = { s_.x + 30, s_.y - 40, (float)MeasureText(tag, 13) + 16, 22 };
+        for (int pass = 0; pass < placed_n; ++pass)
+            for (int p = 0; p < placed_n; ++p) if (CheckCollisionRecs(box, placed[p])) box.y = placed[p].y - 26;
+        placed[placed_n++] = box;
+        DrawLineEx((Vector2){ s_.x + 10, s_.y - 9 }, (Vector2){ box.x, box.y + box.height }, 1.2f, (Color){ 255, 78, 106, 220 });
+        DrawRectangleRec(box, (Color){ 24, 4, 14, 225 }); DrawRectangleLinesEx(box, 1, (Color){ 255, 62, 90, 255 });
+        DrawText(tag, (int)box.x + 8, (int)box.y + 5, 13, (Color){ 255, 205, 212, 255 });
+    }
+    /* a whisper of CRT: fine scanlines and a vignette */
+    for (int y=2;y<H;y+=3) DrawRectangle(0,y,W,1,(Color){0,4,12,18});
+    DrawRectangleGradientH(0,0,W/7,H,(Color){0,3,10,125},(Color){0,3,10,0});
+    DrawRectangleGradientH(W-W/7,0,W/7,H,(Color){0,3,10,0},(Color){0,3,10,125});
+    if (replay.hud_off) { viewer_end_frame(); return; }
+    ReplayUI u = replay_ui();
+    DrawRectangleLines(12,12,W-24,H-24,Fade(ice,.6f));
+    replay_box(24,62,252,120,"FLIGHT RECORD");
+    DrawText(TextFormat("TIME > %05.1f S",replay.cursor*.1f),35,90,14,ice);
+    DrawText(TextFormat("SCENARIO > %s",MODE_NAMES[g_mode]),35,112,14,ice);
     ReplayJet lead = replay_sample(0, replay.cursor);
-    DrawText(TextFormat("X %+.0f  Y %+.0f",lead.pos.y,lead.pos.x),45,106,14,ice);
-    DrawText(TextFormat("ALT %.0f M   MACH %.2f",-lead.pos.z,lead.mach),45,128,14,ice);
-    replay_box(W-294,34,260,137,"EVALUATION");
+    DrawText(TextFormat("X %+.0f  Y %+.0f",lead.pos.y,lead.pos.x),35,134,14,ice);
+    DrawText(TextFormat("ALT %.0f M   MACH %.2f",-lead.pos.z,lead.mach),35,156,14,ice);
+    replay_box(W-276,62,252,137,"EVALUATION");
     int rank = g_rank >= 0 ? g_rank : g_result && !g_spectate ? match_rank() : -1;
-    DrawText(rank >= 0 ? RANK_NAMES[rank] : "-",W-82,55,44,RAYWHITE);
+    DrawText(rank >= 0 ? RANK_NAMES[rank] : "-",W-64,83,44,RAYWHITE);
     int hostile = 0, hostile_n = 0, missiles = frame->missile_count;
     for (int i=0;i<n_jets;++i) if (replay.team[i]) { ++hostile_n; hostile += frame->jet[i].health>0; }
-    DrawText(TextFormat("BANDITS > %d/%d",hostile,hostile_n),W-283,62,14,ice);
-    DrawText(TextFormat("MISSILES > %d",missiles),W-283,86,14,ice);
-    DrawText(TextFormat("PEAK G > %.1f",replay.peak_g),W-283,110,14,ice);
-    DrawText(isfinite(replay.closest)?TextFormat("MERGE > %.2f KM",replay.closest*.001f):"MERGE > -",W-283,134,14,ice);
-    int panel_h = 88 + 20*n_jets, panel_y=H-88-panel_h;
-    replay_box(W-324,panel_y,290,panel_h,"NEURAL INTENT");
+    DrawText(TextFormat("BANDITS > %d/%d",hostile,hostile_n),W-265,90,14,ice);
+    DrawText(TextFormat("MISSILES > %d",missiles),W-265,114,14,ice);
+    DrawText(TextFormat("PEAK G > %.1f",replay.peak_g),W-265,138,14,ice);
+    DrawText(isfinite(replay.closest)?TextFormat("MERGE > %.2f KM",replay.closest*.001f):"MERGE > -",W-265,162,14,ice);
+    int panel_h = 88 + 20*n_jets, panel_y=(int)u.bar.y - 10 - panel_h;
+    replay_box(W-314,panel_y,290,panel_h,"NEURAL INTENT");
     for (int i=0;i<n_jets;++i) {
         const ReplayJet* j=&frame->jet[i];
         const char* ref=j->health<=0?"LOST":j->ref<VIPER_N_REF?REF_NAMES[j->ref]:"HOLD";
         const char* confidence=j->confidence&&j->health>0?TextFormat(" %d%%",j->confidence-1):"";
         const char* who = j->gen>=1&&j->gen<=3?ACES[j->gen-1].name:replay.name[i];
-        DrawText(TextFormat("%s  %s%s",who,ref,confidence),W-313,panel_y+30+i*20,13,replay_colour(i));
+        DrawText(TextFormat("%s  %s%s",who,ref,confidence),W-303,panel_y+30+i*20,13,replay_colour(i));
     }
     int log_y = panel_y+34+n_jets*20;
-    DrawText("AI DECISION LOG",W-313,log_y,12,ice);
+    DrawText("AI DECISION LOG",W-303,log_y,12,ice);
     int lines = 0;
     static const char* weapon_names[] = {"HOLD","AIM-120","AIM-9X","HARM","BOMB","GUN"};
     for (int k=replay.decision_count-1;k>=0 && lines<2;--k) {
@@ -730,17 +924,19 @@ static void replay_render(void) {
         }
         if (!text) continue;
         DrawText(TextFormat("%05.1f %s %s %u%%",d->tick*.01f,replay.name[d->jet],text,probability),
-                 W-313,log_y+18+lines*17,11,replay_colour(d->jet));
+                 W-303,log_y+18+lines*17,11,replay_colour(d->jet));
         ++lines;
     }
-    replay_box(34,H-234,218,146,"PLAN VIEW");
-    DrawRectangleLines(53,H-196,180,87,(Color){222,72,79,180});
+    int plan_y = (int)u.bar.y - 156;
+    replay_box(24,plan_y,218,146,"PLAN VIEW");
+    DrawRectangleLines(43,plan_y+38,180,87,(Color){222,72,79,180});
+    int mx = 133, my = plan_y + 81;
     for (int k=1;k<=index;++k) for (int i=0;i<n_jets;++i) {
         if (replay.frame[k].jet[i].gen != replay.frame[k-1].jet[i].gen) continue;
         Vector3 a = ned2r(replay.frame[k-1].jet[i].pos), b = ned2r(replay.frame[k].jet[i].pos);
-        DrawLine(143+(int)vclampf((a.x-center.x)*.0038f,-89,89),H-153+(int)vclampf((a.z-center.z)*.0038f,-43,43),
-                 143+(int)vclampf((b.x-center.x)*.0038f,-89,89),H-153+(int)vclampf((b.z-center.z)*.0038f,-43,43),replay_colour(i));
+        DrawLine(mx+(int)vclampf((a.x-center.x)*.0038f,-89,89),my+(int)vclampf((a.z-center.z)*.0038f,-43,43),
+                 mx+(int)vclampf((b.x-center.x)*.0038f,-89,89),my+(int)vclampf((b.z-center.z)*.0038f,-43,43),replay_colour(i));
     }
-    replay_timeline();
-    EndDrawing();
+    replay_controls();
+    viewer_end_frame();
 }

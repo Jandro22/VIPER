@@ -47,6 +47,11 @@ void viper_set_ai_hook(ViperEnv* e, ViperAiHook hook, void* user);     /* e.g. O
 extern int viper_showcase_flares;
 extern int viper_sc_flares[VIPER_MAX_JETS];
 extern float viper_sc_flare_age[VIPER_MAX_JETS];
+/* showcase duel only: one air-to-air launch envelope for both sides (AIM-9X 6.0 / 4.8 / 4.2 km rear / beam / head on, 15 %
+ * further against an afterburning target, 30 deg cone; AMRAAM 26 km, 35 deg).  Off (0) by default. */
+extern int viper_showcase_envelope;
+float viper_showcase_cone(int weapon);                                              /* radians off the nose */
+float viper_showcase_range(int weapon, Vec3 shooter, const JetState* target);      /* metres */
 void viper_set_red_hook(ViperEnv* e, ViperAiHook hook, void* user);    /* pilot for the red jets (both stepping modes) */
 
 /* The exported brain (viper_nn.h) as the opponent in a game, at the env's decision rate (default 5 Hz):

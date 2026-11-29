@@ -33,6 +33,7 @@ int   viper_dlz_index(int wpn, int im, int ia, int ias, int idh, int cls, int ir
 float viper_dlz_pk(int wpn, float mach, float alt, float aspect_deg, float dalt, int cls, float range);
 float viper_dlz_r50(int wpn, float mach, float alt, float aspect_deg, float dalt, int cls);   /* furthest range with Pk >= 0.5 (0 if none) */
 int   viper_dlz_load(const char* path);          /* host: 1 on success */
+int   viper_dlz_load_memory(const void* data, unsigned long long size);   /* host: the same file image held in memory */
 int   viper_dlz_loaded(void);
 const ViperDlzHeader* viper_dlz_header(void);
 /* one flyout through viper_weapons.c: returns 1 if the proximity fuze fired on the target (e is scratch space) */

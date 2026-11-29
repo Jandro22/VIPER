@@ -26,12 +26,72 @@ static void headless_step(float dt) {
     frame_advance(dt);
 }
 
+/* --selftest report.txt: the shipping executable checks itself with a real audio device and a hidden window - what it
+ * loaded and from where, a live 2v2 with the player jet taking a hit, the kill camera, the debrief and every replay view */
+static void selftest_frame(float dt) {
+    headless_step(dt);
+    Camera3D view = g_state == ST_REPLAY ? replay.cam : g_cam;
+    g_listener = view.position;
+    audio_update(dt, view, g_state == ST_REPLAY ? replay.shot_jet : 0,
+                 g_state == ST_PLAYING || g_state == ST_COUNTDOWN || g_state == ST_MENU || (g_state == ST_REPLAY && replay.view != RV_HOLOGRAM && replay.playing));
+    render();
+}
+
+static int run_selftest(const char* report) {
+    const float dt = 1.0f / 60.0f;
+    FILE* f = fopen(report, "w");
+    if (!f) return 3;
+    int failures = 0, frames = 0;
+    #define ST(ok, ...) do { int ok_ = (ok); failures += !ok_; fprintf(f, "%s ", ok_ ? "ok  " : "FAIL"); fprintf(f, __VA_ARGS__); fputc('\n', f); fflush(f); } while (0)
+    fprintf(f, "VIPER self-test\nexecutable folder: %s\n", GetApplicationDirectory());
+    ST(nn != NULL && !strcmp(g_pilot_source, "embedded"), "pilot weights loaded from %s", g_pilot_source);
+    ST(!strcmp(g_dlz_source, "embedded"), "launch-zone table loaded from %s", g_dlz_source);
+    ST(g_fonts_embedded == 2, "fonts from memory: %d of 2", g_fonts_embedded);
+    ST(fx_ready, "all shaders compiled and linked");
+    ST(au_ready, "audio device open");
+    ST(au_from_memory == SL_N + SO_N && !au_from_disk && !au_missing, "audio from memory: %d of %d (disk %d, missing %d)", au_from_memory, SL_N + SO_N, au_from_disk, au_missing);
+    SetMasterVolume(0.0f); g_vol_master = 0.0f;                      /* silent: this is a check, not a show */
+    viewer_reset_match(MODE_FURBALL, DIFF_ACE, 1, ST_MENU);
+    for (int k = 0; k < 60; k++, frames++) selftest_frame(dt);
+    viewer_reset_match(MODE_FURBALL, DIFF_ACE, 0, ST_COUNTDOWN);
+    for (int k = 0; k < 720; k++, frames++) { env.jets[0].health = 1.0f; selftest_frame(dt); }
+    ST(g_state == ST_PLAYING && g_match_t > 7.0f && env.jets[0].gun_rounds <= PLAYER_GUN_ROUNDS && env.jets[1].gun_rounds <= 510,
+       "live 2v2 duel ran %.1f s, player gun %d, wingman gun %d", g_match_t, env.jets[0].gun_rounds, env.jets[1].gun_rounds);
+    int playing = 0; for (int k = 0; k < SL_N; k++) playing += au_loop_ok[k] && IsMusicStreamPlaying(au_loop[k]);
+    ST(playing == SL_N && GetMusicTimePlayed(au_loop[SL_HUM]) > 0.0f, "music streams playing from memory: %d of %d", playing, SL_N);
+    audio_player_hit(0);
+    int ringing = 0; for (int v = 0; v < SO_VOICES; v++) ringing |= IsSoundPlaying(au_voice[SO_PLAYER_HIT][v]);
+    ST(ringing, "player-hit impact sound plays from memory");
+    for (int i = 0; i < env.n_jets; i++) if (env.jets[i].team == 1 && env.jets[i].alive) {
+        g_force_kill = i;
+        for (int k = 0; k < 90; k++, frames++) { env.jets[0].health = 1.0f; selftest_frame(dt); }
+    }
+    for (int k = 0; k < 420 && g_state != ST_DEBRIEF; k++, frames++) selftest_frame(dt);
+    ST(g_state == ST_DEBRIEF && g_result && !strcmp(g_result, "VICTORY"), "fight won, kill camera, debrief (result %s)", g_result ? g_result : "-");
+    replay_open(0);
+    ST(g_state == ST_REPLAY && replay.count > 50, "replay opened with %d recorded frames", replay.count);
+    for (int v = 0; v < RV_COUNT; v++) {
+        replay_set_view(v); replay.cursor = replay_end() * 0.5f; replay.playing = 1;
+        for (int k = 0; k < 90; k++, frames++) selftest_frame(dt);
+        ST(replay.view == v && replay.cursor > replay_end() * 0.5f, "replay view %s plays", REPLAY_VIEWS[v]);
+    }
+    replay_close();
+    viewer_reset_match(MODE_WVR, DIFF_ACE, 1, ST_MENU);
+    for (int k = 0; k < 30; k++, frames++) selftest_frame(dt);
+    ST(g_state == ST_MENU, "back at the menu");
+    fprintf(f, "frames rendered: %d\nSELF-TEST: %s (%d failures)\n", frames, failures ? "FAIL" : "PASS", failures);
+    #undef ST
+    fclose(f);
+    return failures ? 1 : 0;
+}
+
 static int run_shot(const char* path, const char* state, int mode, int diff, float seconds, int view) {
     const float dt = 1.0f / 60.0f;
     #define IS(s) (!strcmp(state, s))
     viewer_reset_match(mode, DIFF_ACE, 1, ST_MENU);
     if (IS("briefing")) { g_menu_page = 1; g_mode = mode; }
     if (IS("settings")) g_menu_page = 2;
+    if (IS("controls")) { g_menu_page = 1; g_controls = CONTROLS_PREFLIGHT; }
     Vector3 low_camera = {0};
     if (IS("cloud-low")) {
         float nearest = 1e30f;
@@ -163,6 +223,7 @@ static int run_stress_test(float seconds) {
         int mode = config < 2 ? MODE_FURBALL : MODE_GAUNTLET, spectate = !(config & 1);
         int matches = 0, bad_numbers = 0, max_wave = 1, advances = 0, forced = 0, splashes = 0, wing_lost = 0, results[3] = { 0 }, replays = 0;
         g_friendly_collisions = 0; g_min_friendly_sep = 1e30f;
+        g_launches = g_envelope_faults = 0; g_longest_ir = 0;
         float total = 0, wave_age = 0, after = 0; int wave = 1; long step = 0;
         viewer_reset_match(mode, DIFF_ACE, spectate, ST_COUNTDOWN);
         while (total < seconds) {
@@ -198,12 +259,13 @@ static int run_stress_test(float seconds) {
             }
         }
         splashes += g_splashes;
-        int ok = !g_friendly_collisions && !bad_numbers && (mode != MODE_GAUNTLET || (max_wave == 3 && advances >= 2));
+        int ok = !g_friendly_collisions && !bad_numbers && !g_envelope_faults && (mode != MODE_GAUNTLET || (max_wave == 3 && advances >= 2));
         failures += !ok;
         printf("  %s %-12s %-9s: %.0f s, %d finished (win %d / loss %d / draw %d), splashes %d, friendly collisions %d, closest friendly pass %.0f m, "
                "wingman lost %d, highest wave %d, wave advances %d (forced kills %d), bad numbers %d, replays played %d\n",
                ok ? "ok  " : "FAIL", MODE_NAMES[mode], spectate ? "all-AI" : "stand-in", total, matches, results[0], results[1], results[2], splashes,
                g_friendly_collisions, g_min_friendly_sep < 1e29f ? g_min_friendly_sep : -1.0f, wing_lost, max_wave, advances, forced, bad_numbers, replays);
+        printf("      missile launches %d, longest AIM-9X shot %.2f km, outside the shared envelope %d\n", g_launches, g_longest_ir * 0.001f, g_envelope_faults);
     }
     printf("VIEWER STRESS: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

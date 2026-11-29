@@ -42,6 +42,109 @@ static void tt_step(const char* name) {
     tt_check(env.jets[0].alive && red >= 0 && !g_result, line);
 }
 
+static void tt_click(Vector2 at) {
+    g_test_mouse = 1; g_test_point = at; g_test_button = 1;
+}
+static Vector2 tt_mid(Rectangle r) { return (Vector2){ r.x + r.width * .5f, r.y + r.height * .5f }; }
+/* let the briefing panel finish sliding in before aiming at its button */
+static void tt_settle(void) {
+    g_test_mouse = 1; g_test_button = 0; g_test_point = (Vector2){ 0, 0 };
+    float last = -1; int still = 0;
+    for (int k = 0; k < 3000 && still < 5; k++) { render(); still = fabsf(g_launch_rect.y - last) < .5f ? still + 1 : 0; last = g_launch_rect.y; }
+}
+
+/* fire one missile of `wpn` from jet 0 at a target placed `ahead` metres up the nose, flying away or head on */
+static int tt_shot(int wpn, float ahead, float off_deg, int head_on, int afterburner) {
+    JetState* a = &env.jets[0]; int t = opponent_of(0); if (t < 0) t = 1;
+    JetState* b = &env.jets[t];
+    a->rb.pos = v3(0, 0, -6000); a->rb.vel = v3(250, 0, 0); a->rb.q = qmake(1, 0, 0, 0);
+    a->n_aim9 = 4; a->n_amraam = 4; a->wpn_cd = 0; a->alive = 1;
+    b->alive = 1; b->ab = afterburner ? 1.0f : 0.0f;
+    b->rb.pos = v3(ahead * cosf(off_deg * DEG2RAD), ahead * sinf(off_deg * DEG2RAD), -6000);
+    b->rb.vel = v3(head_on ? -250.0f : 250.0f, 0, 0);
+    a->target = (int8_t)t; env.trk_own[0] |= 1ull << t;
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) env.missiles[m].active = 0;
+    return viper_weapon_fire(&env, 0, wpn);
+}
+
+static void tt_envelope(void) {
+    viewer_reset_match(MODE_WVR, DIFF_ACE, 0, ST_COUNTDOWN);
+    int ok = tt_shot(VWPN_IR, 5900, 0, 0, 0) && !tt_shot(VWPN_IR, 6100, 0, 0, 0)            /* tail 6.0 km */
+             && tt_shot(VWPN_IR, 4100, 0, 1, 0) && !tt_shot(VWPN_IR, 4300, 0, 1, 0)         /* head on 4.2 km */
+             && tt_shot(VWPN_IR, 6800, 0, 0, 1) && !tt_shot(VWPN_IR, 7000, 0, 0, 1)         /* +15 % on an afterburning target */
+             && tt_shot(VWPN_IR, 3000, 29, 0, 0) && !tt_shot(VWPN_IR, 3000, 31, 0, 0)       /* 30 deg cone */
+             && !tt_shot(VWPN_IR, 11500, 0, 0, 1)
+             && tt_shot(VWPN_AAM, 25800, 34, 0, 0) && !tt_shot(VWPN_AAM, 26300, 0, 0, 0) && !tt_shot(VWPN_AAM, 9000, 37, 0, 0);
+    tt_check(ok, "envelope  AIM-9X 6.0 / 4.2 km, +15 % vs afterburner, 30 deg; AMRAAM 26 km, 35 deg");
+    viper_showcase_envelope = 0;
+    ok = tt_shot(VWPN_IR, 11500, 0, 1, 0) && tt_shot(VWPN_AAM, 9000, 43, 0, 0);
+    viper_showcase_envelope = 1;
+    tt_check(ok, "envelope  flag off: the simulator's own limits are unchanged");
+}
+
+static void tt_pass10(void) {
+    tt_envelope();
+    viewer_reset_match(MODE_FURBALL, DIFF_ACE, 0, ST_COUNTDOWN);
+    tt_check(env.jets[0].gun_rounds == PLAYER_GUN_ROUNDS && g_rack_gun == PLAYER_GUN_ROUNDS && env.jets[1].gun_rounds == 510 && env.jets[2].gun_rounds == 510,
+             "ammo      player 2400, every AI jet 510");
+    int cold = 1;
+    for (int k = 0; k < 150; k++) {          /* 2.5 s of the countdown */
+        player_input(&g_cam, 1.0f / 60.0f); step_state(1.0f / 60.0f); frame_advance(1.0f / 60.0f); render();
+        cold &= g_state == ST_COUNTDOWN && g_seeker_state == 0 && g_seeker_target == -1 && g_seeker_dwell == 0.0f;
+    }
+    tt_check(cold, "countdown seeker stays cold and unset for the whole hold");
+    for (int k = 0; k < 60; k++) { step_state(1.0f / 60.0f); frame_advance(1.0f / 60.0f); }
+    float before = g_impact; g_force_kill = 0; step_state(1.0f / 60.0f);
+    tt_check(before == 0.0f && g_impact > 0.9f, "impact    losing the jet raises the hit vignette and jolt at once");
+
+    /* controls brief: first launch of a session shows it; the box is remembered; Launch starts the sortie */
+    viewer_reset_match(MODE_WVR, DIFF_ACE, 1, ST_MENU);
+    int keep_skip = g_skip_brief; g_skip_brief = 0; g_brief_seen = 0; g_menu_page = 1; g_test_mouse = 1; g_test_button = 0;
+    tt_settle(); tt_click(tt_mid(g_launch_rect)); render(); g_test_button = 0;
+    tt_check(g_controls == CONTROLS_PREFLIGHT && g_state == ST_MENU, "controls  first launch opens the pre-flight brief");
+    render(); render(); tt_click(tt_mid(g_controls_box)); render(); g_test_button = 0;
+    tt_check(g_skip_brief == 1 && g_controls == CONTROLS_PREFLIGHT, "controls  skip-on-next-launch box toggles");
+    tt_click(tt_mid(g_controls_go)); render(); g_test_button = 0;
+    tt_check(!g_controls && g_state == ST_COUNTDOWN && !g_spectate && g_brief_seen, "controls  Launch Sortie starts the duel");
+    controls_open(CONTROLS_REFERENCE);
+    int paused = g_state == ST_PAUSED; controls_close();
+    tt_check(paused && g_state == ST_COUNTDOWN && !g_controls, "controls  F1 pauses the fight and resumes it on close");
+    viewer_reset_match(MODE_WVR, DIFF_ACE, 1, ST_MENU); g_menu_page = 1;
+    tt_settle(); tt_click(tt_mid(g_launch_rect)); render(); g_test_button = 0;
+    tt_check(!g_controls && g_state == ST_COUNTDOWN, "controls  later launches go straight to the sortie");
+    g_skip_brief = keep_skip;
+
+    /* replay: everything reachable with the mouse, at three window sizes */
+    for (float t = 0; t < 25.0f; t += 1.0f / 60.0f) { env.jets[0].health = 1.0f; step_state(1.0f / 60.0f); frame_advance(1.0f / 60.0f); }
+    replay_open(0); g_test_mouse = 1; g_test_button = 0;
+    int w0 = GetScreenWidth(), h0 = GetScreenHeight(), fits = 1, clicks = 1;
+    const int sizes[3][2] = { { 1280, 720 }, { 1920, 1080 }, { 1440, 810 } };
+    for (int n = 0; n < 3; n++) {
+        SetWindowSize(sizes[n][0], sizes[n][1]);
+        for (int k = 0; k < 3; k++) render();
+        ReplayUI u = replay_ui(); int W = GetScreenWidth(), H = GetScreenHeight();
+        Rectangle all[] = { u.tab[0], u.tab[RV_COUNT - 1], u.bar, u.track, u.play, u.speed[2], u.hud, u.rematch, u.back };
+        for (int i = 0; i < 9; i++) fits &= all[i].x >= 0 && all[i].y >= 0 && all[i].x + all[i].width <= W && all[i].y + all[i].height <= H - 20;
+        fits &= u.speed[2].x + u.speed[2].width < u.hud.x;
+        #define RC(cond, bit) do { if (!(cond)) { clicks &= 0; printf("    replay click check %d failed at %dx%d\n", bit, W, H); } } while (0)
+        for (int v = RV_COUNT - 1; v >= 0; v--) { tt_click(tt_mid(u.tab[v])); replay_update(1.0f / 60.0f); render(); g_test_button = 0; RC(replay.view == v, 1); }
+        for (int k = 0; k < 3; k++) { tt_click(tt_mid(u.speed[2 - k])); replay_update(0); g_test_button = 0; RC(replay.speed == (float)(4 >> k), 2); }
+        int was = replay.playing; tt_click(tt_mid(u.play)); replay_update(0); g_test_button = 0; RC(replay.playing != was, 3);
+        tt_click((Vector2){ u.track.x + u.track.width * .75f, u.track.y + 10 }); replay_update(0); g_test_button = 0;
+        RC(fabsf(replay.cursor - .75f * replay_end()) < 2.0f && !replay.playing, 4);
+        g_test_button = 3; replay_update(0); g_test_button = 0;
+        tt_click(tt_mid(u.hud)); replay_update(0); g_test_button = 0; RC(replay.hud_off, 5);
+        render();
+        tt_click((Vector2){ W * .5f, H * .5f }); replay_update(0); g_test_button = 3; replay_update(0); g_test_button = 0; RC(!replay.hud_off, 6);
+        #undef RC
+    }
+    tt_check(fits, "replay    tabs and bottom bar stay on screen at 1280x720, 1920x1080 and 1440x810");
+    tt_check(clicks, "replay    mouse alone drives view tabs, speeds, play, scrubber and HUD");
+    ReplayUI u = replay_ui(); tt_click(tt_mid(u.back)); replay_update(0); g_test_button = 0;
+    tt_check(g_state == ST_DEBRIEF && !replay_env_saved, "replay    the Back button returns to the debrief");
+    SetWindowSize(w0, h0); g_test_mouse = 0; g_test_button = 0;
+}
+
 static int run_transition_test(void) {
     printf("[viewer transitions]\n");
     viewer_reset_match(MODE_WVR, DIFF_ACE, 1, ST_MENU);            tt_step("menu");
@@ -95,6 +198,7 @@ static int run_transition_test(void) {
                  "profile   best rank, fastest win and streak survive a save and reload");
         remove(path); _putenv_s("VIPER_PROFILE", ""); g_profile_writable = was; g_profile[MODE_WVR] = keep;
     }
+    tt_pass10();
     printf("VIEWER TRANSITIONS: %s (%d failures)\n", tt_fail ? "FAIL" : "PASS", tt_fail);
     return tt_fail ? 1 : 0;
 }

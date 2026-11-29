@@ -74,9 +74,10 @@ static void mc_apply(Camera3D* cam) {
         Vector3 side = norm3(Vector3CrossProduct(d, (Vector3){ 0, 1, 0 })), up = Vector3CrossProduct(side, d);
         Camera3D v = *cam;
         if (mc.after < 0.0f) {
-            v.position = Vector3Add(Vector3Subtract(p, Vector3Scale(d, 8.6f)), Vector3Add(Vector3Scale(up, 2.0f), Vector3Scale(side, 1.7f)));
-            v.target = Vector3Add(p, Vector3Scale(d, 70.0f));
             const MissileState* ms = &env.missiles[mc.slot];
+            float young = 1.0f - vclampf((ms->age - 0.3f) / 1.1f, 0.0f, 1.0f); young *= young;   /* off the rail: stand clear of our own jet */
+            v.position = Vector3Add(Vector3Subtract(p, Vector3Scale(d, 8.6f)), Vector3Add(Vector3Scale(up, 2.0f + 7.0f * young), Vector3Scale(side, 1.7f + 15.0f * young)));
+            v.target = Vector3Add(p, Vector3Scale(d, 70.0f - 55.0f * young));
             float amp = ms->age < ms->burn_t ? 0.11f : 0.025f, s = mc.shake_t * 91.0f;     /* rocket motor buzz */
             Vector3 j = Vector3Add(Vector3Scale(up, amp * sinf(s * 1.31f)), Vector3Scale(side, amp * .8f * sinf(s)));
             v.position = Vector3Add(v.position, j); v.target = Vector3Add(v.target, Vector3Scale(j, 1.6f));

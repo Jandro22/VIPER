@@ -10,6 +10,8 @@ if (-not (Test-Path (Join-Path $rl "lib\raylib.lib"))) {
     Remove-Item $zip
 }
 New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot "build\viewer") | Out-Null
+python tools\embed_assets.py
+if ($LASTEXITCODE -ne 0) { throw "asset packing failed" }
 $vc = '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"'
 $src = (Get-ChildItem core\src\*.c | ForEach-Object { $_.FullName }) -join '" "'
 $cmd = "call $vc >nul 2>&1 && cl /nologo /std:c11 /O2 /fp:precise /arch:AVX2 /W3 /D_CRT_SECURE_NO_WARNINGS /Icore\include /I`"$rl\include`" tools\viper_viewer.c `"$src`" /Fo:build\viewer\ /Fe:build\viper_viewer.exe /link /LIBPATH:`"$rl\lib`" raylib.lib winmm.lib gdi32.lib opengl32.lib user32.lib shell32.lib /NODEFAULTLIB:libcmt"

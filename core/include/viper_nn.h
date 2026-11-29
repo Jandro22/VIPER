@@ -4,6 +4,7 @@
  * loading fails loudly on a mismatch. */
 #ifndef VIPER_NN_H
 #define VIPER_NN_H
+#include <stddef.h>
 #include <stdint.h>
 #include "viper_iface.h"
 #ifdef __cplusplus
@@ -43,6 +44,8 @@ VNN_API void viper_nn_trace_weights(const ViperNN* nn, ViperNetWeights* weights)
 
 /* Load weights written by train/export_c99.py.  Returns NULL on failure (message on stderr: bad magic / schema / size). */
 VNN_API ViperNN* viper_nn_load(const char* path);
+/* the same file image held in memory (a game that carries its weights inside the executable) */
+VNN_API ViperNN* viper_nn_load_memory(const void* data, size_t size);
 VNN_API ViperNN* viper_nn_random(ViperNNShape shape, uint32_t seed);    /* random weights (compute benchmark) */
 VNN_API void viper_nn_free(ViperNN* nn);
 VNN_API int viper_nn_hidden(const ViperNN* nn);

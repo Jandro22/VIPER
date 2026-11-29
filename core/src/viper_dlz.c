@@ -118,6 +118,21 @@ int viper_dlz_load(const char* path) {
 #endif
 }
 
+int viper_dlz_load_memory(const void* data, unsigned long long size) {
+#ifndef __CUDA_ARCH__
+    ViperDlzHeader h;
+    if (!data || size < sizeof(h) + sizeof(float) * (unsigned long long)DLZ_SIZE) return 0;
+    memcpy(&h, data, sizeof(h));
+    if (memcmp(h.magic, "VDLZ", 4) || h.version != DLZ_VERSION || h.dims[0] != DLZ_NWPN || h.dims[1] != DLZ_NM || h.dims[2] != DLZ_NA ||
+        h.dims[3] != DLZ_NASP || h.dims[4] != DLZ_NDH || h.dims[5] != DLZ_NCLS || h.dims[6] != DLZ_NR) return 0;
+    memcpy(viper_dlz_table, (const unsigned char*)data + sizeof(h), sizeof(float) * DLZ_SIZE);
+    g_dlz_header = h; g_dlz_loaded = 1;
+    return 1;
+#else
+    (void)data; (void)size; return 0;
+#endif
+}
+
 /* ---------------------------------------------------------------- flyout
  * Shooter at the origin heading north, target `range` metres north at `dalt`, with the given aspect (0 = flying straight at
  * the shooter).  The target is a turn-rate-limited point mass flying its defender-class tactic; the missile is the real one:

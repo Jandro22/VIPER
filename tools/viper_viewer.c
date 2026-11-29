@@ -25,7 +25,7 @@
 
 /* Native tactical sizes share the same face and spacing policy. */
 static Font g_ui_fonts[2][3];
-static int g_font_ok, g_mono, g_display_face;
+static int g_font_ok, g_mono, g_display_face, g_fonts_embedded;
 static int ui_valid(Font f) {
     return f.texture.id != 0 && f.texture.id != GetFontDefault().texture.id;
 }
@@ -58,6 +58,7 @@ static void ui_init(void) {
         if (path && ui_try_face(g_ui_fonts[role],path,NULL,0)) {
             printf("UI font (%s): disk %s\n",roles[role],path);
         } else if (ui_try_face(g_ui_fonts[role],NULL,data[role],lengths[role])) {
+            g_fonts_embedded++;
             printf("UI font (%s): embedded %s\n",roles[role],names[role]);
         } else {
             if (role) for (int i = 0; i < 3; ++i) UnloadFont(g_ui_fonts[0][i]);
@@ -916,6 +917,15 @@ static int smoke_test(int ticks) {
 
 #include "viewer_fx.inc"
 #include "viewer_cloud.inc"
+/* the mouse and the confirm key, with a scripted override so the headless tests can click through the menus */
+static int g_test_mouse, g_test_button;            /* g_test_button: 1 pressed this frame, 2 held, 3 released */
+static Vector2 g_test_point;
+static Vector2 viewer_mouse(void) { return g_test_mouse ? g_test_point : GetMousePosition(); }
+static int viewer_mouse_pressed(void) { return g_test_mouse ? g_test_button == 1 : IsMouseButtonPressed(MOUSE_BUTTON_LEFT); }
+static int viewer_mouse_down(void) { return g_test_mouse ? g_test_button == 1 || g_test_button == 2 : IsMouseButtonDown(MOUSE_BUTTON_LEFT); }
+static int viewer_mouse_released(void) { return g_test_mouse ? g_test_button == 3 : IsMouseButtonReleased(MOUSE_BUTTON_LEFT); }
+static int viewer_alt_down(void) { return IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT); }
+static int viewer_enter_pressed(void) { return (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) && !viewer_alt_down(); }
 static void viewer_cursor(int show) {
     if (IsWindowHidden()) return;
     if (show) EnableCursor(); else DisableCursor();
