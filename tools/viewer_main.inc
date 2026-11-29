@@ -115,7 +115,7 @@ static void update_camera(float dt) {
 static void step_state(float dt) {
     if (g_state == ST_PAUSED || g_state == ST_DEBRIEF) return;
     if (g_state == ST_KILLCAM) {
-        if (aftermath_t >= .275f) { g_state = ST_DEBRIEF; EnableCursor(); }
+        if (aftermath_t >= .275f) { g_state = ST_DEBRIEF; viewer_cursor(1); }
         else {
             viper_step_live(&env, dt * .25f);
             missile_interp_after_step();
@@ -147,13 +147,13 @@ static void step_state(float dt) {
         if (g_result && !g_spectate && g_state == ST_PLAYING) {
             viper_set_player(&env, 0, NULL, 0, 0);
             g_state = aftermath_valid ? ST_KILLCAM : ST_DEBRIEF;
-            if (g_state == ST_DEBRIEF) EnableCursor();
+            if (g_state == ST_DEBRIEF) viewer_cursor(1);
             return;
         }
         if (g_result && g_match_t - g_end_t > (g_spectate || g_state == ST_MENU ? 4.0f : 2.5f)) {
             if (g_state == ST_MENU) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
             else if (g_spectate) { g_duels++; g_timeouts += !strcmp(g_cause, "TIME LIMIT"); g_duel_time += g_end_t; viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); }   /* spectate: next duel */
-            else { g_state = ST_DEBRIEF; EnableCursor(); }
+            else { g_state = ST_DEBRIEF; viewer_cursor(1); }
         }
     }
 }
@@ -239,11 +239,11 @@ static void render(void) {
             DrawText(call, (W - MeasureText(call, 16)) / 2, H - 38, 16, (Color){ 159, 223, 241, 255 });
         }
         if (g_spectate) {
-            if (g_tele) telemetry_panel(0, W - 320, 20, "BLUE  (Tab: camera)");
-            if (g_tele && red >= 0) telemetry_panel(red, W - 320, 226, "RED");
+            if (g_tele) graph_panel(0, W - 348, 47);
+            if (g_tele && red >= 0) graph_panel(red, W - 348, 295);
             DrawText(TextFormat("SPECTATE  %s  |  camera: %s", MODE_NAMES[g_mode], g_spec_cam == 0 ? "BLUE" : g_spec_cam == 1 ? "RED" : "ORBIT"), 20, 16, 18, RAYWHITE);
-        } else if (g_tele && red >= 0) telemetry_panel(red, W - 320, 20, "ENEMY NEURAL BRAIN  [T]");
-        else if (!g_spectate) DrawText("[T] AI TELEMETRY", W - MeasureText("[T] AI TELEMETRY", 11) - 18, 14, 11, (Color){ 150, 205, 215, 120 });
+        } else if (g_tele && red >= 0) graph_panel(red, W - 348, 47);
+        else if (!g_spectate) DrawText("[G] NEURAL GRAPH", W - MeasureText("[G] NEURAL GRAPH", 11) - 18, 14, 11, (Color){ 150, 205, 215, 120 });
         if (g_state == ST_COUNTDOWN) {
             const char* t = g_count > 2 ? "3" : g_count > 1 ? "2" : "1";
             DrawText(t, W / 2 - MeasureText(t, 110) / 2, H / 2 - 160, 110, HY);
@@ -255,7 +255,11 @@ static void render(void) {
             DrawLine(W/2-half-92,ey+10,W/2-92,ey+10,ac); DrawLine(W/2+92,ey+10,W/2+half+92,ey+10,ac);
             DrawText("// WEAPONS FREE //",W/2-MeasureText("// WEAPONS FREE //",15)/2,ey,15,ac);
         }
-        if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) DrawText(TextFormat("%d:%02d", (int)g_match_t / 60, (int)g_match_t % 60), W / 2 - 24, 16, 22, RAYWHITE);
+        if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) {
+            heading_tape(jet);
+            const char* clock = TextFormat("%d:%02d", (int)g_match_t / 60, (int)g_match_t % 60);
+            DrawText(clock, (W-MeasureText(clock,22))/2, 40, 22, RAYWHITE);
+        }
         if (g_result && g_state == ST_PLAYING) DrawText(g_result, W / 2 - MeasureText(g_result, 64) / 2, H / 3, 64, !strcmp(g_result, "VICTORY") ? HY : HR);
         if (g_state == ST_PAUSED) pause_screen();
     }
@@ -281,10 +285,14 @@ int main(int argc, char** argv) {
     }
     if (!viper_dlz_load("core/data/dlz_lut.bin")) { fprintf(stderr, "core/data/dlz_lut.bin not found: run from the repository root\n"); return 2; }
     nn = viper_nn_load(weights);
+    if (nn && !smoke) viper_nn_trace_weights(nn, &graph_weights);
     if (!nn) fprintf(stderr, "no brain weights at '%s': every pilot is the scripted tactician\n", weights);
     if (smoke) { sim_reset(); int bad = smoke_test(smoke); viper_nn_free(nn); return bad ? 1 : 0; }
 
-    SetConfigFlags(FLAG_MSAA_4X_HINT | (getenv("VIPER_NOVSYNC") ? 0 : FLAG_VSYNC_HINT) | FLAG_WINDOW_RESIZABLE);
+    unsigned int window_flags = FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE;
+    if (shot || test_tr) window_flags |= FLAG_WINDOW_HIDDEN | FLAG_WINDOW_UNFOCUSED;
+    if (!getenv("VIPER_NOVSYNC") && !shot && !test_tr) window_flags |= FLAG_VSYNC_HINT;
+    SetConfigFlags(window_flags);
     InitWindow(1440, 810, "VIPER - Neural Dogfight");
     SetExitKey(KEY_NULL);
     renderer_init();
@@ -300,6 +308,7 @@ int main(int argc, char** argv) {
     if (test_tr) return run_transition_test();
     viewer_reset_match(mode, DIFF_ACE, 1, ST_MENU);
     if (shot) {
+        if (!strcmp(shot_state, "briefing")) g_menu_page = 1;
         Vector3 low_camera = {0};
         if (!strcmp(shot_state, "cloud-low")) {
             float nearest = 1e30f;
@@ -313,7 +322,10 @@ int main(int argc, char** argv) {
             }
         }
         if (!strcmp(shot_state, "duel") || !strcmp(shot_state, "pause") || !strcmp(shot_state, "debrief")) viewer_reset_match(mode, diff, 0, ST_COUNTDOWN);
-        else if (!strcmp(shot_state, "spectate")) viewer_reset_match(mode, diff, 1, ST_COUNTDOWN);
+        else if (!strcmp(shot_state, "spectate") || !strcmp(shot_state, "scripted")) {
+            g_spec_red_script = !strcmp(shot_state, "scripted");
+            viewer_reset_match(mode, diff, 1, ST_COUNTDOWN);
+        }
         for (float t = 0; t < shot_s; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); update_viewer_effects(1.0f / 60.0f); update_camera(1.0f / 60.0f); }
         if (!strcmp(shot_state, "pause")) g_state = ST_PAUSED;
         if (!strcmp(shot_state, "debrief")) { if (!g_result) { g_result = "VICTORY"; snprintf(g_cause, sizeof g_cause, "AIM-9X SPLASH"); g_end_t = g_match_t; } g_state = ST_DEBRIEF; }
@@ -357,11 +369,11 @@ int main(int argc, char** argv) {
         float dt = fminf(GetFrameTime(), 0.05f);
         if (IsKeyPressed(KEY_F9)) g_debug ^= 1;
         if (IsKeyPressed(KEY_ESCAPE)) {
-            if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) { g_state = ST_PAUSED; EnableCursor(); }
-            else if (g_state == ST_PAUSED) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) DisableCursor(); }
+            if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) { g_state = ST_PAUSED; viewer_cursor(1); }
+            else if (g_state == ST_PAUSED) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) viewer_cursor(0); }
             else if (g_state == ST_MENU && g_menu_page) g_menu_page = 0;
         }
-        if (g_state != ST_MENU && IsKeyPressed(KEY_T)) { g_tele ^= 1; g_tele_user_override = 1; }
+        if (g_state != ST_MENU && (IsKeyPressed(KEY_G) || IsKeyPressed(KEY_T))) { g_tele ^= 1; g_tele_user_override = 1; }
         if (g_spectate && g_state != ST_MENU && IsKeyPressed(KEY_TAB)) g_spec_cam = (g_spec_cam + 1) % 3;
         if (!g_spectate && (g_state == ST_PLAYING || g_state == ST_COUNTDOWN)) player_input(&g_cam, dt);
         step_state(dt);

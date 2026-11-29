@@ -131,24 +131,20 @@ static const char* TERRAIN_FS =
     " lit=mix(water,sky,fr)+uTerrainSunColor*(highlight*(.025+.28*glitter)+sparkle*(.12+1.55*glitter))+vec3(.004,.007,.009)*foam;"
     " outAlpha=.94*smoothstep(-24.,190.,depth);"
     " }else{\n"
-    " vec3 valley=vec3(.048,.082,.070), pine=vec3(.025,.066,.055), slate=vec3(.105,.125,.145), snow=vec3(.91,.96,1.03);\n"
+    " vec3 valley=vec3(.081,.124,.096), pine=vec3(.045,.103,.075), slate=vec3(.28,.31,.35), snow=vec3(.91,.96,1.03);\n"
     " vec3 base=mix(valley,pine,smoothstep(250.0,1450.0,h));\n"
     " float rock=1.0-smoothstep(0.74,0.82,N.y+0.035*valueNoise(worldPos.xz*0.01));"
-    " float band=sin(h*.045+5.*valueNoise(worldPos.xz*.013));"
-    " float strata=pow(1.-abs(band),1.7); float ridgeNoise=valueNoise(worldPos.xz*.055+vec2(h*.002,-h*.0015));"
-    " float ridge=1.-abs(2.*ridgeNoise-1.); float scree=valueNoise(worldPos.xz*.23+vec2(h*.006,-h*.004));"
-    " vec3 rockColor=slate*(.30+.46*strata+.34*ridge)*(.76+.30*scree); base=mix(base,rockColor,rock);\n"
-    " float cap=smoothstep(uSnowLine-36.,uSnowLine+47.,h+105.*valueNoise(worldPos.xz*.006))*smoothstep(.50,.76,N.y); base=mix(base,snow,cap);\n"
-    " float grain=valueNoise(worldPos.xz*0.035)*0.6+valueNoise(worldPos.xz*0.31)*0.4; base*=0.86+0.28*grain;\n"
-    " vec2 mp=worldPos.xz*0.11; float s0=valueNoise(mp), sx=valueNoise(mp+vec2(0.35,0.0)), sz=valueNoise(mp+vec2(0.0,0.35));\n"
-    " vec2 mq=worldPos.xz*0.9; float t0=valueNoise(mq), tx=valueNoise(mq+vec2(0.35,0.0)), tz=valueNoise(mq+vec2(0.0,0.35));\n"
-    " vec3 triNoise=vec3(valueNoise(worldPos.yz*.21),valueNoise(worldPos.xz*.21),valueNoise(worldPos.xy*.21));"
-    " vec3 triNoise2=vec3(valueNoise(worldPos.yz*.21+vec2(.31,0)),valueNoise(worldPos.xz*.21+vec2(.31,0)),valueNoise(worldPos.xy*.21+vec2(.31,0)));"
-    " vec3 Nm=normalize(N+vec3(s0-sx,0.0,s0-sz)*(.25+1.8*rock)+vec3(t0-tx,0.0,t0-tz)*(.30+.45*rock)+(triNoise-triNoise2)*rock*.72+vec3(N.x,-.45,N.z)*band*rock*.28);\n"
+    " float band=ripple(h*.018+3.*valueNoise(worldPos.xz*.003));"
+    " float strata=pow(1.-abs(band),1.7); float ridgeNoise=valueNoise(worldPos.xz*.009+vec2(h*.002,-h*.0015));"
+    " float ridge=1.-abs(2.*ridgeNoise-1.); float scree=valueNoise(worldPos.xz*.015+vec2(h*.006,-h*.004));"
+    " vec3 rockColor=slate*(.69+.20*strata+.19*ridge)*(.76+.30*scree); base=mix(base,rockColor,rock);\n"
+    " float cap=smoothstep(uSnowLine-36.,uSnowLine+47.,h+105.*valueNoise(worldPos.xz*.006))*smoothstep(.39,.67,N.y); base=mix(base,snow,cap);\n"
+    " vec2 mp=worldPos.xz*.006; float s0=valueNoise(mp), sx=valueNoise(mp+vec2(0.35,0.0)), sz=valueNoise(mp+vec2(0.0,0.35));\n"
+    " vec3 Nm=normalize(N+vec3(s0-sx,0.,s0-sz)*(.18+.24*rock));\n"
     " float diffuse=max(dot(Nm,L),0.)*sunlight(worldPos,L);\n"
     " vec2 p=worldPos.xz; float basin=(ground(p+vec2(800.,0.))+ground(p-vec2(800.,0.))+ground(p+vec2(0.,800.))+ground(p-vec2(0.,800.)))*.25-h;"
-    " float ao=(1.-.48*smoothstep(15.,220.,basin))*(1.-.16*rock*(1.-strata));"
-    " vec3 hemi=mix(vec3(.16,.22,.34),vec3(.28,.37,.47),max(N.y,0.));"
+    " float ao=(1.-.25*smoothstep(15.,220.,basin))*(1.-.16*rock*(1.-strata));"
+    " vec3 hemi=mix(vec3(.34,.42,.53),vec3(.48,.55,.63),max(N.y,0.));"
     " float shoreHeight=groundHeight-uWaterLevel; float wet=(uWaterLevel>0.)?1.-smoothstep(0.,110.,shoreHeight):0.;"
     " float wetNoise=.92+.08*valueNoise(worldPos.xz*.023); base=mix(base,base*vec3(.46,.58,.62),wet*.76*wetNoise);"
     " lit=base*(hemi*ao+uTerrainSunColor*(1.7*diffuse));\n"
@@ -173,13 +169,13 @@ static const char* UNIT_FS =
     "float hash31(vec3 p){return fract(sin(dot(floor(p),vec3(17.1,113.5,27.7)))*43758.5453);}"
     "void main(){ vec3 N=normalize(worldNormal), L=normalize(uSunDir), V=normalize(uCameraPos-worldPos), H=normalize(L+V);"
     " float NoL=sat(dot(N,L)), NoV=max(sat(dot(N,V)),.001), NoH=sat(dot(N,H)), VoH=sat(dot(V,H));"
-    " float rough=mix(.31,.58,sat(dot(tint.rgb,vec3(.333)))); float a=rough*rough, a2=a*a;"
+    " float rough=mix(.24,.43,sat(dot(tint.rgb,vec3(.333)))); float a=rough*rough, a2=a*a;"
     " float den=NoH*NoH*(a2-1.)+1.; float D=a2/max(PI*den*den,.0001);"
     " float k=(rough+1.)*(rough+1.)*.125; float G=(NoV/(NoV*(1.-k)+k))*(NoL/(NoL*(1.-k)+k));"
     " vec3 F0=mix(vec3(.035),tint.rgb,.18); vec3 F=F0+(1.-F0)*pow(1.-VoH,5.); vec3 spec=D*G*F/max(4.*NoV*NoL,.001);"
     " vec3 sky=mix(vec3(.08,.12,.19),vec3(.22,.37,.58),sat(reflect(-V,N).y*.5+.5));"
     " float seam=min(min(abs(fract(worldPos.x*.42)-.5),abs(fract(worldPos.y*.42)-.5)),abs(fract(worldPos.z*.42)-.5));"
-    " float panels=1.-.12*(1.-smoothstep(.015,.055,seam)); float wear=.94+.08*hash31(worldPos*3.1);"
+    " float panels=1.-.09*(1.-smoothstep(.015,.055+fwidth(seam),seam)); float wear=.98+.025*hash31(worldPos*.43);"
     " vec3 amb=mix(vec3(.055,.075,.11),vec3(.19,.22,.24),sat(N.y*.5+.5));"
     " vec3 kd=(1.-F)*(1.-.12); vec3 c=tint.rgb*panels*wear*(amb+kd*NoL*vec3(1.08,.96,.82))+spec*NoL*4.1+sky*F*.42;"
     " finalColor=vec4(min(c,vec3(1.4)),tint.a); }\n";
@@ -526,7 +522,7 @@ static void draw_terrain(Vec3 focus, Vector3 camera) {
         terrain_dirty=0; cached_gx=gx; cached_gy=gy;
     }
     Vector3 sun=viewer_sun_dir(); float cam[3]={camera.x,camera.y,camera.z}, sunv[3]={sun.x,sun.y,sun.z};
-    float fog[3]={g_fog[0],g_fog[1],g_fog[2]}, snowline=fmaxf(1650.0f,top-240.0f); int contours=topo_lines;
+    float fog[3]={g_fog[0],g_fog[1],g_fog[2]}, snowline=fmaxf(1380.0f,top-640.0f); int contours=topo_lines;
     SetShaderValue(terrain_shader,terrain_camera_loc,cam,SHADER_UNIFORM_VEC3);
     SetShaderValue(terrain_shader,terrain_sun_loc,sunv,SHADER_UNIFORM_VEC3);
     SetShaderValue(terrain_shader,terrain_fog_loc,fog,SHADER_UNIFORM_VEC3);
@@ -836,6 +832,11 @@ static int smoke_test(int ticks) {
 }
 
 #include "viewer_fx.inc"
+static void viewer_cursor(int show) {
+    if (IsWindowHidden()) return;
+    if (show) EnableCursor(); else DisableCursor();
+}
+
 #include "viewer_game.inc"
 #include "viper_audio.h"
 #include "viewer_main.inc"

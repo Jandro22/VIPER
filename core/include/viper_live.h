@@ -63,6 +63,7 @@ typedef struct {
 #define VIPER_PILOT_SCRIPT_DEFAULT (1u << MODE_CAS)
 void viper_brain_pilot_init(ViperBrainPilot* p, const ViperNN* nn);
 void viper_brain_hook(ViperEnv* e, int jet, int32_t* act, void* user);
+void viper_brain_hook_traced(ViperEnv* e, int jet, int32_t* act, ViperBrainPilot* p, ViperNetTrace* trace);
 void viper_set_player(ViperEnv* e, int jet, const ViperCmd* cmd, int weapon, int cm);
 void viper_set_intent(ViperEnv* e, int jet, int mode, int roe, float aggr, float wx, float wy, float wz, float alt, float speed);
 

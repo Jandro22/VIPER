@@ -123,7 +123,8 @@ static void softmax_masked(float* s, const int* valid, int n) {
     if (z > 0.0f) for (int i = 0; i < n; i++) s[i] /= z;
 }
 
-void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mask, float* h, float* logits_out, int32_t* act_out) {
+void viper_nn_step_traced(const ViperNN* nn, const float* obs, const unsigned char* mask,
+                          float* h, float* logits_out, int32_t* act_out, ViperNetTrace* trace) {
     const int di = (int)nn->s.d_in, d = (int)nn->s.d, o = (int)nn->s.o, H = (int)nn->s.h;
     const float* own = obs;
     float E[VIPER_N_SLOTS][VNN_MAX_D];
@@ -186,6 +187,14 @@ void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mas
         float n = tanhf(gi[2 * H + k] + r * gh[2 * H + k]);
         hn[k] = (1.0f - z) * n + z * h[k];
     }
+    if (trace) {
+        trace->encoder_count = o;
+        trace->hidden_count = H;
+        memcpy(trace->obs, obs, sizeof trace->obs);
+        memcpy(trace->encoder, ov, (size_t)o * sizeof(float));
+        memcpy(trace->hidden, hn, (size_t)H * sizeof(float));
+        for (int k = 0; k < H; ++k) trace->hidden_delta[k] = fabsf(hn[k] - h[k]);
+    }
     memcpy(h, hn, sizeof(float) * (size_t)H);
 
     /* pointer target head, then the autoregressive heads */
@@ -198,6 +207,12 @@ void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mas
     int tgt = VIPER_NONE_SLOT; float best = -1e30f;
     for (int s = 0; s < VIPER_N_TGT; s++) if (mask[VM_TGT + s] && logits[s] > best) { best = logits[s]; tgt = s; }
     act[A_TGT] = tgt;
+    if (trace) {
+        int legal[VIPER_N_TGT];
+        for (int k = 0; k < VIPER_N_TGT; ++k) legal[k] = mask[VM_TGT+k] != 0;
+        memcpy(trace->probability, logits, VIPER_N_TGT * sizeof(float));
+        softmax_masked(trace->probability, legal, VIPER_N_TGT);
+    }
     float u[VNN_MAX_H + VNN_MAX_D + VNN_PREFIX];
     memcpy(u, hn, sizeof(float) * (size_t)H);
     memcpy(u + H, tgt < VIPER_N_SLOTS ? E[tgt] : nn->nulle, sizeof(float) * (size_t)d);
@@ -209,6 +224,7 @@ void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mas
     const int uw = H + d + VNN_PREFIX;
     for (int bch = 1; bch < VIPER_ACT_BRANCHES; bch++) {
         int n = BINS[bch], pick = 0; best = -1e30f;
+        int traced_legal[VIPER_N_LOGITS];
         for (int k = 0; k < n; k++) {
             float v = dotf(nn->hw + (size_t)(off + k) * uw, u, uw) + nn->hb[off + k];
             logits[VIPER_N_TGT + off + k] = v;
@@ -217,13 +233,47 @@ void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mas
             else if (bch == A_REF) legal = mask[VM_REF + tgt * VIPER_N_REF + k];
             else if (bch == A_SPEED) legal = mask[VM_SPEED + k];
             else if (bch == A_CM) legal = mask[VM_CM + k];
+            if (trace) traced_legal[k] = legal;
             if (legal && v > best) { best = v; pick = k; }
         }
         if ((bch == A_RADAR && !(nn->flags & 2u)) || (bch == A_COMMIT && !(nn->flags & 4u))) pick = 0;
+        if (trace) {
+            float* probability = trace->probability + VIPER_N_TGT + off;
+            memcpy(probability, logits + VIPER_N_TGT + off, (size_t)n * sizeof(float));
+            softmax_masked(probability, traced_legal, n);
+        }
         act[bch] = pick;
         if (off + pick < VNN_PREFIX) pre[off + pick] = 1.0f;
         off += n;
     }
     if (logits_out) memcpy(logits_out, logits, sizeof(logits));
     if (act_out) memcpy(act_out, act, sizeof(act));
+    if (trace) memcpy(trace->action, act, sizeof(act));
+}
+
+void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mask, float* h, float* logits_out, int32_t* act_out) {
+    viper_nn_step_traced(nn, obs, mask, h, logits_out, act_out, NULL);
+}
+
+static uint16_t trace_weight(float magnitude) {
+    return (uint16_t)fminf(magnitude * VNN_TRACE_WEIGHT_SCALE + 0.5f, 65535.0f);
+}
+
+void viper_nn_trace_weights(const ViperNN* nn, ViperNetWeights* w) {
+    int o = (int)nn->s.o, d = (int)nn->s.d, h = (int)nn->s.h;
+    w->encoder_count = o;
+    w->hidden_count = h;
+    for (int v = 0; v < o; ++v)
+        for (int f = 0; f < V2_OWN_DIM; ++f) {
+            float strength = 0;
+            for (int k = 0; k < o; ++k)
+                strength += fabsf(nn->o2w[v*o+k] * nn->o1w[k*V2_OWN_DIM+f]);
+            w->own_to_encoder[v][f] = trace_weight(strength);
+        }
+    for (int v = 0; v < h; ++v)
+        for (int k = 0; k < o; ++k)
+            w->encoder_to_hidden[v][k] = trace_weight(fabsf(nn->gih[(2*h+v)*(o+d)+k]));
+    for (int v = 0; v < VNN_HEAD_BINS; ++v)
+        for (int k = 0; k < h; ++k)
+            w->hidden_to_head[v][k] = trace_weight(fabsf(nn->hw[v*(h+d+VNN_PREFIX)+k]));
 }

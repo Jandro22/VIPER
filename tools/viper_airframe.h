@@ -103,7 +103,7 @@ static void draw_jet(const Pose* p, float scale, const JetState* jet) {
         static const float lip[][4] = { { 2.7f,.91f,.65f,.37f }, { 1.9f,1.11f,.70f,.44f }, { -.85f,.79f,.69f,.38f } };
         static const float duct[][4] = { { 1.96f,.99f,.03f,.02f }, { 2.72f,.91f,.54f,.27f } };
         static const float nozzle[][4] = { { -6.1f,0,.65f,.64f }, { -6.65f,0,.63f,.62f }, { -7.32f,0,.55f,.55f } };
-        Color metal = { 111, 117, 120, 255 }, dark_metal = { 72, 77, 83, 255 };
+        Color metal = { 91, 89, 88, 255 }, dark_metal = { 53, 53, 55, 255 };
         airframe_shell(p, scale, 0, hull, 6, top, lower, accent, 1);
         airframe_shell(p, scale, 0, nose, 3, radome, shade(radome,.82f), radome, 0);
         airframe_shell(p, scale, 0, spine, 3, top, accent, accent, 0);

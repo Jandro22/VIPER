@@ -23,6 +23,23 @@ extern "C" {
 #endif
 typedef struct ViperNN ViperNN;
 typedef struct { uint32_t d_in, d, o, h, self_attn; } ViperNNShape;
+typedef struct {
+    int encoder_count, hidden_count;
+    float obs[VIPER_OBS_DIM];
+    float encoder[VNN_MAX_O], hidden[VNN_MAX_H], hidden_delta[VNN_MAX_H];
+    float probability[VIPER_N_LOGITS];
+    int32_t action[VIPER_ACT_BRANCHES];
+} ViperNetTrace;
+/* Absolute path strengths for visualization. Entity attention is not a fixed
+ * input projection, so these tables expose the static ownship path separately. */
+typedef struct {
+    int encoder_count, hidden_count;
+    uint16_t own_to_encoder[VNN_MAX_O][V2_OWN_DIM];
+    uint16_t encoder_to_hidden[VNN_MAX_H][VNN_MAX_O];
+    uint16_t hidden_to_head[VNN_HEAD_BINS][VNN_MAX_H];
+} ViperNetWeights;
+#define VNN_TRACE_WEIGHT_SCALE 4096.0f
+VNN_API void viper_nn_trace_weights(const ViperNN* nn, ViperNetWeights* weights);
 
 /* Load weights written by train/export_c99.py.  Returns NULL on failure (message on stderr: bad magic / schema / size). */
 VNN_API ViperNN* viper_nn_load(const char* path);
@@ -34,6 +51,8 @@ VNN_API long viper_nn_macs(const ViperNN* nn);
 /* One decision: obs[V2_OBS_DIM], mask[VIPER_MASK_DIM], h[hidden] (in/out, zero it at episode start).  Writes the greedy
  * action (VIPER_ACT_BRANCHES) and optionally all VIPER_N_LOGITS raw logits (target head first, then the AR heads). */
 VNN_API void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mask, float* h, float* logits_out, int32_t* act_out);
+VNN_API void viper_nn_step_traced(const ViperNN* nn, const float* obs, const unsigned char* mask,
+                                  float* h, float* logits_out, int32_t* act_out, ViperNetTrace* trace);
 #ifdef __cplusplus
 }
 #endif

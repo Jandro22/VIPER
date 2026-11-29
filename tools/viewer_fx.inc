@@ -20,17 +20,27 @@ static Vector3 fx_sun(void) { return norm3(PRESETS[preset_i].sun); }
 /* ------------------------------------------------------------------ shaders */
 static const char* SKY_FS =
     "#version 330\n in vec2 fragTexCoord; out vec4 finalColor;\n"
-    "uniform vec3 uFwd, uRight, uUp, uSun, uZenith, uHorizon, uSunCol; uniform vec2 uTan;\n"
+    "uniform vec3 uFwd,uRight,uUp,uSun,uZenith,uHorizon,uSunCol,uCam; uniform vec2 uTan; uniform float uTime;\n"
     "const float PI=3.14159265;\n"
+    "float hash2(vec2 p){vec3 q=fract(p.xyx*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}\n"
+    "float cirrusNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(hash2(i),hash2(i+vec2(1,0)),f.x),mix(hash2(i+vec2(0,1)),hash2(i+1.),f.x),f.y);}\n"
     "void main(){ vec2 p=fragTexCoord*2.0-1.0; p.y=-p.y; vec3 d=normalize(uFwd+p.x*uTan.x*uRight+p.y*uTan.y*uUp);\n"
     " vec3 sun=normalize(uSun); float mu=clamp(dot(d,sun),-1.,1.), zen=max(d.y,.012), sunH=max(sun.y,.025);\n"
     " float rayPhase=3.0/(16.0*PI)*(1.0+mu*mu); float g=.94; float miePhase=(1.0-g*g)/(4.0*PI*pow(1.0+g*g-2.0*g*mu,1.5));\n"
     " float optical=1.0/max(.08,zen+.15); float sunset=exp(-sunH*5.5);\n"
     " vec3 betaR=vec3(.020,.046,.105), betaM=vec3(.030); vec3 ext=exp(-(betaR+betaM)*optical);\n"
     " vec3 ray=betaR*rayPhase*(1.0-ext)*vec3(.52,.78,1.35); vec3 mie=betaM*miePhase*(1.0-ext)*uSunCol*(1.6+2.8*sunset);\n"
-    " vec3 night=mix(uHorizon*.24,uZenith*.58,pow(max(d.y,0.0),.35)); vec3 c=night+ray*7.8+mie*.72+mix(uHorizon*.28,uZenith*.38,pow(max(d.y,0.0),.55));\n"
+    " vec3 night=mix(uHorizon*.24,uZenith*.58,pow(max(d.y,0.0),.35)); vec3 c=night+ray*7.8+mie*.24+mix(uHorizon*.28,uZenith*.38,pow(max(d.y,0.0),.55));\n"
     " c+=vec3(1.0,.34,.08)*sunset*exp(-abs(d.y)*10.0)*(.20+.80*pow(max(mu,0.0),5.0));\n"
-    " float halo=pow(max(mu,0.0),520.0), disc=smoothstep(.999975,.999989,mu); c+=uSunCol*(halo*.25+disc*9.0);\n"
+    " if(d.y>.045&&uCam.y<10300.){vec2 world=uCam.xz+d.xz*((10300.-uCam.y)/d.y)+vec2(uTime*18.,uTime*6.);\n"
+    "  vec2 p=vec2(dot(world,vec2(.00009,.000037)),dot(world,vec2(-.00023,.00059)));\n"
+    "  p.y+=1.25*cirrusNoise(p*.43)+.48*cirrusNoise(p*.94+7.);\n"
+    "  float filaments=.58*cirrusNoise(p)+.27*cirrusNoise(p*2.1)+.15*cirrusNoise(p*4.13);\n"
+    "  float veil=smoothstep(.53,.82,filaments)*smoothstep(.10,.35,d.y);\n"
+    "  c=mix(c,vec3(.56,.69,.85)+uSunCol*.18,veil*.42);}\n"
+    " float halo=pow(max(mu,0.0),980.0), disc=smoothstep(.999975,.999989,mu);\n"
+    " float sx=dot(d-sun,uRight),sy=dot(d-sun,uUp); float streak=exp(-abs(sx)*16.-abs(sy)*1250.)*smoothstep(.98,1.,mu);\n"
+    " c+=uSunCol*(halo*.11+disc*9.0)+vec3(.12,.073,.027)*streak;\n"
     " if(d.y<0.0)c=mix(c,uHorizon*.38,min(-d.y*4.0,1.0)); finalColor=vec4(c,1.0);}\n";
 
 static const char* CLOUD_FS =
@@ -46,7 +56,7 @@ static const char* CLOUD_FS =
     "vec3 gradient(vec3 p){return fract(hash13(p)*vec3(1.,7.31,19.17))*2.-1.;}\n"
     "float perlin(vec3 p){vec3 i=floor(p),f=fract(p),s=f*f*f*(f*(f*6.-15.)+10.);float v=0.;\n"
     " for(int j=0;j<8;j++){vec3 k=vec3(j&1,(j>>1)&1,(j>>2)&1);vec3 w=mix(1.-s,s,k);v+=w.x*w.y*w.z*dot(gradient(i+k),f-k);}return v;}\n"
-    "float shape(vec3 p){float h=(altitude(p)-1600.)/1800.; if(h<=0.||h>=1.)return 0.;vec3 q=p*.00032+vec3(uTime*.003,0.,uTime*.001);float weather=fbm(vec3(q.xz*.47,2.));float profile=smoothstep(0.,.09,h)*(1.-smoothstep(.50,1.,h));return profile*smoothstep(.53,.73,weather*.72+n3(q*1.7)*.31+n3(q*4.3+7.)*.14);}\n"
+    "float shape(vec3 p){float h=(altitude(p)-1600.)/1800.; if(h<=0.||h>=1.)return 0.;vec3 q=p*.00032+vec3(uTime*.003,0.,uTime*.001);float weather=fbm(vec3(q.xz*.47,2.));float profile=smoothstep(0.,.09,h)*(1.-smoothstep(.50,1.,h));return profile*smoothstep(.541,.741,weather*.72+n3(q*1.7)*.31+n3(q*4.3+7.)*.14);}\n"
     "float hg(float mu,float g){return (1.-g*g)/(12.566*pow(1.+g*g-2.*g*mu,1.5));}\n"
     "void main(){vec2 uv=fragTexCoord,p=uv*2.-1.;p.y=-p.y;vec3 rd=normalize(uFwd+p.x*uTan.x*uRight+p.y*uTan.y*uUp);\n"
     " vec2 outer=sphere(uCam,rd,3400.),inner=sphere(uCam,rd,1600.);float a=max(outer.x,0.),b=min(outer.y,90000.);\n"
@@ -64,7 +74,7 @@ static const char* CLOUD_FS =
     "  float od=0.;for(int j=0;j<5;j++){vec3 offset=sun*(float(j)+.5)*240.;float local=n3((pos+offset)*.000544);\n"
     "   float height=h+offset.y/1800.;od+=max(0.,d+(local-.5)*.43)*smoothstep(0.,.1,height)*(1.-smoothstep(.65,1.,height))*.90;}\n"
     "  float light=max(exp(-od),.25*exp(-od*.25));\n"
-    "  vec3 c=vec3(.28,.42,.63)+uSunCol*light*(.68+phase);c=mix(c,vec3(.39,.52,.72),smoothstep(45000.,90000.,t));\n"
+    "  vec3 c=vec3(.24,.37,.60)+uSunCol*light*(.78+phase)*vec3(1.14,1.02,.88);c=mix(c,vec3(.39,.52,.72),smoothstep(45000.,90000.,t));\n"
     "  float opacity=1.-exp(-d*ds*.00145*exp(-pow(t/30000.,2.)));sum+=T*opacity*c;T*=1.-opacity;if(T<.025)break;}finalColor=vec4(sum,1.-T);}\n";
 
 static const char* BB_VS =
@@ -137,7 +147,8 @@ static Shader sky_sh, cloud_sh, bb_sh, bright_sh, blur_sh, comp_sh; static int L
 static Mesh quad_mesh; static Material bb_mat;
 static RenderTexture2D scene_rt, bloom_a, bloom_b, cloud_rt;
 static int fx_ready, fx_w, fx_h, bloom_on = 1;
-static int L_sky[8], L_bb[8], L_thr, L_dir, L_ribbon_time;
+static int L_sky[10], L_bb[8], L_thr, L_dir, L_ribbon_time;
+static float fx_time;
 static int L_cloud[11];
 static Shader ribbon_sh;
 static const char* RIBBON_FS =
@@ -191,8 +202,8 @@ static void fx_init(void) {
     ribbon_sh = LoadShaderFromMemory(NULL, RIBBON_FS);
     L_ribbon_time = GetShaderLocation(ribbon_sh, "uTime");
     if (!IsShaderValid(sky_sh) || !IsShaderValid(cloud_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh) || !IsShaderValid(comp_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
-    const char* sk[8] = { "uFwd", "uRight", "uUp", "uSun", "uZenith", "uHorizon", "uSunCol", "uTan" };
-    for (int k = 0; k < 8; k++) L_sky[k] = GetShaderLocation(sky_sh, sk[k]);
+    const char* sk[10] = { "uFwd", "uRight", "uUp", "uSun", "uZenith", "uHorizon", "uSunCol", "uTan", "uCam", "uTime" };
+    for (int k = 0; k < 10; k++) L_sky[k] = GetShaderLocation(sky_sh, sk[k]);
     const char* ck[11] = { "uFwd", "uRight", "uUp", "uCam", "uSun", "uSunCol", "uTan", "uTime", "uDepth", "uTerrain", "uGrid" };
     for (int k = 0; k < 11; k++) L_cloud[k] = GetShaderLocation(cloud_sh, ck[k]);
     const char* bk[8] = { "uCamRight", "uCamUp", "uCamPos", "uSun", "uSunCol", "uAmbSky", "uFog", "uTime" };
@@ -224,6 +235,8 @@ static void fx_sky(Camera3D cam) {
     set3(sky_sh, L_sky[0], f); set3(sky_sh, L_sky[1], r); set3(sky_sh, L_sky[2], u); set3(sky_sh, L_sky[3], fx_sun());
     set3(sky_sh, L_sky[4], P->zenith); set3(sky_sh, L_sky[5], P->horizon); set3(sky_sh, L_sky[6], P->sun_col);
     SetShaderValue(sky_sh, L_sky[7], tn, SHADER_UNIFORM_VEC2);
+    set3(sky_sh, L_sky[8], cam.position);
+    SetShaderValue(sky_sh, L_sky[9], &fx_time, SHADER_UNIFORM_FLOAT);
     BeginShaderMode(sky_sh);
     Texture2D white = { rlGetTextureIdDefault(), 1, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
     DrawTexturePro(white, (Rectangle){ 0, 0, 1, 1 }, (Rectangle){ 0, 0, (float)GetScreenWidth(), (float)GetScreenHeight() }, (Vector2){ 0, 0 }, 0, WHITE);
@@ -266,7 +279,6 @@ static void bb_push(int batch, Vector3 p, float size, float age01, int kind, flo
 typedef struct { Vector3 p[RIBPTS]; float t[RIBPTS]; int n, head, active, owner, kind; float last_t, life, width0, width1; Color col; } Ribbon;
 enum { RB_SMOKE = 0, RB_VORTEX };
 static Ribbon ribs[NRIB];
-static float fx_time;
 static int rib_new(int owner, int kind, Color col, float life, float w0, float w1) {
     int best = -1; float oldest = 1e30f;
     for (int i = 0; i < NRIB; i++) {

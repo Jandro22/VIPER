@@ -33,6 +33,7 @@ if r.returncode != 0:
 C = ctypes.CDLL(dll_path)
 C.viper_nn_load.restype = ctypes.c_void_p; C.viper_nn_load.argtypes = [ctypes.c_char_p]
 C.viper_nn_step.argtypes = [ctypes.c_void_p] * 6
+C.viper_nn_step_traced.argtypes = [ctypes.c_void_p] * 7
 
 # realistic observations from the simulator
 env = ViperVecEnv(48, 1, "mixed", 3, seed=5, num_threads=4)
@@ -79,6 +80,17 @@ for width, sa in (((None, None),) if CHECKPOINT else ((1.0, False), (1.0, True),
             logits = np.zeros(N_LOGITS, np.float32); act = np.zeros(NB, np.int32)
             hi = hc[i].copy()
             C.viper_nn_step(nn, frames[t][0][i].ctypes.data, frames[t][1][i].ctypes.data, hi.ctypes.data, logits.ctypes.data, act.ctypes.data)
+            traced_h = hc[i].copy()
+            traced_logits = np.empty_like(logits)
+            traced_act = np.empty_like(act)
+            # ViperNetTrace: counts, observation, encoder, hidden, delta, probabilities, action.
+            trace = ctypes.create_string_buffer(
+                4 * (2 + frames[t][0][i].size + 256 + 256 + 256 + N_LOGITS + NB))
+            C.viper_nn_step_traced(nn, frames[t][0][i].ctypes.data, frames[t][1][i].ctypes.data,
+                                   traced_h.ctypes.data, traced_logits.ctypes.data, traced_act.ctypes.data,
+                                   ctypes.addressof(trace))
+            assert (traced_act.tobytes(), traced_logits.tobytes(), traced_h.tobytes()) == (
+                act.tobytes(), logits.tobytes(), hi.tobytes()), "Trace changed inference"
             hc[i] = hi
             valid = frames[t][0][i][171:171 + 16 * 91:91] > 0.5
             cmp_idx = np.r_[np.nonzero(valid)[0], 16, np.arange(N_TGT, N_LOGITS - 3)]
@@ -88,6 +100,7 @@ for width, sa in (((None, None),) if CHECKPOINT else ((1.0, False), (1.0, True),
     ok = maxerr < 2e-3 and actions_match
     fails += not ok
     print(f"[{'PASS' if ok else 'FAIL'}] width {width} self_attn {sa}: {n:,} exported weights, max logit error {maxerr:.2e}, identical greedy actions {same}/{total}")
+    print(f"  trace on/off: bit-identical actions, logits and recurrent state {total}/{total}")
     C.viper_nn_free(ctypes.c_void_p(nn))
 bad = bytearray(open(path, "rb").read()); bad[8] ^= 0xFF
 p2 = os.path.join(tmp, "bad.bin"); open(p2, "wb").write(bytes(bad))

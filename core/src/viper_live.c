@@ -36,8 +36,8 @@ void viper_brain_pilot_init(ViperBrainPilot* p, const ViperNN* nn) {
 /* ViperAiHook: one decision of the exported brain for one jet, from that jet's own sensor view.  The jet's memory is
  * cleared whenever the episode clock has gone back (a new episode).  Missions in script_modes (and a missing brain) are
  * flown by the scripted tactician. */
-void viper_brain_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
-    ViperBrainPilot* p = (ViperBrainPilot*)user;
+void viper_brain_hook_traced(ViperEnv* e, int jet, int32_t* act, ViperBrainPilot* p, ViperNetTrace* trace) {
+    if (trace) trace->encoder_count = trace->hidden_count = 0;
     if (jet < 0 || jet >= VIPER_MAX_JETS) return;
     if (!p->nn || ((p->script_modes >> e->agent[jet].intent.mode) & 1u)) {
         p->seen[jet] = 0; viper_autopilot_action(e, jet, act); return;
@@ -46,7 +46,11 @@ void viper_brain_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
     p->seen[jet] = 1; p->tick[jet] = e->tick;
     float obs[VIPER_OBS_DIM]; unsigned char mask[VIPER_MASK_DIM];
     viper_env_write_obs_agent(e, jet, 0, obs, mask);
-    viper_nn_step(p->nn, obs, mask, p->h[jet], 0, act);
+    viper_nn_step_traced(p->nn, obs, mask, p->h[jet], 0, act, trace);
+}
+
+void viper_brain_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
+    viper_brain_hook_traced(e, jet, act, (ViperBrainPilot*)user, NULL);
 }
 
 void viper_set_player(ViperEnv* e, int jet, const ViperCmd* cmd, int weapon, int cm) {

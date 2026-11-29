@@ -19,9 +19,7 @@ enum { ST_MENU = 0, ST_COUNTDOWN, ST_PLAYING, ST_PAUSED, ST_DEBRIEF, ST_KILLCAM 
 enum { MODE_WVR = 0, MODE_BVR, MODE_GAUNTLET };
 enum { DIFF_ROOKIE = 0, DIFF_VETERAN, DIFF_ACE };
 static const char* MODE_NAMES[3] = { "WVR DOGFIGHT", "BVR TO MERGE", "ACE GAUNTLET" };
-static const char* MODE_DESC[3] = { "Guns & Fox-2, 9 km neutral merge", "Full loadout, 32 km neutral", "Mountain canyon, mixed threats" };
 static const char* DIFF_NAMES[3] = { "ROOKIE", "VETERAN", "VIPER NEURAL ACE" };
-static const char* DIFF_DESC[3] = { "Scripted red", "Neural pilot, 0.6 s reaction latency", "Neural pilot unleashed" };
 
 static int g_state = ST_MENU, g_weapon_sel_unused, g_mode = MODE_WVR, g_diff = DIFF_ACE, g_spectate = 0, g_spec_red_script = 0, g_menu_page = 0;
 static int g_debug = 0, g_tele = 0, g_tele_user_override = 0, g_invert = 0, g_spec_cam = 0, g_zoom;
@@ -47,6 +45,7 @@ static Quat aftermath_attitude;
 /* ------------------------------------------------------------------ AI pilots */
 typedef struct {
     ViperBrainPilot brain;
+    ViperNetTrace trace[VIPER_MAX_JETS];
     uint8_t brainy[VIPER_MAX_JETS], latency[VIPER_MAX_JETS];
     int32_t hist[VIPER_MAX_JETS][4][VIPER_ACT_BRANCHES]; int hist_n[VIPER_MAX_JETS];
     int32_t last[VIPER_MAX_JETS][VIPER_ACT_BRANCHES];
@@ -55,6 +54,7 @@ typedef struct {
     float quiet_s;                                     /* seconds without a missile in the air or a gun burst */
 } GamePilot;
 static GamePilot gp;
+static void graph_reset(void);
 static float g_vol_master, g_vol_sfx; static void audio_reset(void);
 
 static int opponent_of(int jet) {
@@ -96,7 +96,10 @@ static void stalemate_breaker(ViperEnv* e, int jet, int32_t* act) {
 
 static void game_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
     (void)user;
-    if (gp.brainy[jet]) viper_brain_hook(e, jet, act, &gp.brain); else viper_autopilot_action(e, jet, act);
+    if (gp.brainy[jet]) {
+        ViperNetTrace* trace = g_state != ST_MENU && g_tele ? &gp.trace[jet] : NULL;
+        viper_brain_hook_traced(e, jet, act, &gp.brain, trace);
+    } else viper_autopilot_action(e, jet, act);
     int L = gp.latency[jet];
     if (L > 0) {                                                       /* reaction latency: act on what it decided L ticks ago */
         int32_t now[VIPER_ACT_BRANCHES]; memcpy(now, act, sizeof(now));
@@ -151,6 +154,7 @@ static void duel_start(int mode, int diff, int spectate) {
     }
     snapshot_prev();
     memset(&gp, 0, sizeof(gp));
+    graph_reset();
     viper_brain_pilot_init(&gp.brain, nn);
     for (int i = 0; i < VIPER_MAX_JETS; i++) {
         int blue = env.jets[i].team == 0;
@@ -208,7 +212,7 @@ static void viewer_reset_match(int mode, int diff, int spectate, int state) {
     cam_dir = norm3(ned2r(env.jets[0].rb.vel)); cam_upv = (Vector3){ 0, 1, 0 };
     g_state = state;
     if (state == ST_MENU) g_menu_page = 0;
-    if (!spectate && state != ST_MENU) DisableCursor(); else EnableCursor();
+    if (!spectate && state != ST_MENU) viewer_cursor(0); else viewer_cursor(1);
 }
 
 /* ------------------------------------------------------------------ simulation step with event detection */
@@ -490,18 +494,60 @@ static int hud_target_visible(Camera3D cam, Vec3 p, Vector2* s) {
     return proj(cam, p, s) && s->x >= 28 && s->x <= GetScreenWidth() - 120
         && s->y >= 28 && s->y <= GetScreenHeight() - 48;
 }
-static Vector2 edge_arrow(Camera3D cam, Vec3 p, Color c, const char* label, const Vector2* avoid) {
+static void edge_arrow(Camera3D cam, Vec3 p, Color c, const char* label, Vector2* used, int* count) {
     Vector3 f = norm3(Vector3Subtract(cam.target, cam.position)), r = norm3(Vector3CrossProduct(f, cam.up)), u = Vector3CrossProduct(r, f);
     Vector3 d = Vector3Subtract(ned2r(p), cam.position);
     float x = Vector3DotProduct(d, r), y = Vector3DotProduct(d, u);
     float a = atan2f(-y, x); int W = GetScreenWidth(), H = GetScreenHeight();
     Vector2 c0 = { W * 0.5f + cosf(a) * W * 0.42f, H * 0.5f + sinf(a) * H * 0.40f };
-    if (avoid && Vector2Distance(c0, *avoid) < 45.0f)
-        c0.y = avoid->y + (avoid->y < H - 65.0f ? 26.0f : -26.0f);
+    int preferred = (int)vclampf(c0.y, 18, (float)(H-34));
+    int best = -1, distance = H;
+    for (int py = 18; py <= H-34; ++py) {
+        int delta = abs(py-preferred);
+        if (delta >= distance) continue;
+        int clear = 1;
+        for (int k = 0; k < *count; ++k) {
+            if (fabsf(c0.x-used[k].x) <= 60 && fabsf(py-used[k].y) < 50) {
+                clear = 0;
+                break;
+            }
+        }
+        if (clear) { best = py; distance = delta; }
+    }
+    if (best < 0) return;
+    c0.y = (float)best;
+    used[(*count)++] = c0;
     Vector2 t = { c0.x + cosf(a) * 16, c0.y + sinf(a) * 16 }, b1 = { c0.x + cosf(a + 2.4f) * 12, c0.y + sinf(a + 2.4f) * 12 }, b2 = { c0.x + cosf(a - 2.4f) * 12, c0.y + sinf(a - 2.4f) * 12 };
     DrawTriangle(t, b2, b1, c);
     if (label) DrawText(label, (int)vclampf(c0.x - 20.0f, 6.0f, (float)(W - 60)), (int)c0.y + 14, 16, c);
-    return c0;
+}
+static void heading_tape(int jet) {
+    const JetState* j = &env.jets[jet];
+    Vec3 nose = qrot(j->rb.q, v3(1,0,0));
+    float heading = atan2f(nose.y,nose.x)*RAD2DEG;
+    int cx = GetScreenWidth()/2;
+    Color ink = (Color){240,243,246,230};
+    DrawLine(cx-154, 29, cx+154, 29, Fade(ink,.55f));
+    int first = (int)floorf((heading-45)/10)*10;
+    const char* cardinal[] = {"N","E","S","W"};
+    for (int deg = first; deg <= heading+45; deg += 10) {
+        int dx = (int)((deg-heading)*3.4f);
+        if (abs(dx)>150) continue;
+        int value = (deg+360)%360;
+        DrawLine(cx+dx, 29, cx+dx, value%30 ? 25 : 22, ink);
+        if (value%30 == 0) {
+            const char* label = value%90 ? TextFormat("%03d",value) : cardinal[value/90];
+            DrawText(label,cx+dx-MeasureText(label,13)/2,5,13,ink);
+        }
+    }
+    DrawTriangle((Vector2){cx-4.f,34},(Vector2){cx+4.f,34},(Vector2){(float)cx,29},ink);
+    int opp = opponent_of(jet);
+    if (opp >= 0) {
+        Vec3 d = v3sub(env.jets[opp].rb.pos,j->rb.pos);
+        float bearing = remainderf(atan2f(d.y,d.x)*RAD2DEG-heading,360.f);
+        int x = cx+(int)(3.4f*vclampf(bearing,-45,45));
+        DrawRectangle(x-1,27,3,6,HR);
+    }
 }
 static void diamond(Vector2 s, float r, Color c, int solid) {
     Vector2 d[5] = { { s.x, s.y - r }, { s.x + r, s.y }, { s.x, s.y + r }, { s.x - r, s.y }, { s.x, s.y - r } };
@@ -513,8 +559,8 @@ static void hud_world(Camera3D cam, int jet, int player) {
     const JetState* j = &env.jets[jet];
     int W = GetScreenWidth(), H = GetScreenHeight();
     Vector2 s;
-    Vector2 bandit_edge;
-    int bandit_offscreen = 0;
+    Vector2 edges[VIPER_MAX_MISSILES+1];
+    int edge_count = 0;
     Vec3 nose = qrot(j->rb.q, v3(1, 0, 0)), vh = v3scale(j->rb.vel, 1.0f / fmaxf(v3len(j->rb.vel), 1));
     if (player && proj(cam, v3add(j->rb.pos, v3scale(env.player_aim.aim, 3000.0f)), &s)) DrawCircleLines((int)s.x, (int)s.y, 18, RAYWHITE), DrawCircleLines((int)s.x, (int)s.y, 19, (Color){ 255, 255, 255, 120 });
     if (player) {
@@ -615,8 +661,7 @@ static void hud_world(Camera3D cam, int jet, int player) {
                 if (proj(cam, lead, &ls)) { DrawCircleLines((int)ls.x, (int)ls.y, 10, HY); DrawCircle((int)ls.x, (int)ls.y, 2, HY); }
             }
         } else {
-            bandit_edge = edge_arrow(cam, o->rb.pos, dc, TextFormat("%.1f", r / 1000), NULL);
-            bandit_offscreen = 1;
+            edge_arrow(cam, o->rb.pos, dc, TextFormat("%.1f", r / 1000), edges, &edge_count);
         }
     }
     /* inbound missiles */
@@ -627,7 +672,7 @@ static void hud_world(Camera3D cam, int jet, int player) {
         inbound++;
         Vec3 mp = g_mrender_on ? g_mrender[m] : ms->pos;
         if (hud_target_visible(cam, mp, &s)) diamond(s, 10, HR, 1);
-        else { edge_arrow(cam, mp, HR, offscreen ? NULL : "MSL", bandit_offscreen ? &bandit_edge : NULL); offscreen++; }
+        else { edge_arrow(cam, mp, HR, offscreen ? NULL : "MSL", edges, &edge_count); offscreen++; }
     }
     if (inbound && ((int)(GetTime() * 4)) & 1) { const char* t = "MISSILE ALERT"; int w = MeasureText(t, 34); DrawRectangle(W / 2 - w / 2 - 12, 74, w + 24, 44, (Color){ 120, 0, 0, 150 }); DrawText(t, W / 2 - w / 2, 80, 34, HR); }
     /* G vignette */
@@ -709,27 +754,179 @@ static void hud_panel(int jet, int player) {
     if (j->wow == 0 && viper_gcas_predict(j, &env.world)) DrawText("PULL UP", W / 2 - 60, H / 2 + 110, 30, HR);
 }
 
-static void telemetry_panel(int jet, int x, int y, const char* title) {
-    const JetState* j = &env.jets[jet];
-    const int32_t* a = gp.last[jet];
-    static const char* WN[6] = { "HOLD", "AIM-120", "AIM-9X", "HARM", "BOMB", "GUN" };
-    static const char* CMN[4] = { "-", "CHAFF", "FLARE", "BOTH" };
-    DrawRectangle(x, y, 300, 196, (Color){ 6, 14, 22, 200 });
-    DrawRectangleLinesEx((Rectangle){ (float)x, (float)y, 300, 196 }, 1, (Color){ 90, 200, 230, 140 });
-    DrawRectangle(x, y, 300, 26, (Color){ 20, 60, 80, 160 });
-    DrawText(title, x + 10, y + 5, 16, j->team ? HR : (Color){ 110, 190, 255, 255 });
-    int ty = y + 34;
-    g_mono = 1;
-    #define TL(...) do { DrawText(TextFormat(__VA_ARGS__), x + 12, ty, 14, (Color){ 215, 235, 240, 255 }); ty += 19; } while (0)
-    TL("pilot     %s%s", gp.brainy[jet] ? "viper_pilot.bin" : "scripted", gp.latency[jet] ? " (+0.6 s)" : "");
-    TL("reference %s", a[A_REF] >= 0 && a[A_REF] < VIPER_N_REF ? REF_NAMES[a[A_REF]] : "?");
-    TL("target    slot %d", a[A_TGT]);
-    TL("weapon    %s", a[A_WPN] >= 0 && a[A_WPN] < 6 ? WN[a[A_WPN]] : "?");
-    TL("speed     %s   CM %s", a[A_SPEED] >= 0 && a[A_SPEED] < VIPER_N_SPEED ? SPD_NAMES[a[A_SPEED]] : "?", a[A_CM] >= 0 && a[A_CM] < 4 ? CMN[a[A_CM]] : "?");
-    TL("G %.1f   M %.2f   alt %.0f m", j->nz, j->mach, -j->rb.pos.z);
-    TL("%s", gp.brk[jet] > 0 ? "STALEMATE BREAK (vertical)" : (gp.hold ? "WEAPONS HOLD" : "engaged"));
-    #undef TL
-    g_mono = 0;
+enum { GRAPH_N = 20, GRAPH_IN = 12, GRAPH_OUT = 10 };
+static ViperNetWeights graph_weights;
+typedef struct {
+    float encoder[VNN_MAX_O], hidden[VNN_MAX_H], spike[VNN_MAX_H];
+    float input[GRAPH_IN], output[GRAPH_OUT];
+    uint32_t tick;
+    float age;
+} GraphDisplay;
+static GraphDisplay graph_display[VIPER_MAX_JETS];
+static void graph_reset(void) {
+    memset(graph_display, 0, sizeof graph_display);
+}
+
+static void graph_top(const float* values, int count, int* indices) {
+    unsigned char used[VNN_MAX_H] = {0};
+    for (int n = 0; n < GRAPH_N; ++n) {
+        int best = -1;
+        for (int k = 0; k < count; ++k)
+            if (!used[k] && (best < 0 || values[k] > values[best])) best = k;
+        indices[n] = best;
+        if (best >= 0) used[best] = 1;
+    }
+}
+
+static void graph_link(Vector2 from, Vector2 to, Color accent, float strength, float phase) {
+    float level = vclampf(strength,0,.85f);
+    DrawLineV(from,to,Fade(accent,level));
+    if (level > .035f && phase >= 0 && phase <= 1)
+        DrawCircleV(Vector2Lerp(from,to,phase),1.35f,Fade(accent,level*(1.f-.42f*phase)));
+}
+
+static void graph_panel(int jet, int x, int y) {
+    const ViperNetTrace* t = &gp.trace[jet];
+    GraphDisplay* d = &graph_display[jet];
+    int red = env.jets[jet].team != 0;
+    Color accent = red ? (Color){255,95,72,255} : (Color){86,177,255,255};
+    Color bright = red ? (Color){255,234,222,255} : (Color){225,244,255,255};
+    DrawRectangle(x,y,330,gp.brainy[jet] && nn ? 236 : 64,(Color){12,16,22,199});
+    DrawLine(x,y,x+330,y,Fade(accent,.8f));
+    if (!gp.brainy[jet] || !nn) {
+        DrawText("SCRIPTED STATE MACHINE",x+12,y+8,16,bright);
+        int ref = gp.last[jet][A_REF];
+        const char* state = ref >= 0 && ref < VIPER_N_REF ? REF_NAMES[ref] : "HOLD";
+        DrawText(TextFormat("SENSE  >  %s  >  ACT", state),x+12,y+35,15,accent);
+        return;
+    }
+    DrawText(red ? "RED NEURAL BRAIN" : "BLUE NEURAL BRAIN",x+12,y+8,16,bright);
+    if (!t->hidden_count) {
+        DrawText("WAITING FOR INFERENCE",x+12,y+38,15,accent);
+        return;
+    }
+    if (d->tick != gp.brain.tick[jet]) {
+        d->tick = gp.brain.tick[jet];
+        d->age = 0;
+    } else {
+        d->age += GetFrameTime();
+    }
+    float phase = d->age * 15.f;
+    static const char* inputs[GRAPH_IN] = {"EGO ENERGY","G / AOA","ALT / TERR","BANDIT RNG","BANDIT ASP","CLOSURE","DLZ PKILL","RWR THREAT","MSL WARN","AMMO","CM","LOCK"};
+    static const int own_fields[GRAPH_IN][3] = {
+        {O_ES,O_KEAS,-1},{O_NZ,O_ALPHA,-1},{O_MSL,O_AGL,O_TTT},
+        {-1,-1,-1},{-1,-1,-1},{-1,-1,-1},{-1,-1,-1},{-1,-1,-1},{-1,-1,-1},
+        {O_INV,O_INV+1,O_INV+4},{O_PREV_CM,-1,-1},{O_DWELL,O_SUPREQ,-1}
+    };
+    enum { WPN = 0, REF = VIPER_N_WPN, EL = REF+VIPER_N_REF+VIPER_N_DAZ,
+           SPEED = EL+VIPER_N_DEL+VIPER_N_GFRAC, CM = SPEED+VIPER_N_SPEED+VIPER_N_FLOOR };
+    static const struct { const char* label; int first, last, alternate; } outputs[GRAPH_OUT] = {
+        {"LEAD",REF+REF_LEAD,REF+REF_LEAD,-1},{"NOTCH L",REF+REF_NOTCH_L,REF+REF_NOTCH_L,-1},
+        {"NOTCH R",REF+REF_NOTCH_R,REF+REF_NOTCH_R,-1},{"CRANK",REF+REF_CRANK_L,REF+REF_CRANK_R,-1},
+        {"PUMP",REF+REF_PUMP,REF+REF_PUMP,-1},{"CLIMB",EL+VIPER_DEL_ZERO+1,EL+VIPER_N_DEL-1,-1},
+        {"DIVE",EL,EL+VIPER_DEL_ZERO-1,-1},{"FIRE",WPN+1,WPN+VIPER_N_WPN-1,-1},
+        {"FLARE",CM+VCM_FLARE,CM+VCM_FLARE,CM+VCM_BOTH},{"MAX AB",SPEED+SPD_MAXAB,SPEED+SPD_MAXAB,-1}
+    };
+    float f = 1.f-expf(-14.f*GetFrameTime()), lag = 1.f-expf(-8.f*GetFrameTime());
+    float input[GRAPH_IN] = {0};
+    for (int k = 0; k < GRAPH_IN; ++k)
+        for (int v = 0; v < 3 && own_fields[k][v] >= 0; ++v)
+            input[k] = fmaxf(input[k],fabsf(t->obs[own_fields[k][v]]));
+    int target = t->action[A_TGT];
+    for (int i = 0; i < VIPER_N_SLOTS; ++i) {
+        const float* entity = t->obs + V2_OWN_DIM + i*V2_ENT_DIM;
+        if (entity[E_VALID] < .5f) continue;
+        if (i == target) {
+            input[3] = fabsf(entity[E_LOGR]);
+            input[4] = fabsf(entity[E_ASPSIN]);
+            input[5] = fabsf(entity[E_CLOSURE]);
+            input[6] = fmaxf(entity[E_PK_IR],entity[E_PK_AAM]);
+        }
+        input[7] = fmaxf(input[7],fabsf(entity[E_RWR]));
+        if (entity[E_TYPE+ETYPE_MISSILE_IN] > .5f)
+            input[8] = fmaxf(input[8],entity[E_TTICONF]);
+    }
+    for (int k = 0; k < GRAPH_IN; ++k) d->input[k] += (input[k]-d->input[k])*f;
+    for (int k = 0; k < t->encoder_count; ++k) d->encoder[k] += (fabsf(t->encoder[k])-d->encoder[k])*f;
+    for (int k = 0; k < t->hidden_count; ++k) {
+        d->hidden[k] += (fabsf(t->hidden[k])-d->hidden[k])*lag;
+        d->spike[k] += (t->hidden_delta[k]-d->spike[k])*f;
+    }
+    const float* probability = t->probability+VIPER_N_TGT;
+    float live_probability[GRAPH_OUT];
+    for (int k = 0; k < GRAPH_OUT; ++k) {
+        float value = 0;
+        for (int p = outputs[k].first; p <= outputs[k].last; ++p) value += probability[p];
+        if (outputs[k].alternate >= 0) value += probability[outputs[k].alternate];
+        live_probability[k] = value;
+        d->output[k] += (value-d->output[k])*lag;
+    }
+    int encoder[GRAPH_N], hidden[GRAPH_N];
+    graph_top(d->encoder,t->encoder_count,encoder);
+    graph_top(d->hidden,t->hidden_count,hidden);
+    DrawText("INPUT",x+12,y+32,11,bright);
+    DrawText("ENC",x+103,y+32,11,bright);
+    DrawText("GRU",x+162,y+32,11,bright);
+    DrawText("DECISION",x+219,y+32,11,bright);
+    for (int n = 0; n < GRAPH_N; ++n) {
+        int e = encoder[n], h = hidden[n];
+        if (e >= 0) {
+            int best = -1; float strength = 0;
+            for (int k = 0; k < GRAPH_IN; ++k) {
+                float s = 0;
+                for (int v = 0; v < 3 && own_fields[k][v] >= 0; ++v) {
+                    int feature = own_fields[k][v];
+                    s += graph_weights.own_to_encoder[e][feature]*fabsf(t->obs[feature]);
+                }
+                if (s > strength) { strength = s; best = k; }
+            }
+            if (best >= 0) graph_link((Vector2){x+89.f,y+52.f+best*15},
+                                     (Vector2){x+113.f,y+51.f+n*9},accent,strength*(.45f/VNN_TRACE_WEIGHT_SCALE),phase);
+        }
+        if (h >= 0) {
+            int best = -1; float strength = 0;
+            for (int k = 0; k < GRAPH_N && encoder[k] >= 0; ++k) {
+                float s = graph_weights.encoder_to_hidden[h][encoder[k]]*d->encoder[encoder[k]];
+                if (s > strength) { strength = s; best = k; }
+            }
+            if (best >= 0) graph_link((Vector2){x+113.f,y+51.f+best*9},
+                                     (Vector2){x+171.f,y+51.f+n*9},accent,strength*(2.5f/VNN_TRACE_WEIGHT_SCALE),phase-.8f);
+        }
+    }
+    for (int k = 0; k < GRAPH_OUT; ++k) {
+        int best = -1; float strength = 0;
+        for (int n = 0; n < GRAPH_N && hidden[n] >= 0; ++n) {
+            int h = hidden[n];
+            float s = 0;
+            for (int p = outputs[k].first; p <= outputs[k].last; ++p)
+                s += probability[p]*graph_weights.hidden_to_head[p][h];
+            if (outputs[k].alternate >= 0) s += probability[outputs[k].alternate]*graph_weights.hidden_to_head[outputs[k].alternate][h];
+            s *= d->hidden[h];
+            if (s > strength) { strength = s; best = n; }
+        }
+        if (best >= 0) graph_link((Vector2){x+171.f,y+51.f+best*9},
+                                 (Vector2){x+214.f,y+53.f+k*18},accent,strength*(3.f/VNN_TRACE_WEIGHT_SCALE),phase-1.6f);
+    }
+    for (int n = 0; n < GRAPH_N; ++n) {
+        if (encoder[n] >= 0) DrawCircle(x+113,y+51+n*9,2.2f,ColorLerp(Fade(accent,.32f),bright,vclampf(d->encoder[encoder[n]],0,1)));
+        if (hidden[n] >= 0) {
+            int h = hidden[n];
+            float spike = vclampf(d->spike[h]*2.f,0,1);
+            DrawCircle(x+171,y+51+n*9,2.1f+spike,ColorLerp(Fade(accent,.35f),bright,vclampf(d->hidden[h]+spike,0,1)));
+        }
+    }
+    for (int k = 0; k < GRAPH_IN; ++k) {
+        DrawText(inputs[k],x+12,y+47+k*15,10,bright);
+        DrawCircle(x+89,y+52+k*15,2,ColorLerp(Fade(accent,.25f),bright,vclampf(d->input[k],0,1)));
+    }
+    for (int k = 0; k < GRAPH_OUT; ++k) {
+        int yy = y+48+k*18;
+        DrawText(outputs[k].label,x+219,yy,11,bright);
+        int percent = (int)roundf(live_probability[k]*100);
+        DrawText(TextFormat("%d%%",percent),x+293,yy,11,bright);
+        DrawRectangle(x+219,yy+12,96,2,Fade(accent,.19f));
+        DrawRectangle(x+219,yy+12,(int)(96*d->output[k]),2,accent);
+    }
 }
 
 /* ------------------------------------------------------------------ menus */
@@ -779,101 +976,72 @@ static int menu_action(Rectangle area, const char* label, int accent, float* sli
     return ui_feedback(area, hover);
 }
 
-static int menu_row(Rectangle area, const char* label, int accent, float* slide) {
+static int editorial_button(Rectangle area, const char* label, int selected, int size) {
     int hover = CheckCollisionPointRec(GetMousePosition(), area);
-    float target = hover ? 8.0f : 0.0f;
-    if (slide) {
-        *slide += (target - *slide) * (1.0f - expf(-18.0f * GetFrameTime()));
-        target = *slide;
-    }
-    Color color = accent ? (Color){ 255, 186, 78, 255 } : (Color){ 117, 227, 246, 255 };
-    DrawRectangleRec(area, (Color){ 8, 14, 22, (unsigned char)(hover || accent ? 128 : 42) });
-    DrawLine((int)area.x, (int)(area.y + area.height), (int)(area.x + area.width),
-             (int)(area.y + area.height), (Color){ 140, 195, 225, 64 });
-    if (hover || accent) {
-        DrawRectangle((int)area.x - 3, (int)area.y + 4, 9, (int)area.height - 8, Fade(color, .15f));
-        DrawRectangle((int)area.x, (int)area.y + 4, 3, (int)area.height - 8, color);
-    }
-    DrawText(label, (int)(area.x + 14 + target), (int)(area.y + (area.height - 20) * .5f), 20, RAYWHITE);
-    if (hover || accent) DrawText(">", (int)(area.x + area.width - 22), (int)(area.y + 12), 18, color);
+    if (hover || selected) DrawRectangleRec(area, RAYWHITE);
+    DrawText(label, (int)area.x + 12, (int)(area.y + (area.height - size) * .5f),
+             size, hover || selected ? (Color){24,24,27,255} : RAYWHITE);
     return ui_feedback(area, hover);
-}
-
-static int menu_pill(Rectangle area, const char* label, int selected, int size) {
-    int hover = CheckCollisionPointRec(GetMousePosition(), area);
-    Color color = selected ? (Color){ 255, 186, 78, 255 } : (Color){ 207, 240, 249, 255 };
-    DrawRectangleRec(area, Fade(color, selected ? .16f : hover ? .12f : .05f));
-    DrawRectangleLinesEx(area, 1, Fade(color, selected || hover ? .88f : .25f));
-    DrawText(label, (int)(area.x + (area.width - MeasureText(label, size)) * .5f),
-             (int)(area.y + (area.height - size) * .5f), size, color);
-    return ui_feedback(area, hover);
-}
-
-static void glass_card(Rectangle area, unsigned char alpha) {
-    DrawRectangleRec(area, (Color){ 8, 14, 22, alpha });
-    DrawRectangleLinesEx(area, 1, (Color){ 140, 195, 225, 64 });
-    int x=(int)area.x, y=(int)area.y, w=(int)area.width, h=(int)area.height;
-    Color tick={140,220,238,200};
-    DrawLine(x,y,x+6,y,tick); DrawLine(x,y,x,y+6,tick);
-    DrawLine(x+w-6,y,x+w,y,tick); DrawLine(x+w,y,x+w,y+6,tick);
-    DrawLine(x,y+h-6,x,y+h,tick); DrawLine(x,y+h,x+6,y+h,tick);
-    DrawLine(x+w-6,y+h,x+w,y+h,tick); DrawLine(x+w,y+h-6,x+w,y+h,tick);
 }
 
 static void menu_screen(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
-    int x = 36, title_y = H < 680 ? 18 : 34, y = title_y + 126;
-    int span = 360;
-    DrawRectangleGradientH(0, 0, (int)(W * .32f), H, (Color){ 3, 9, 15, 238 }, (Color){ 3, 9, 15, 0 });
-    DrawText("VIPER", x, title_y, 56, RAYWHITE);
-    DrawRectangleGradientH(x + 2, title_y + 64, span, 1, (Color){ 121, 225, 245, 230 }, (Color){ 121, 225, 245, 24 });
-    DrawText("// NEURAL AIR SUPERIORITY SHOWCASE", x + 2, title_y + 75, 13, (Color){ 151, 225, 239, 255 });
-    DrawText("VIPER_PILOT.BIN  /  6-DOF  /  5 HZ GRU", x + 2, title_y + 96, 11, LIGHTGRAY);
+    int x = 48, title_y = H < 680 ? 22 : 52, y = title_y + 124;
+    static int focus;
+    static float active_y;
+    static float briefing_open;
     if (g_menu_page == 0) {
-        static float slide[4];
-        if (menu_row((Rectangle){ (float)x, (float)y, (float)span, 44 }, "PLAY 1V1 DUEL", 1, &slide[0])) { viewer_reset_match(g_mode,g_diff,0,ST_COUNTDOWN); return; }
-        if (menu_row((Rectangle){ (float)x, (float)y + 54, (float)span, 44 }, "SPECTATE AI", 0, &slide[1])) { viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); return; }
-        if (menu_row((Rectangle){ (float)x, (float)y + 108, (float)span, 44 }, "SETTINGS", 0, &slide[2])) g_menu_page = 2;
-        if (menu_row((Rectangle){ (float)x, (float)y + 162, (float)span, 44 }, "QUIT", 0, &slide[3])) g_quit = 1;
-        int card_x=x, card_y=y+216;
-        int card_w=span;
-        Rectangle card={(float)card_x,(float)card_y,(float)card_w,270};
-        glass_card(card, 142);
-        DrawText("SORTIE CONFIG",card_x+16,card_y+13,15,(Color){155,223,238,255});
-        DrawText("MODE",card_x+16,card_y+43,11,LIGHTGRAY);
-        const int gap=5, inner=card_w-32, seg=(inner-2*gap)/3;
-        for(int k=0;k<3;k++) {
-            Rectangle item={(float)(card_x+16+k*(seg+gap)),(float)(card_y+59),(float)seg,31};
-            if(menu_pill(item,MODE_NAMES[k],g_mode==k,14)) g_mode=k;
+        const char* entries[] = {"SORTIE", "SPECTATE", "SETTINGS", "QUIT"};
+        briefing_open = 0;
+        DrawText("VIPER", x, title_y, 56, RAYWHITE);
+        DrawLine(x, title_y + 69, x + 206, title_y + 69, RAYWHITE);
+        DrawText("A I R   S U P E R I O R I T Y", x, title_y + 81, 15, RAYWHITE);
+        if (IsKeyPressed(KEY_UP)) focus = (focus + 3) % 4;
+        if (IsKeyPressed(KEY_DOWN)) focus = (focus + 1) % 4;
+        for (int k = 0; k < 4; ++k) {
+            Rectangle row = {(float)x, (float)(y + k*50), 206, 36};
+            if (CheckCollisionPointRec(GetMousePosition(), row) && Vector2LengthSqr(GetMouseDelta()) > 0) focus = k;
         }
-        DrawText("DIFFICULTY",card_x+16,card_y+103,11,LIGHTGRAY);
-        const char* diffs[3]={"ROOKIE","VETERAN","NEURAL ACE"};
-        for(int k=0;k<3;k++) {
-            Rectangle item={(float)(card_x+16+k*(seg+gap)),(float)(card_y+119),(float)seg,31};
-            if(menu_pill(item,diffs[k],g_diff==k,14)) g_diff=k;
+        if (!active_y) active_y = (float)y;
+        active_y += ((float)(y+focus*50)-active_y)*(1.0f-expf(-22.0f*GetFrameTime()));
+        DrawRectangle(x, (int)active_y, 206, 36, RAYWHITE);
+        for (int k = 0; k < 4; ++k) {
+            Rectangle row = {(float)x, (float)(y + k*50), 206, 36};
+            Color ink = fabsf(active_y-row.y) < 13 ? (Color){24,24,27,255} : RAYWHITE;
+            DrawText(entries[k], x+12, (int)row.y+8, 20, ink);
+            if (ui_feedback(row, CheckCollisionPointRec(GetMousePosition(),row)) ||
+                (focus == k && IsKeyPressed(KEY_ENTER))) {
+                if (k == 3) g_quit = 1;
+                else g_menu_page = k == 0 ? 1 : k == 1 ? 3 : 2;
+                break;
+            }
         }
-        DrawText("MATCHUP",card_x+16,card_y+163,11,LIGHTGRAY);
-        int half=(inner-gap)/2;
-        if(menu_pill((Rectangle){(float)(card_x+16),(float)(card_y+179),(float)half,31},
-                     "BRAIN VS BRAIN",!g_spec_red_script,14)) g_spec_red_script=0;
-        if(menu_pill((Rectangle){(float)(card_x+16+half+gap),(float)(card_y+179),(float)half,31},
-                     "BRAIN VS SCRIPTED",g_spec_red_script,14)) g_spec_red_script=1;
-        DrawText(TextFormat("%s  /  %s",MODE_NAMES[g_mode],DIFF_NAMES[g_diff]),
-                 card_x+16,card_y+226,11,(Color){193,210,219,255});
-        DrawText(g_spec_red_script?"MATCHUP: BRAIN VS SCRIPTED":"MATCHUP: BRAIN VS BRAIN",
-                 card_x+16,card_y+244,10,(Color){158,184,197,255});
-    } else if (g_menu_page == 1) {
-        float pill = (span - 16) / 3.0f;
-        DrawText("MODE", x, y, 14, LIGHTGRAY);
-        for (int k = 0; k < 3; k++)
-            if (menu_pill((Rectangle){ x + k * (pill + 8), (float)y + 23, pill, 34 }, MODE_NAMES[k], g_mode == k, 12)) g_mode = k;
-        DrawText(MODE_DESC[g_mode], x, y + 66, 14, LIGHTGRAY);
-        DrawText("DIFFICULTY", x, y + 104, 14, LIGHTGRAY);
-        for (int k = 0; k < 3; k++)
-            if (menu_pill((Rectangle){ x + k * (pill + 8), (float)y + 127, pill, 34 }, k == DIFF_ACE ? "NEURAL ACE" : DIFF_NAMES[k], g_diff == k, 12)) g_diff = k;
-        DrawText(DIFF_DESC[g_diff], x, y + 170, 14, LIGHTGRAY);
-        if (menu_action((Rectangle){ (float)x, (float)y + 212, 142, 46 }, "LAUNCH", 1, NULL)) viewer_reset_match(g_mode, g_diff, 0, ST_COUNTDOWN);
-        if (menu_action((Rectangle){ (float)x + 155, (float)y + 212, 105, 46 }, "BACK", 0, NULL)) g_menu_page = 0;
+    } else if (g_menu_page == 1 || g_menu_page == 3) {
+        int spectate = g_menu_page == 3;
+        int width = W - 2*x;
+        int final_y = H - 204;
+        briefing_open += (1.0f-briefing_open)*(1.0f-expf(-16.0f*GetFrameTime()));
+        int top = final_y + (int)((1.0f-briefing_open)*52);
+        DrawRectangle(x, top, width, 160, (Color){25,25,28,224});
+        DrawText(spectate ? "SPECTATE BRIEFING" : "SORTIE BRIEFING", x+18, top+14, 20, RAYWHITE);
+        DrawText("MODE", x+18, top+50, 15, LIGHTGRAY);
+        DrawText("OPPONENT", x+18, top+94, 15, LIGHTGRAY);
+        int cell = (width-140)/3;
+        if (cell > 168) cell = 168;
+        const char* difficulty[] = {"ROOKIE", "VETERAN", "NEURAL ACE"};
+        const char* matchup[] = {"BRAIN VS BRAIN", "BRAIN VS SCRIPTED"};
+        for (int k = 0; k < 3; ++k) {
+            Rectangle item = {(float)(x+112+k*cell), (float)(top+44), (float)(cell-4), 30};
+            if (editorial_button(item, MODE_NAMES[k], g_mode == k, 15)) g_mode = k;
+            item.y += 44;
+            if (spectate) {
+                if (k < 2 && editorial_button(item, matchup[k], g_spec_red_script == k, 15)) g_spec_red_script = k;
+            } else if (editorial_button(item, difficulty[k], g_diff == k, 15)) g_diff = k;
+        }
+        if (editorial_button((Rectangle){(float)(x+width-174),(float)(top+118),156,32},
+                             "LAUNCH [ENTER]", 1, 18) || IsKeyPressed(KEY_ENTER))
+            viewer_reset_match(g_mode, spectate ? DIFF_ACE : g_diff, spectate, ST_COUNTDOWN);
+        DrawText("BACK [ESC]", x+18, top+130, 15, LIGHTGRAY);
     } else {
         char b[64];
         snprintf(b, sizeof b, "MOUSE SENSITIVITY  %.2f", g_sens);
@@ -889,7 +1057,7 @@ static void menu_screen(void) {
         if (button((Rectangle){ (float)(x + 215), (float)(y + 270), 100, 46 }, b, NULL, 0)) g_vol_master = g_vol_master >= 0.99f ? 0.0f : g_vol_master + 0.1f;
         snprintf(b, sizeof b, "SFX %d%%", (int)(g_vol_sfx * 100 + 0.5f));
         if (button((Rectangle){ (float)(x + 320), (float)(y + 270), 100, 46 }, b, NULL, 0)) g_vol_sfx = g_vol_sfx >= 0.99f ? 0.0f : g_vol_sfx + 0.1f;
-        if (menu_pill((Rectangle){ (float)x + 130, (float)y + 434, 144, 30 }, g_radio_enabled ? "TACTICAL RADIO ON" : "TACTICAL RADIO OFF", g_radio_enabled, 12)) g_radio_enabled ^= 1;
+        if (editorial_button((Rectangle){ (float)x + 130, (float)y + 434, 144, 30 }, g_radio_enabled ? "TACTICAL RADIO ON" : "TACTICAL RADIO OFF", g_radio_enabled, 12)) g_radio_enabled ^= 1;
         controls_reference(x, y + 329, 13);
         if (menu_action((Rectangle){ (float)x, (float)y + 426, 118, 46 }, "BACK", 0, NULL)) g_menu_page = 0;
     }
@@ -902,7 +1070,7 @@ static void pause_screen(void) {
     int x = W / 2 - 160, y = H / 2 - 120;
     if (W >= 1100) controls_reference(x + 347, y + 12, 15);
     else controls_reference(x - 50, y + 282, 12);
-    if (button((Rectangle){ (float)x, (float)y, 320, 48 }, "RESUME", NULL, 0)) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) DisableCursor(); }
+    if (button((Rectangle){ (float)x, (float)y, 320, 48 }, "RESUME", NULL, 0)) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) viewer_cursor(0); }
     if (button((Rectangle){ (float)x, (float)(y + 58), 320, 48 }, "RESTART DUEL", NULL, 0)) { seed--; viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN); }
     if (button((Rectangle){ (float)x, (float)(y + 116), 320, 48 }, "SWITCH TO SPECTATE", NULL, 0)) viewer_reset_match(g_mode, g_diff, 1, ST_COUNTDOWN);
     if (button((Rectangle){ (float)x, (float)(y + 174), 320, 48 }, "MAIN MENU", NULL, 0)) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
@@ -912,10 +1080,10 @@ static void pause_screen(void) {
 static void debrief_screen(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
     DrawRectangleGradientH(0, 0, W * 2 / 3, H, (Color){ 3, 9, 15, 224 }, (Color){ 3, 9, 15, 0 });
-    Color c = !strcmp(g_result, "VICTORY") || !strcmp(g_result, "BLUE WINS") ? HY : (!strcmp(g_result, "DRAW") ? RAYWHITE : HR);
+    Color c = !strcmp(g_result, "VICTORY") || !strcmp(g_result, "BLUE WINS") ? RAYWHITE : (!strcmp(g_result, "DRAW") ? RAYWHITE : (Color){231,67,61,255});
     int x=W/24,y=H/2-170,w=400,h=g_spectate?266:306;
-    glass_card((Rectangle){(float)x,(float)y,(float)w,(float)h}, 199);
-    Color accent=!strcmp(g_result,"VICTORY")||!strcmp(g_result,"BLUE WINS")?(Color){70,213,236,255}:!strcmp(g_result,"DRAW")?HY:HR;
+    DrawRectangleRec((Rectangle){(float)x,(float)y,(float)w,(float)h}, (Color){24,24,27,219});
+    Color accent=c;
     DrawRectangle(x,y,w,3,accent);
     DrawText(g_result,x+18,y+15,40,c);
     DrawText(TextFormat("%s  /  %s",MODE_NAMES[g_mode],g_spectate?"SPECTATE":DIFF_NAMES[g_diff]),x+18,y+62,13,LIGHTGRAY);
@@ -930,9 +1098,9 @@ static void debrief_screen(void) {
     }
     #undef DROW
     int button_y=y+h+18;
-    if (menu_action((Rectangle){ (float)x, (float)button_y, 185, 46 }, "REMATCH  [R]", 1, NULL) || IsKeyPressed(KEY_R)) {
+    if (editorial_button((Rectangle){ (float)x, (float)button_y, 185, 46 }, "REMATCH  [R]", 1, 18) || IsKeyPressed(KEY_R)) {
         viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN);
-    } else if (menu_action((Rectangle){ (float)x + 195, (float)button_y, 205, 46 }, "MAIN MENU  [M]", 0, NULL) || IsKeyPressed(KEY_M)) {
+    } else if (editorial_button((Rectangle){ (float)x + 195, (float)button_y, 205, 46 }, "MAIN MENU  [M]", 0, 18) || IsKeyPressed(KEY_M)) {
         viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
     }
 }
