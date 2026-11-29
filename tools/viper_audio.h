@@ -5,11 +5,11 @@
  * The listener is the camera; one-shots use sound aliases so several can overlap, with distance attenuation and pan. */
 #include <math.h>
 
-enum { SL_HUM = 0, SL_RUMBLE, SL_GUN, SL_GROWL, SL_LOCK, SL_LAUNCHWARN, SL_N };
-enum { SO_LAUNCH = 0, SO_BOOM, SO_FLARE, SO_SEARCH, SO_WHOOSH, SO_UI_HOVER, SO_UI_CLICK, SO_N };
+enum { SL_HUM = 0, SL_RUMBLE, SL_GUN, SL_GROWL, SL_LOCK, SL_LAUNCHWARN, SL_REPLAY, SL_N };
+enum { SO_LAUNCH = 0, SO_BOOM, SO_FLARE, SO_SEARCH, SO_WHOOSH, SO_UI_HOVER, SO_UI_CLICK, SO_UI_CONFIRM, SO_N };
 #define SO_VOICES 6
-static const char* SL_FILES[SL_N] = { "jet_hum", "rumble", "gun", "ir_growl", "ir_lock", "rwr_launch" };
-static const char* SO_FILES[SO_N] = { "missile_launch", "explosion", "flare", "rwr_search", "whoosh", "ui_hover", "ui_click" };
+static const char* SL_FILES[SL_N] = { "jet_hum", "rumble", "gun", "ir_growl", "ir_lock", "rwr_launch", "replay_hum" };
+static const char* SO_FILES[SO_N] = { "missile_launch", "explosion", "flare", "rwr_search", "whoosh", "ui_hover", "ui_click", "ui_confirm" };
 static Music au_loop[SL_N]; static int au_loop_ok[SL_N];
 static Sound au_base[SO_N], au_voice[SO_N][SO_VOICES]; static int au_ok[SO_N], au_next[SO_N];
 static int au_ready;
@@ -67,6 +67,7 @@ static void au_play(int k, float vol, float pitch, float pan) {
 }
 static void audio_ui_hover(void) { au_play(SO_UI_HOVER, .20f, 1.0f, .5f); }
 static void audio_ui_click(void) { au_play(SO_UI_CLICK, .34f, 1.0f, .5f); }
+static void audio_ui_confirm(void) { au_play(SO_UI_CONFIRM, .4f, 1.0f, .5f); }
 static void viewer_seeker_audio(int state) {
     if (state == 0) au_seeker_state = 0;
     else if (state == 1) {
@@ -93,7 +94,8 @@ static void audio_update(float dt, Camera3D cam, int me, int active) {
     if (!au_ready) return;
     SetMasterVolume(g_vol_master);
     for (int k = 0; k < SL_N; k++) if (au_loop_ok[k]) UpdateMusicStream(au_loop[k]);
-    if (!active) { for (int k = 0; k < SL_N; k++) au_loop_set(k, 0, 1); return; }
+    au_loop_set(SL_REPLAY,g_state == ST_REPLAY ? .16f : 0.f,1);
+    if (!active) { for (int k = 0; k < SL_REPLAY; k++) au_loop_set(k, 0, 1); return; }
     if (!au_primed) { for (int i = 0; i < VIPER_MAX_JETS; i++) { au_cm[i] = env.jets[i].cm_charges; au_gun[i] = env.jets[i].gun_rounds; au_prev_mach[i]=env.jets[i].mach; } au_primed = 1; }
     au_seeker_chirp -= dt;
     const JetState* j = &env.jets[me];

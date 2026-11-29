@@ -3,7 +3,7 @@
 Everything is built from shaped noise (white / pink / brown through band filters), decaying envelopes, smooth sine tones and
 sub-bass transients - no square or sawtooth waves.  Drop real recordings with the same file names into assets/sfx/ to
 replace any of them; the viewer loads whatever is there at start-up.
-usage: python tools/gen_sfx.py [out_dir]"""
+usage: python tools/gen_sfx.py [out_dir] [--tactical-only]"""
 import os
 import sys
 
@@ -151,7 +151,21 @@ def main():
     click = (np.sin(2 * np.pi * 780 * tt) + 0.55 * np.sin(2 * np.pi * 1170 * tt)) * env_exp(d, 0.022, 0.0003)
     click += band(white(d), 1800, 7000) * env_exp(d, 0.006, 0.0002) * 0.18
     save("ui_click.wav", norm(click, 0.38))
+    tactical_audio()
+
+
+def tactical_audio():
+    duration = .13
+    tt = t(duration)
+    first = np.sin(2*np.pi*880*tt) * env_exp(duration,.026)
+    delay = int(.046*SR)
+    second = np.zeros_like(tt)
+    second[delay:] = np.sin(2*np.pi*1320*tt[:-delay]) * env_exp(duration,.033)[:-delay]
+    save("ui_confirm.wav",norm(first+.72*second,.36))
+    tt = t(2)
+    hum = (np.sin(2*np.pi*96*tt)+.32*np.sin(2*np.pi*144*tt)) * (.84+.16*np.cos(2*np.pi*2*tt))
+    save("replay_hum.wav",norm(hum,.19))
 
 
 if __name__ == "__main__":
-    main()
+    tactical_audio() if "--tactical-only" in sys.argv else main()

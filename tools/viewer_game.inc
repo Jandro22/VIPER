@@ -15,7 +15,10 @@
 #ifndef WVR_AIM9
 #define WVR_AIM9 4      /* showcase loadout: four Fox-2s so knife fights end in a kill, not a time limit */
 #endif
-enum { ST_MENU = 0, ST_COUNTDOWN, ST_PLAYING, ST_PAUSED, ST_DEBRIEF, ST_KILLCAM };
+enum { ST_MENU = 0, ST_COUNTDOWN, ST_PLAYING, ST_PAUSED, ST_DEBRIEF, ST_KILLCAM, ST_REPLAY };
+static void replay_reset(void);
+static void replay_open(int end);
+static void replay_decision(int jet, const ViperNetTrace* trace);
 enum { MODE_WVR = 0, MODE_BVR, MODE_GAUNTLET };
 enum { DIFF_ROOKIE = 0, DIFF_VETERAN, DIFF_ACE };
 static const char* MODE_NAMES[3] = { "WVR DOGFIGHT", "BVR TO MERGE", "ACE GAUNTLET" };
@@ -97,8 +100,10 @@ static void stalemate_breaker(ViperEnv* e, int jet, int32_t* act) {
 static void game_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
     (void)user;
     if (gp.brainy[jet]) {
-        ViperNetTrace* trace = g_state != ST_MENU && g_tele ? &gp.trace[jet] : NULL;
+        ViperNetTrace* trace = g_state != ST_MENU ? &gp.trace[jet] : NULL;
         viper_brain_hook_traced(e, jet, act, &gp.brain, trace);
+        if (g_state == ST_PLAYING && !g_result && trace && trace->hidden_count)
+            replay_decision(jet,trace);
     } else viper_autopilot_action(e, jet, act);
     int L = gp.latency[jet];
     if (L > 0) {                                                       /* reaction latency: act on what it decided L ticks ago */
@@ -195,6 +200,7 @@ static void missile_interp_frame(float dt) {
  * interpolation, trails, camera smoothing) cleared.  The terrain mesh is rebuilt from the new world on the next frame. */
 static Vector3 cam_dir, cam_upv;
 static void viewer_reset_match(int mode, int diff, int spectate, int state) {
+    replay_reset();
     terrain_dirty = 1;
     aftermath_valid = 0; aftermath_t = aftermath_smoke = 0;
     g_closest_merge = INFINITY; g_gun_fired_t = -99.0f;
@@ -832,6 +838,9 @@ static void graph_panel(int jet, int x, int y) {
     for (int k = 0; k < GRAPH_IN; ++k)
         for (int v = 0; v < 3 && own_fields[k][v] >= 0; ++v)
             input[k] = fmaxf(input[k],fabsf(t->obs[own_fields[k][v]]));
+    input[2] = fmaxf(fabsf(t->obs[O_MSL]),fabsf(t->obs[O_AGL]) / 3.0f);
+    if (t->obs[O_TTT] > 0.0f)
+        input[2] = fmaxf(input[2],1.0f-vclampf(t->obs[O_TTT],0,1));
     int target = t->action[A_TGT];
     for (int i = 0; i < VIPER_N_SLOTS; ++i) {
         const float* entity = t->obs + V2_OWN_DIM + i*V2_ENT_DIM;
@@ -846,7 +855,11 @@ static void graph_panel(int jet, int x, int y) {
         if (entity[E_TYPE+ETYPE_MISSILE_IN] > .5f)
             input[8] = fmaxf(input[8],entity[E_TTICONF]);
     }
-    for (int k = 0; k < GRAPH_IN; ++k) d->input[k] += (input[k]-d->input[k])*f;
+    const float display_scale[] = {1.1f,2.f,1.f,1.f,1.f,2.f,1.f,1.f,1.f,1.f,1.f,1.f};
+    for (int k = 0; k < GRAPH_IN; ++k) {
+        float normalized = vclampf(input[k]*display_scale[k],0,1);
+        d->input[k] += (normalized-d->input[k])*f;
+    }
     for (int k = 0; k < t->encoder_count; ++k) d->encoder[k] += (fabsf(t->encoder[k])-d->encoder[k])*f;
     for (int k = 0; k < t->hidden_count; ++k) {
         d->hidden[k] += (fabsf(t->hidden[k])-d->hidden[k])*lag;
@@ -868,21 +881,39 @@ static void graph_panel(int jet, int x, int y) {
     DrawText("ENC",x+103,y+32,11,bright);
     DrawText("GRU",x+162,y+32,11,bright);
     DrawText("DECISION",x+219,y+32,11,bright);
-    for (int n = 0; n < GRAPH_N; ++n) {
-        int e = encoder[n], h = hidden[n];
-        if (e >= 0) {
-            int best = -1; float strength = 0;
-            for (int k = 0; k < GRAPH_IN; ++k) {
-                float s = 0;
-                for (int v = 0; v < 3 && own_fields[k][v] >= 0; ++v) {
-                    int feature = own_fields[k][v];
-                    s += graph_weights.own_to_encoder[e][feature]*fabsf(t->obs[feature]);
-                }
-                if (s > strength) { strength = s; best = k; }
-            }
-            if (best >= 0) graph_link((Vector2){x+89.f,y+52.f+best*15},
-                                     (Vector2){x+113.f,y+51.f+n*9},accent,strength*(.45f/VNN_TRACE_WEIGHT_SCALE),phase);
+    float attention_input = 0;
+    for (int k = 0; k < GRAPH_IN; ++k) {
+        if (d->input[k] < .03f) continue;
+        if (own_fields[k][0] < 0) {
+            // The sensor bus represents inputs entering cross-attention.
+            // No fixed encoder weight exists for an entity-group feature.
+            graph_link((Vector2){x+89.f,y+52.f+k*15},
+                       (Vector2){x+98.f,y+134.f},accent,d->input[k]*.65f,phase);
+            attention_input = fmaxf(attention_input,d->input[k]);
+            continue;
         }
+        float strengths[GRAPH_N] = {0};
+        for (int n = 0; n < GRAPH_N && encoder[n] >= 0; ++n) {
+            for (int v = 0; v < 3 && own_fields[k][v] >= 0; ++v)
+                strengths[n] += graph_weights.own_to_encoder[encoder[n]][own_fields[k][v]];
+        }
+        float maximum = 0;
+        for (int n = 0; n < GRAPH_N; ++n) maximum = fmaxf(maximum,strengths[n]);
+        for (int edge = 0; edge < 3 && maximum > 0; ++edge) {
+            int best = 0;
+            for (int n = 1; n < GRAPH_N; ++n)
+                if (strengths[n] > strengths[best]) best = n;
+            if (strengths[best] <= 0) break;
+            graph_link((Vector2){x+89.f,y+52.f+k*15},
+                       (Vector2){x+113.f,y+51.f+best*9},accent,
+                       .75f*d->input[k]*strengths[best]/maximum,phase);
+            strengths[best] = 0;
+        }
+    }
+    if (attention_input > .03f)
+        DrawCircle(x+98,y+134,2,Fade(bright,attention_input));
+    for (int n = 0; n < GRAPH_N; ++n) {
+        int h = hidden[n];
         if (h >= 0) {
             int best = -1; float strength = 0;
             for (int k = 0; k < GRAPH_N && encoder[k] >= 0; ++k) {
@@ -978,6 +1009,7 @@ static int menu_action(Rectangle area, const char* label, int accent, float* sli
 
 static int editorial_button(Rectangle area, const char* label, int selected, int size) {
     int hover = CheckCollisionPointRec(GetMousePosition(), area);
+    while (size > 9 && MeasureText(label,size) > area.width-20) --size;
     if (hover || selected) DrawRectangleRec(area, RAYWHITE);
     DrawText(label, (int)area.x + 12, (int)(area.y + (area.height - size) * .5f),
              size, hover || selected ? (Color){24,24,27,255} : RAYWHITE);
@@ -993,7 +1025,7 @@ static void menu_screen(void) {
     if (g_menu_page == 0) {
         const char* entries[] = {"SORTIE", "SPECTATE", "SETTINGS", "QUIT"};
         briefing_open = 0;
-        DrawText("VIPER", x, title_y, 56, RAYWHITE);
+        DrawText("VIPER", x, title_y, 44, RAYWHITE);
         DrawLine(x, title_y + 69, x + 206, title_y + 69, RAYWHITE);
         DrawText("A I R   S U P E R I O R I T Y", x, title_y + 81, 15, RAYWHITE);
         if (IsKeyPressed(KEY_UP)) focus = (focus + 3) % 4;
@@ -1008,7 +1040,7 @@ static void menu_screen(void) {
         for (int k = 0; k < 4; ++k) {
             Rectangle row = {(float)x, (float)(y + k*50), 206, 36};
             Color ink = fabsf(active_y-row.y) < 13 ? (Color){24,24,27,255} : RAYWHITE;
-            DrawText(entries[k], x+12, (int)row.y+8, 20, ink);
+            DrawText(entries[k], x+12, (int)row.y+9, 18, ink);
             if (ui_feedback(row, CheckCollisionPointRec(GetMousePosition(),row)) ||
                 (focus == k && IsKeyPressed(KEY_ENTER))) {
                 if (k == 3) g_quit = 1;
@@ -1038,9 +1070,25 @@ static void menu_screen(void) {
                 if (k < 2 && editorial_button(item, matchup[k], g_spec_red_script == k, 15)) g_spec_red_script = k;
             } else if (editorial_button(item, difficulty[k], g_diff == k, 15)) g_diff = k;
         }
+        if (width >= 950) {
+            int map_x = x+width-235, map_y = top+17;
+            DrawRectangleLines(map_x,map_y,217,89,(Color){151,211,255,115});
+            DrawText("ENTRY GEOMETRY",map_x+9,map_y+8,11,RAYWHITE);
+            DrawLine(map_x+39,map_y+50,map_x+177,map_y+50,(Color){151,211,255,108});
+            DrawLine(map_x+39,map_y+50,map_x+65,map_y+37,(Color){124,213,255,255});
+            DrawLine(map_x+177,map_y+50,map_x+151,map_y+63,(Color){255,101,93,255});
+            DrawCircle(map_x+39,map_y+50,3,(Color){124,213,255,255});
+            DrawCircle(map_x+177,map_y+50,3,(Color){255,101,93,255});
+            const char* entry = g_mode == MODE_GAUNTLET ? "VARIABLE TERRAIN ENTRY" :
+                TextFormat("%d KM  /  %.2f KM NOMINAL ALT",g_mode==MODE_WVR?13:32,
+                           (4500.f+(float)((seed+1)%1000))*.001f);
+            DrawText(entry,map_x+9,map_y+71,10,LIGHTGRAY);
+        }
         if (editorial_button((Rectangle){(float)(x+width-174),(float)(top+118),156,32},
-                             "LAUNCH [ENTER]", 1, 18) || IsKeyPressed(KEY_ENTER))
+                             "LAUNCH [ENTER]", 1, 18) || IsKeyPressed(KEY_ENTER)) {
+            audio_ui_confirm();
             viewer_reset_match(g_mode, spectate ? DIFF_ACE : g_diff, spectate, ST_COUNTDOWN);
+        }
         DrawText("BACK [ESC]", x+18, top+130, 15, LIGHTGRAY);
     } else {
         char b[64];
@@ -1098,6 +1146,11 @@ static void debrief_screen(void) {
     }
     #undef DROW
     int button_y=y+h+18;
+    if (editorial_button((Rectangle){(float)x,(float)(button_y+53),400,42},"TACTICAL REPLAY  [V]",0,18) ||
+        IsKeyPressed(KEY_V)) {
+        replay_open(0);
+        return;
+    }
     if (editorial_button((Rectangle){ (float)x, (float)button_y, 185, 46 }, "REMATCH  [R]", 1, 18) || IsKeyPressed(KEY_R)) {
         viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN);
     } else if (editorial_button((Rectangle){ (float)x + 195, (float)button_y, 205, 46 }, "MAIN MENU  [M]", 0, 18) || IsKeyPressed(KEY_M)) {

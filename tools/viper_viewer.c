@@ -21,43 +21,72 @@
 #include "viper_math.h"
 #include "viper_nn.h"
 #include "viper_live.h"
-/* Crisp UI text: a system TTF (Bahnschrift, else Segoe UI) with mipmaps and bilinear filtering, a monospace font for
- * telemetry, and a 1 px dark drop shadow under everything so labels stay legible over cloud, snow and bright sky.
- * Every DrawText / MeasureText in the viewer goes through these. */
-static Font g_font15, g_font20, g_font56, g_mono15; static int g_font_ok, g_mono_ok, g_mono;
-static Font ui_load(const char* const* names, int pixels, int* ok, int mono) {
-    int mono_codes[95], mono_count = 0;
-    if (mono) for (int cp = 32; cp <= 126; cp++) if (cp != '|') mono_codes[mono_count++] = cp;
-    for (int k = 0; names[k]; k++) if (FileExists(names[k])) {
-        Font f = LoadFontEx(names[k], pixels, mono ? mono_codes : NULL, mono ? mono_count : 0);
-        if (f.texture.id) { GenTextureMipmaps(&f.texture); SetTextureFilter(f.texture, TEXTURE_FILTER_TRILINEAR); *ok = 1; return f; }
+#include "viper_font_data.h"
+
+/* Native tactical sizes share the same face and spacing policy. */
+static Font g_ui_fonts[2][3];
+static int g_font_ok, g_mono, g_display_face;
+static int ui_valid(Font f) {
+    return f.texture.id != 0 && f.texture.id != GetFontDefault().texture.id;
+}
+
+static int ui_try_face(Font* fonts, const char* path, const unsigned char* bytes, int length) {
+    const int sizes[] = {14,18,44};
+    for (int i = 0; i < 3; ++i) {
+        fonts[i] = path ? LoadFontEx(path,sizes[i],NULL,0)
+            : LoadFontFromMemory(".ttf",bytes,length,sizes[i],NULL,0);
+        if (!ui_valid(fonts[i])) {
+            for (int k = 0; k < i; ++k) UnloadFont(fonts[k]);
+            return 0;
+        }
+        GenTextureMipmaps(&fonts[i].texture);
+        SetTextureFilter(fonts[i].texture,TEXTURE_FILTER_BILINEAR);
     }
-    *ok = 0; return GetFontDefault();
+    return 1;
 }
+
 static void ui_init(void) {
-    static const char* ui[] = { "assets/fonts/ui.ttf", "C:/Windows/Fonts/bahnschrift.ttf", "C:/Windows/Fonts/segoeui.ttf", NULL };
-    static const char* mono[] = { "assets/fonts/mono.ttf", "C:/Windows/Fonts/consola.ttf", NULL };
-    int ok15 = 0, ok20 = 0, ok56 = 0;
-    g_font15 = ui_load(ui, 15, &ok15, 0); g_font20 = ui_load(ui, 20, &ok20, 0);
-    g_font56 = ui_load(ui, 56, &ok56, 0); g_mono15 = ui_load(mono, 15, &g_mono_ok, 1);
-    g_font_ok = ok15 && ok20 && ok56;
+    const char* roles[] = {"tactical","display"};
+    const char* overrides[] = {"assets/fonts/tactical.ttf","assets/fonts/display.ttf"};
+    const unsigned char* data[] = {g_viper_tactical_ttf,g_viper_display_ttf};
+    const int lengths[] = {g_viper_tactical_ttf_len,g_viper_display_ttf_len};
+    const char* names[] = {"Aldrich-Regular.ttf","Michroma-Regular.ttf"};
+    g_font_ok = 1;
+    for (int role = 0; role < 2; ++role) {
+        const char* path = FileExists(overrides[role]) ? overrides[role]
+                         : FileExists("assets/fonts/ui.ttf") ? "assets/fonts/ui.ttf" : NULL;
+        if (path && ui_try_face(g_ui_fonts[role],path,NULL,0)) {
+            printf("UI font (%s): disk %s\n",roles[role],path);
+        } else if (ui_try_face(g_ui_fonts[role],NULL,data[role],lengths[role])) {
+            printf("UI font (%s): embedded %s\n",roles[role],names[role]);
+        } else {
+            if (role) for (int i = 0; i < 3; ++i) UnloadFont(g_ui_fonts[0][i]);
+            g_font_ok = 0;
+            return;
+        }
+    }
 }
+
 static void ui_unload(void) {
-    if (g_font_ok) { UnloadFont(g_font15); UnloadFont(g_font20); UnloadFont(g_font56); }
-    if (g_mono_ok) UnloadFont(g_mono15);
+    if (g_font_ok) for (int role = 0; role < 2; ++role)
+        for (int i = 0; i < 3; ++i) UnloadFont(g_ui_fonts[role][i]);
 }
-static Font ui_font(int size) { return g_mono && g_mono_ok ? g_mono15 : size <= 17 ? g_font15 : size <= 34 ? g_font20 : g_font56; }
+
+static Font ui_font(int size) {
+    return g_ui_fonts[g_display_face || size >= 32][size <= 15 ? 0 : size <= 30 ? 1 : 2];
+}
+
+static float ui_spacing(int size) { return g_mono ? 0.0f : size * .035f; }
+
 static void ui_text(const char* t, int x, int y, int size, Color c) {
-    if (!g_font_ok) { (DrawText)(t, x + 1, y + 1, size, (Color){ 0, 0, 0, (unsigned char)(c.a * 0.7f) }); (DrawText)(t, x, y, size, c); return; }
-    float sz = (float)size, sp = g_mono ? 0.0f : size * 0.025f;
-    Color glow = { c.r, c.g, c.b, (unsigned char)(c.a * .16f) };
-    DrawTextEx(ui_font(size), t, (Vector2){ (float)x - 1, (float)y }, sz, sp, glow);
-    DrawTextEx(ui_font(size), t, (Vector2){ (float)x + 1, (float)y }, sz, sp, glow);
-    DrawTextEx(ui_font(size), t, (Vector2){ (float)x, (float)y }, sz, sp, c);
+    if (!g_font_ok) { (DrawText)(t,x,y,size,c); return; }
+    Color glow = {c.r,c.g,c.b,(unsigned char)(c.a*.15f)};
+    DrawTextEx(ui_font(size),t,(Vector2){(float)x,(float)y+1},(float)size,ui_spacing(size),glow);
+    DrawTextEx(ui_font(size),t,(Vector2){(float)x,(float)y},(float)size,ui_spacing(size),c);
 }
 static int ui_measure(const char* t, int size) {
-    if (!g_font_ok) return (MeasureText)(t, size);
-    return (int)MeasureTextEx(ui_font(size), t, (float)size, g_mono ? 0.0f : size * 0.025f).x;
+    if (!g_font_ok) return (MeasureText)(t,size);
+    return (int)ceilf(MeasureTextEx(ui_font(size),t,(float)size,ui_spacing(size)).x);
 }
 #define DrawText(...) ui_text(__VA_ARGS__)
 #define MeasureText(...) ui_measure(__VA_ARGS__)
@@ -68,6 +97,7 @@ static void viewer_seeker_audio(int state);
 static void fx_record_hit(Vec3 position, int strong);
 static void audio_ui_hover(void);
 static void audio_ui_click(void);
+static void audio_ui_confirm(void);
 
 #define PI_F 3.14159265f
 #if defined(_WIN32)
@@ -134,7 +164,9 @@ static const char* TERRAIN_FS =
     " vec3 valley=vec3(.081,.124,.096), pine=vec3(.045,.103,.075), slate=vec3(.28,.31,.35), snow=vec3(.91,.96,1.03);\n"
     " vec3 base=mix(valley,pine,smoothstep(250.0,1450.0,h));\n"
     " float rock=1.0-smoothstep(0.74,0.82,N.y+0.035*valueNoise(worldPos.xz*0.01));"
-    " float band=ripple(h*.018+3.*valueNoise(worldPos.xz*.003));"
+    " vec2 fracture=worldPos.xz*.0008+vec2(h*.00051,-h*.00026);"
+    " float warp=.6*valueNoise(fracture)+.27*valueNoise(fracture*2.13)+.13*valueNoise(fracture*4.29);"
+    " float band=ripple((h+90.*warp)*.018+3.*valueNoise(worldPos.xz*.003));"
     " float strata=pow(1.-abs(band),1.7); float ridgeNoise=valueNoise(worldPos.xz*.009+vec2(h*.002,-h*.0015));"
     " float ridge=1.-abs(2.*ridgeNoise-1.); float scree=valueNoise(worldPos.xz*.015+vec2(h*.006,-h*.004));"
     " vec3 rockColor=slate*(.69+.20*strata+.19*ridge)*(.76+.30*scree); base=mix(base,rockColor,rock);\n"
@@ -839,4 +871,5 @@ static void viewer_cursor(int show) {
 
 #include "viewer_game.inc"
 #include "viper_audio.h"
+#include "viper_replay.h"
 #include "viewer_main.inc"

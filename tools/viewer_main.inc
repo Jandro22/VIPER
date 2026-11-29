@@ -113,6 +113,7 @@ static void update_camera(float dt) {
 }
 
 static void step_state(float dt) {
+    if (g_state == ST_REPLAY) { replay_update(dt); return; }
     if (g_state == ST_PAUSED || g_state == ST_DEBRIEF) return;
     if (g_state == ST_KILLCAM) {
         if (aftermath_t >= .275f) { g_state = ST_DEBRIEF; viewer_cursor(1); }
@@ -142,7 +143,9 @@ static void step_state(float dt) {
                    B->n_aim9, R->n_aim9, B->gun_rounds, R->gun_rounds, gp.last[0][A_REF], gp.last[r][A_REF]); } }
     if (g_state == ST_PLAYING || g_state == ST_MENU) {
         g_match_t += dt;
+        int recording = g_state == ST_PLAYING && !g_result;
         game_check_end();
+        if (recording) replay_capture(g_result != NULL);
         if (g_state == ST_PLAYING) tactical_radio_update();
         if (g_result && !g_spectate && g_state == ST_PLAYING) {
             viper_set_player(&env, 0, NULL, 0, 0);
@@ -152,13 +155,14 @@ static void step_state(float dt) {
         }
         if (g_result && g_match_t - g_end_t > (g_spectate || g_state == ST_MENU ? 4.0f : 2.5f)) {
             if (g_state == ST_MENU) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
-            else if (g_spectate) { g_duels++; g_timeouts += !strcmp(g_cause, "TIME LIMIT"); g_duel_time += g_end_t; viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); }   /* spectate: next duel */
+            else if (g_spectate) { g_duels++; g_timeouts += !strcmp(g_cause, "TIME LIMIT"); g_duel_time += g_end_t; g_state = ST_DEBRIEF; viewer_cursor(1); }
             else { g_state = ST_DEBRIEF; viewer_cursor(1); }
         }
     }
 }
 
 static void update_viewer_effects(float dt) {
+    if (g_state == ST_REPLAY) return;
     float time_scale = g_state == ST_KILLCAM ? .25f : 1.0f;
     update_aftermath(dt, time_scale);
     missile_interp_frame(dt * time_scale);
@@ -166,6 +170,7 @@ static void update_viewer_effects(float dt) {
 }
 
 static void render(void) {
+    if (g_state == ST_REPLAY) { replay_render(); return; }
     const Preset* P = &PRESETS[preset_i];
     g_sun = P->sun; g_fog[0] = P->fog.x; g_fog[1] = P->fog.y; g_fog[2] = P->fog.z;
     g_terrain_sun_color = P->sun_col; g_terrain_sky = P->zenith;
@@ -219,7 +224,9 @@ static void render(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
     int red = opponent_of(0);
     if (g_state == ST_MENU) {
+        g_display_face = 1;
         menu_screen();
+        g_display_face = 0;
     } else if (g_state == ST_DEBRIEF) {
         debrief_screen();
     } else if (g_state == ST_KILLCAM) {
@@ -322,11 +329,15 @@ int main(int argc, char** argv) {
             }
         }
         if (!strcmp(shot_state, "duel") || !strcmp(shot_state, "pause") || !strcmp(shot_state, "debrief")) viewer_reset_match(mode, diff, 0, ST_COUNTDOWN);
-        else if (!strcmp(shot_state, "spectate") || !strcmp(shot_state, "scripted")) {
+        else if (!strcmp(shot_state, "spectate") || !strcmp(shot_state, "scripted") || !strcmp(shot_state, "replay")) {
             g_spec_red_script = !strcmp(shot_state, "scripted");
             viewer_reset_match(mode, diff, 1, ST_COUNTDOWN);
         }
         for (float t = 0; t < shot_s; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); update_viewer_effects(1.0f / 60.0f); update_camera(1.0f / 60.0f); }
+        if (!strcmp(shot_state, "replay")) {
+            if (!replay.count) { fprintf(stderr,"Replay capture requires recorded live frames\n"); return 2; }
+            replay_open(1);
+        }
         if (!strcmp(shot_state, "pause")) g_state = ST_PAUSED;
         if (!strcmp(shot_state, "debrief")) { if (!g_result) { g_result = "VICTORY"; snprintf(g_cause, sizeof g_cause, "AIM-9X SPLASH"); g_end_t = g_match_t; } g_state = ST_DEBRIEF; }
         for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (env.missiles[m].active) printf("missile %d type %d team %d target %d owner %d\n", m, env.missiles[m].type, env.missiles[m].team, env.missiles[m].target, env.missiles[m].owner);
@@ -335,11 +346,11 @@ int main(int argc, char** argv) {
                opponent_of(0) >= 0, opponent_of(0) >= 0 ? v3len(v3sub(env.jets[0].rb.pos, env.jets[opponent_of(0)].rb.pos)) : -1.0f);
         double t0 = GetTime(); int frames = getenv("VIPER_FRAMES") ? atoi(getenv("VIPER_FRAMES")) : 4;
         for (int k = 0; k < frames; k++) {
-            if (k > 3 && g_state != ST_PAUSED) {
+            if (k > 3 && g_state != ST_PAUSED && g_state != ST_REPLAY) {
                 step_state(1.0f / 60.0f);
                 update_viewer_effects(1.0f / 60.0f);
             }
-            update_camera(1.0f / 60.0f);
+            if (g_state != ST_REPLAY) update_camera(1.0f / 60.0f);
             if (!strcmp(shot_state, "cloud-low")) {
                 g_cam.position = low_camera;
                 g_cam.target = Vector3Add(low_camera, (Vector3){1200, 1650, -2000});
@@ -378,7 +389,7 @@ int main(int argc, char** argv) {
         if (!g_spectate && (g_state == ST_PLAYING || g_state == ST_COUNTDOWN)) player_input(&g_cam, dt);
         step_state(dt);
         if (g_state != ST_PAUSED) update_viewer_effects(dt);
-        update_camera(dt);
+        if (g_state != ST_REPLAY) update_camera(dt);
         g_listener = g_cam.position;
         audio_update(dt, g_cam, (g_spectate || g_state == ST_MENU) ? follow_jet() : 0, g_state == ST_PLAYING || g_state == ST_COUNTDOWN || g_state == ST_MENU);
         render();
