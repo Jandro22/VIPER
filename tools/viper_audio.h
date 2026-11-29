@@ -6,10 +6,10 @@
 #include <math.h>
 
 enum { SL_HUM = 0, SL_RUMBLE, SL_GUN, SL_GROWL, SL_LOCK, SL_LAUNCHWARN, SL_N };
-enum { SO_LAUNCH = 0, SO_BOOM, SO_FLARE, SO_SEARCH, SO_WHOOSH, SO_N };
+enum { SO_LAUNCH = 0, SO_BOOM, SO_FLARE, SO_SEARCH, SO_WHOOSH, SO_UI_HOVER, SO_UI_CLICK, SO_N };
 #define SO_VOICES 6
 static const char* SL_FILES[SL_N] = { "jet_hum", "rumble", "gun", "ir_growl", "ir_lock", "rwr_launch" };
-static const char* SO_FILES[SO_N] = { "missile_launch", "explosion", "flare", "rwr_search", "whoosh" };
+static const char* SO_FILES[SO_N] = { "missile_launch", "explosion", "flare", "rwr_search", "whoosh", "ui_hover", "ui_click" };
 static Music au_loop[SL_N]; static int au_loop_ok[SL_N];
 static Sound au_base[SO_N], au_voice[SO_N][SO_VOICES]; static int au_ok[SO_N], au_next[SO_N];
 static int au_ready;
@@ -65,6 +65,8 @@ static void au_play(int k, float vol, float pitch, float pan) {
     Sound s = au_voice[k][au_next[k]]; au_next[k] = (au_next[k] + 1) % SO_VOICES;
     SetSoundVolume(s, fminf(1.0f, vol * g_vol_sfx)); SetSoundPitch(s, pitch); SetSoundPan(s, pan); PlaySound(s);
 }
+static void audio_ui_hover(void) { au_play(SO_UI_HOVER, .20f, 1.0f, .5f); }
+static void audio_ui_click(void) { au_play(SO_UI_CLICK, .34f, 1.0f, .5f); }
 static void viewer_seeker_audio(int state) {
     if (state == 0) au_seeker_state = 0;
     else if (state == 1) {

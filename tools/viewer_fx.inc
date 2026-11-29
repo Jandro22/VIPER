@@ -21,13 +21,51 @@ static Vector3 fx_sun(void) { return norm3(PRESETS[preset_i].sun); }
 static const char* SKY_FS =
     "#version 330\n in vec2 fragTexCoord; out vec4 finalColor;\n"
     "uniform vec3 uFwd, uRight, uUp, uSun, uZenith, uHorizon, uSunCol; uniform vec2 uTan;\n"
+    "const float PI=3.14159265;\n"
     "void main(){ vec2 p=fragTexCoord*2.0-1.0; p.y=-p.y; vec3 d=normalize(uFwd+p.x*uTan.x*uRight+p.y*uTan.y*uUp);\n"
-    " float h=max(d.y,0.0); vec3 c=mix(uHorizon,uZenith,pow(h,0.55));\n"
-    " if(d.y<0.0) c=mix(uHorizon,uHorizon*0.82,min(-d.y*3.0,1.0));\n"
-    " float s=max(dot(d,normalize(uSun)),0.0);\n"
-    " c=min(c+uSunCol*(pow(s,8.0)*0.18+pow(s,64.0)*0.3),vec3(0.96));\n"   /* Mie halo, kept under the bloom threshold */
-    " c+=uSunCol*smoothstep(0.9993,0.9997,s)*6.0;\n"             /* sun core: the only sky pixel that blooms */
-    " finalColor=vec4(c,1.0);}\n";
+    " vec3 sun=normalize(uSun); float mu=clamp(dot(d,sun),-1.,1.), zen=max(d.y,.012), sunH=max(sun.y,.025);\n"
+    " float rayPhase=3.0/(16.0*PI)*(1.0+mu*mu); float g=.94; float miePhase=(1.0-g*g)/(4.0*PI*pow(1.0+g*g-2.0*g*mu,1.5));\n"
+    " float optical=1.0/max(.08,zen+.15); float sunset=exp(-sunH*5.5);\n"
+    " vec3 betaR=vec3(.020,.046,.105), betaM=vec3(.030); vec3 ext=exp(-(betaR+betaM)*optical);\n"
+    " vec3 ray=betaR*rayPhase*(1.0-ext)*vec3(.52,.78,1.35); vec3 mie=betaM*miePhase*(1.0-ext)*uSunCol*(1.6+2.8*sunset);\n"
+    " vec3 night=mix(uHorizon*.24,uZenith*.58,pow(max(d.y,0.0),.35)); vec3 c=night+ray*7.8+mie*.72+mix(uHorizon*.28,uZenith*.38,pow(max(d.y,0.0),.55));\n"
+    " c+=vec3(1.0,.34,.08)*sunset*exp(-abs(d.y)*10.0)*(.20+.80*pow(max(mu,0.0),5.0));\n"
+    " float halo=pow(max(mu,0.0),520.0), disc=smoothstep(.999975,.999989,mu); c+=uSunCol*(halo*.25+disc*9.0);\n"
+    " if(d.y<0.0)c=mix(c,uHorizon*.38,min(-d.y*4.0,1.0)); finalColor=vec4(c,1.0);}\n";
+
+static const char* CLOUD_FS =
+    "#version 330\n in vec2 fragTexCoord; out vec4 finalColor;\n"
+    "uniform sampler2D uDepth,uTerrain; uniform vec3 uFwd,uRight,uUp,uCam,uSun,uSunCol; uniform vec2 uTan,uGrid; uniform float uTime;\n"
+    "float hash13(vec3 p){p=fract(p*.1031);p+=dot(p,p.zyx+31.32);return fract((p.x+p.y)*p.z);}\n"
+    "float n3(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);float a=hash13(i),b=hash13(i+vec3(1,0,0)),c=hash13(i+vec3(0,1,0)),d=hash13(i+vec3(1,1,0));float e=hash13(i+vec3(0,0,1)),g=hash13(i+vec3(1,0,1)),h=hash13(i+vec3(0,1,1)),j=hash13(i+1.);return mix(mix(mix(a,b,f.x),mix(c,d,f.x),f.y),mix(mix(e,g,f.x),mix(h,j,f.x),f.y),f.z);}\n"
+    "float fbm(vec3 p){float v=0.,a=.55;for(int i=0;i<3;i++){v+=a*n3(p);p=p*2.03+vec3(17.1,9.2,13.7);a*=.48;}return v;}\n"
+    "const float R=6371000.;\n"
+    "float altitude(vec3 p){return (2.*R*p.y+dot(p,p))/(length(p+vec3(0,R,0))+R);}\n"
+    "vec2 sphere(vec3 p,vec3 rd,float h){float b=dot(p,rd)+R*rd.y; float c=dot(p,p)+2.*R*(p.y-h)-h*h; float d=b*b-c; if(d<0.)return vec2(1.,-1.); float q=sqrt(d); return vec2(-b-q,-b+q);}\n"
+    "float cell(vec3 p){vec3 i=floor(p), f=fract(p);float d=1.; for(int j=0;j<8;j++){vec3 o=vec3(j&1,(j>>1)&1,(j>>2)&1)-step(f,vec3(.5));vec3 k=i+o;vec3 v=o+.2+.6*vec3(hash13(k),hash13(k+19.),hash13(k+37.))-f;d=min(d,dot(v,v));}return sqrt(d);}\n"
+    "vec3 gradient(vec3 p){return fract(hash13(p)*vec3(1.,7.31,19.17))*2.-1.;}\n"
+    "float perlin(vec3 p){vec3 i=floor(p),f=fract(p),s=f*f*f*(f*(f*6.-15.)+10.);float v=0.;\n"
+    " for(int j=0;j<8;j++){vec3 k=vec3(j&1,(j>>1)&1,(j>>2)&1);vec3 w=mix(1.-s,s,k);v+=w.x*w.y*w.z*dot(gradient(i+k),f-k);}return v;}\n"
+    "float shape(vec3 p){float h=(altitude(p)-1600.)/1800.; if(h<=0.||h>=1.)return 0.;vec3 q=p*.00032+vec3(uTime*.003,0.,uTime*.001);float weather=fbm(vec3(q.xz*.47,2.));float profile=smoothstep(0.,.09,h)*(1.-smoothstep(.50,1.,h));return profile*smoothstep(.53,.73,weather*.72+n3(q*1.7)*.31+n3(q*4.3+7.)*.14);}\n"
+    "float hg(float mu,float g){return (1.-g*g)/(12.566*pow(1.+g*g-2.*g*mu,1.5));}\n"
+    "void main(){vec2 uv=fragTexCoord,p=uv*2.-1.;p.y=-p.y;vec3 rd=normalize(uFwd+p.x*uTan.x*uRight+p.y*uTan.y*uUp);\n"
+    " vec2 outer=sphere(uCam,rd,3400.),inner=sphere(uCam,rd,1600.);float a=max(outer.x,0.),b=min(outer.y,90000.);\n"
+    " if(inner.y>inner.x){if(inner.x>a)b=min(b,inner.x);else if(inner.y>a)a=inner.y;}\n"
+    " float raw=texture(uDepth,vec2(uv.x,1.-uv.y)).r;float eye=raw>0.?240000./mix(120000.,2.,raw):120000.;b=min(b,eye/max(dot(rd,uFwd),.08));\n"
+    " if(b<=a){finalColor=vec4(0);return;}float ign=fract(hash13(vec3(gl_FragCoord.xy,13.))*.65+52.9829189*fract(dot(gl_FragCoord.xy+fract(uTime*11.)*.4,vec2(.06711056,.00583715))));\n"
+    " float ds=(b-a)/36.,T=1.;vec3 sum=vec3(0),sun=normalize(uSun);float mu=dot(rd,sun),phase=hg(mu,.76)*1.6+hg(mu,-.27)*.4;\n"
+    " for(int i=0;i<36;i++){float t=a+(float(i)+ign)*ds;vec3 pos=uCam+rd*t;vec2 tile=((pos.xz-uGrid)*vec2(1,-1)/200.+.5)/384.;\n"
+    "  if(raw<=0.&&all(greaterThanEqual(tile,vec2(0)))&&all(lessThanEqual(tile,vec2(1)))&&pos.y<texture(uTerrain,tile).r)break;\n"
+    "  float d=shape(pos);if(d<.055)continue;\n"
+    "  vec3 q=pos*.0015+vec3(uTime*.014,0.,0.);float h=clamp((altitude(pos)-1600.)/1800.,0.,1.);\n"
+    "  float billows=perlin(q*.63)*.36+(1.-cell(q*.58))*.24;\n"
+    "  float erosion=cell(q*2.)*.16+cell(q*5.1)*mix(.08,.20,h);\n"
+    "  d=smoothstep(.08,.53,d+billows-erosion)*(1.-smoothstep(45000.,90000.,t));if(d<.001)continue;\n"
+    "  float od=0.;for(int j=0;j<5;j++){vec3 offset=sun*(float(j)+.5)*240.;float local=n3((pos+offset)*.000544);\n"
+    "   float height=h+offset.y/1800.;od+=max(0.,d+(local-.5)*.43)*smoothstep(0.,.1,height)*(1.-smoothstep(.65,1.,height))*.90;}\n"
+    "  float light=max(exp(-od),.25*exp(-od*.25));\n"
+    "  vec3 c=vec3(.28,.42,.63)+uSunCol*light*(.68+phase);c=mix(c,vec3(.39,.52,.72),smoothstep(45000.,90000.,t));\n"
+    "  float opacity=1.-exp(-d*ds*.00145*exp(-pow(t/30000.,2.)));sum+=T*opacity*c;T*=1.-opacity;if(T<.025)break;}finalColor=vec4(sum,1.-T);}\n";
 
 static const char* BB_VS =
     "#version 330\n in vec3 vertexPosition; in vec2 vertexTexCoord; in mat4 instanceTransform;\n"
@@ -77,7 +115,7 @@ static const char* BB_FS =
     "  float silver=top*(1.-smoothstep(.04,.29,shape));"
     "  vec3 c=mix(under,lit,top)*(.87+.22*n)+vec3(.40,.43,.46)*silver;"
     "  c=mix(c,uFog,smoothstep(18000.,68000.,d)*.8);\n"
-    "  finalColor=vec4(c,a); }\n"
+    "  finalColor=vec4(c,a); } if(any(isnan(finalColor))||any(isinf(finalColor))) discard; finalColor=max(finalColor,vec4(0)); finalColor.a=min(finalColor.a,1.);\n"
     "}\n";
 
 static const char* BRIGHT_FS =
@@ -92,14 +130,15 @@ static const char* BLUR_FS =
 static const char* COMP_FS =
     "#version 330\n in vec2 fragTexCoord; uniform sampler2D texture0; uniform sampler2D uBloom; uniform float uBloomK, uExposure; out vec4 finalColor;\n"
     "vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }\n"
-    "void main(){ vec3 c=texture(texture0,fragTexCoord).rgb+texture(uBloom,fragTexCoord).rgb*uBloomK;"
+    "void main(){ vec3 scene=texture(texture0,fragTexCoord).rgb;vec3 c=scene+texture(uBloom,fragTexCoord).rgb*uBloomK;"
     " c=aces(c*uExposure); vec3 graded=c+.12*c*(1.-c)*(2.*c-1.);"
     " float luma=dot(graded,vec3(.2126,.7152,.0722)); finalColor=vec4(clamp(mix(vec3(luma),graded,1.16),0.,1.),1.);}\n";
-static Shader sky_sh, bb_sh, bright_sh, blur_sh, comp_sh; static int L_bloomtex, L_bloomk, L_expo, fx_hdr;
+static Shader sky_sh, cloud_sh, bb_sh, bright_sh, blur_sh, comp_sh; static int L_bloomtex, L_bloomk, L_expo, fx_hdr;
 static Mesh quad_mesh; static Material bb_mat;
-static RenderTexture2D scene_rt, bloom_a, bloom_b;
+static RenderTexture2D scene_rt, bloom_a, bloom_b, cloud_rt;
 static int fx_ready, fx_w, fx_h, bloom_on = 1;
 static int L_sky[8], L_bb[8], L_thr, L_dir, L_ribbon_time;
+static int L_cloud[11];
 static Shader ribbon_sh;
 static const char* RIBBON_FS =
     "#version 330\n"
@@ -107,11 +146,11 @@ static const char* RIBBON_FS =
     "float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}\n"
     "float noise(vec2 p){vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);"
     "return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.),f.x),f.y);}\n"
-    "void main(){vec2 p=vec2(fragTexCoord.x*3.,fragTexCoord.y-uTime*.55);"
-    "float n=.57*noise(p)+.29*noise(p*2.07)+.14*noise(p*4.13);"
+    "void main(){vec2 p=vec2(fragTexCoord.x*5.7+sin(fragTexCoord.y*19.+uTime*2.1)*.21,fragTexCoord.y*1.7-uTime*1.25);"
+    "float n=.46*noise(p)+.30*noise(p*2.17)+.17*noise(p*4.71)+.07*noise(p*9.2);"
     "float edge=abs(fragTexCoord.x*2.-1.);"
-    "float alpha=(1.-smoothstep(.18,.76+.24*n,edge))*mix(.75,1.,n);"
-    "finalColor=vec4(fragColor.rgb,fragColor.a*alpha);}\n";
+    "float alpha=(1.-smoothstep(.10,.67+.29*n,edge))*mix(.48,1.,n)*(.78+.22*sin(fragTexCoord.y*31.-uTime*5.));"
+    "finalColor=vec4(max(fragColor.rgb,vec3(0)),clamp(fragColor.a*alpha,0.,1.));}\n";
 
 /* half-float colour target (values above 1 survive for bloom and tone mapping), optional depth renderbuffer */
 static RenderTexture2D load_rt_hdr(int w, int h, int depth) {
@@ -123,8 +162,8 @@ static RenderTexture2D load_rt_hdr(int w, int h, int depth) {
     t.texture.width = w; t.texture.height = h; t.texture.mipmaps = 1; t.texture.format = PIXELFORMAT_UNCOMPRESSED_R16G16B16A16;
     rlFramebufferAttach(t.id, t.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
     if (depth) {
-        t.depth.id = rlLoadTextureDepth(w, h, true); t.depth.width = w; t.depth.height = h; t.depth.mipmaps = 1; t.depth.format = 19;
-        rlFramebufferAttach(t.id, t.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_RENDERBUFFER, 0);
+        t.depth.id = rlLoadTextureDepth(w, h, false); t.depth.width = w; t.depth.height = h; t.depth.mipmaps = 1; t.depth.format = 19;
+        rlFramebufferAttach(t.id, t.depth.id, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
     }
     int ok = rlFramebufferComplete(t.id);
     rlDisableFramebuffer();
@@ -134,30 +173,35 @@ static RenderTexture2D load_rt_hdr(int w, int h, int depth) {
 static void fx_targets(void) {
     int w = GetScreenWidth(), h = GetScreenHeight();
     if (w == fx_w && h == fx_h) return;
-    if (fx_w) { UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); }
+    if (fx_w) { UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); UnloadRenderTexture(cloud_rt); }
     fx_hdr = 1;
     scene_rt = load_rt_hdr(w, h, 1); bloom_a = load_rt_hdr(w / 2, h / 2, 0); bloom_b = load_rt_hdr(w / 2, h / 2, 0);
-    SetTextureFilter(bloom_a.texture, TEXTURE_FILTER_BILINEAR); SetTextureFilter(bloom_b.texture, TEXTURE_FILTER_BILINEAR);
+    cloud_rt = load_rt_hdr(w * 65 / 100, h * 65 / 100, 0);
+    SetTextureFilter(bloom_a.texture, TEXTURE_FILTER_BILINEAR); SetTextureFilter(bloom_b.texture, TEXTURE_FILTER_BILINEAR); SetTextureFilter(cloud_rt.texture, TEXTURE_FILTER_BILINEAR);
     fx_w = w; fx_h = h;
 }
 
 static void fx_init(void) {
     sky_sh = LoadShaderFromMemory(NULL, SKY_FS);
+    cloud_sh = LoadShaderFromMemory(NULL, CLOUD_FS);
     bb_sh = LoadShaderFromMemory(BB_VS, BB_FS);
     bright_sh = LoadShaderFromMemory(NULL, BRIGHT_FS);
     blur_sh = LoadShaderFromMemory(NULL, BLUR_FS);
     comp_sh = LoadShaderFromMemory(NULL, COMP_FS);
     ribbon_sh = LoadShaderFromMemory(NULL, RIBBON_FS);
     L_ribbon_time = GetShaderLocation(ribbon_sh, "uTime");
-    if (!IsShaderValid(sky_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh) || !IsShaderValid(comp_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
+    if (!IsShaderValid(sky_sh) || !IsShaderValid(cloud_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh) || !IsShaderValid(comp_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
     const char* sk[8] = { "uFwd", "uRight", "uUp", "uSun", "uZenith", "uHorizon", "uSunCol", "uTan" };
     for (int k = 0; k < 8; k++) L_sky[k] = GetShaderLocation(sky_sh, sk[k]);
+    const char* ck[11] = { "uFwd", "uRight", "uUp", "uCam", "uSun", "uSunCol", "uTan", "uTime", "uDepth", "uTerrain", "uGrid" };
+    for (int k = 0; k < 11; k++) L_cloud[k] = GetShaderLocation(cloud_sh, ck[k]);
     const char* bk[8] = { "uCamRight", "uCamUp", "uCamPos", "uSun", "uSunCol", "uAmbSky", "uFog", "uTime" };
     for (int k = 0; k < 8; k++) L_bb[k] = GetShaderLocation(bb_sh, bk[k]);
     bb_sh.locs[SHADER_LOC_MATRIX_MVP] = GetShaderLocation(bb_sh, "mvp");
     bb_sh.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(bb_sh, "instanceTransform");
     L_thr = GetShaderLocation(bright_sh, "uThreshold"); L_dir = GetShaderLocation(blur_sh, "uDir");
-    L_bloomtex = GetShaderLocation(comp_sh, "uBloom"); L_bloomk = GetShaderLocation(comp_sh, "uBloomK"); L_expo = GetShaderLocation(comp_sh, "uExposure");
+    L_bloomtex = GetShaderLocation(comp_sh, "uBloom");
+    L_bloomk = GetShaderLocation(comp_sh, "uBloomK"); L_expo = GetShaderLocation(comp_sh, "uExposure");
     quad_mesh = GenMeshPlane(1, 1, 1, 1);
     bb_mat = LoadMaterialDefault(); bb_mat.shader = bb_sh;
     fx_targets();
@@ -165,8 +209,8 @@ static void fx_init(void) {
 }
 static void fx_unload(void) {
     if (!fx_ready) return;
-    UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b);
-    UnloadShader(sky_sh); UnloadShader(bright_sh); UnloadShader(blur_sh); UnloadShader(comp_sh); UnloadShader(bb_sh); UnloadMesh(quad_mesh);
+    UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); UnloadRenderTexture(cloud_rt);
+    UnloadShader(sky_sh); UnloadShader(cloud_sh); UnloadShader(bright_sh); UnloadShader(blur_sh); UnloadShader(comp_sh); UnloadShader(bb_sh); UnloadMesh(quad_mesh);
     UnloadShader(ribbon_sh);
 }
 
@@ -256,7 +300,7 @@ static void rib_draw(const Ribbon* r, Vector3 cam) {
         float age = (fx_time - r->t[i]) / r->life;
         if (age >= 1.0f) continue;
         Vector3 p = r->p[i];
-        if (r->kind == RB_SMOKE) { float dt = fx_time - r->t[i]; p.y += 2.0f * dt; p.x += 3.0f * dt; }   /* drifts with the wind */
+        if (r->kind == RB_SMOKE) { float dt = fx_time - r->t[i]; p.y += 2.0f * dt; p.x += 3.0f * dt + sinf(r->t[i]*7.1f+dt*2.3f)*dt*2.4f; p.z += cosf(r->t[i]*5.7f+dt*1.9f)*dt*1.7f; }
         P[n] = p; A[n] = age; n++;
     }
     rlBegin(RL_TRIANGLES);
@@ -269,7 +313,7 @@ static void rib_draw(const Ribbon* r, Vector3 cam) {
         if (gap) have = 0;
         Vector3 tg = norm3(Vector3Add(norm3(t0), norm3(t1)));
         Vector3 sd = norm3(Vector3CrossProduct(tg, norm3(Vector3Subtract(cam, P[k]))));
-        float w = r->width0 + (r->width1 - r->width0) * sqrtf(A[k]);
+        float w = (r->width0 + (r->width1 - r->width0) * sqrtf(A[k])) * (.78f + .22f * sinf(r->t[(r->head - r->n + k + 2*RIBPTS)%RIBPTS]*19.0f));
         float fade = (1.0f - A[k]) * (k == n - 1 ? 0.0f : 1.0f);              /* newest point fades in */
         Color c = r->col; c.a = (unsigned char)(r->col.a * fade * fade);
         Vector3 L = Vector3Add(P[k], Vector3Scale(sd, w)), Rr = Vector3Subtract(P[k], Vector3Scale(sd, w));
@@ -291,13 +335,14 @@ static void rib_draw(const Ribbon* r, Vector3 cam) {
 static int msl_rib[VIPER_MAX_MISSILES], msl_was[VIPER_MAX_MISSILES];
 static Vector3 msl_smoke_prev[VIPER_MAX_MISSILES];
 static float msl_smoke_until[VIPER_MAX_MISSILES];
-static int vortex_rib[VIPER_MAX_JETS][2], gun_was[VIPER_MAX_JETS], cm_was[VIPER_MAX_JETS], fx_primed;
+static int vortex_rib[VIPER_MAX_JETS][2], flare_rib[VIPER_MAX_JETS], gun_was[VIPER_MAX_JETS], cm_was[VIPER_MAX_JETS], fx_primed;
+static float flare_rib_age[VIPER_MAX_JETS];
 static float rib_clock, gun_clock[VIPER_MAX_JETS], salvo_t[VIPER_MAX_JETS]; static int salvo_left[VIPER_MAX_JETS];
 
 static void fx_reset(void) {
     memset(bills, 0, sizeof(bills)); memset(ribs, 0, sizeof(ribs)); memset(msl_was, 0, sizeof(msl_was));
     memset(salvo_left, 0, sizeof(salvo_left)); memset(viper_sc_flares, 0, sizeof(viper_sc_flares)); bb_n[0] = bb_n[1] = 0;
-    for (int i = 0; i < VIPER_MAX_JETS; i++) vortex_rib[i][0] = vortex_rib[i][1] = -1;
+    for (int i = 0; i < VIPER_MAX_JETS; i++) { vortex_rib[i][0] = vortex_rib[i][1] = -1; flare_rib[i] = -1; flare_rib_age[i] = 9; }
     fx_primed = 0; rib_clock = 0;
 }
 
@@ -382,10 +427,23 @@ static void fx_update(float dt) {
         if (j->cm_charges < cm_was[i]) {
             Vector3 tail = ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-6, 0, 1))));
             Vector3 vel = ned2r(j->rb.vel);
+            if (flare_rib[i] >= 0) ribs[flare_rib[i]].active = 0;
+            flare_rib[i] = rib_new(300 + i, RB_SMOKE, (Color){ 202, 210, 215, 125 }, 2.7f, .12f, 1.9f);
+            flare_rib_age[i] = 0.0f; rib_push(flare_rib[i], tail);
             for (int k = 0; k < 8; k++) {
                 Vector3 v = Vector3Add(Vector3Scale(vel, 0.6f), (Vector3){ frnd(-40, 40), frnd(-60, 10), frnd(-40, 40) });
                 fx_emit(BK_SPARK, tail, v, frnd(2.5f, 4.0f), 5.0f, 3.0f, WHITE, 1.4f);
                 fx_emit(BK_SMOKE, tail, Vector3Scale(v, 0.8f), 6.0f, 2.0f, 9.0f, (Color){ 230, 230, 230, 255 }, 0.6f);
+            }
+            fx_emit(BK_GLOW, tail, Vector3Scale(vel,.35f), 1.2f, 3.8f, 1.2f, WHITE, 2.8f);
+        }
+        if (flare_rib[i] >= 0 && flare_rib_age[i] < 2.7f) {
+            flare_rib_age[i] += dt;
+            if (sample) {
+                Vec3 fp=v3add(j->rb.pos,qrot(j->rb.q,v3(-6,0,1)));
+                Vector3 p=ned2r(v3sub(fp,v3scale(j->rb.vel,flare_rib_age[i]*.88f)));
+                p.y-=4.9f*flare_rib_age[i]*flare_rib_age[i]; p.x+=sinf(fx_time*7.f+i)*4.f*flare_rib_age[i];
+                rib_push(flare_rib[i],p);
             }
         }
         cm_was[i] = j->cm_charges;
@@ -411,38 +469,17 @@ static void fx_jet_glows(const JetState* j, int team) {
     Vec3 ax = qrot(j->rb.q, v3(-1, 0, 0));
     float ab = j->ab, flick = 0.85f + 0.15f * sinf(fx_time * 47.0f + team * 3.0f);
     if (ab > 0.05f) {
-        for (int k = 0; k < 5; k++) {
-            Vec3 p = v3add(j->rb.pos, v3scale(ax, 7.5f + k * (1.6f + 1.4f * ab)));
-            float s = (1.6f - 0.22f * k) * (0.7f + 0.6f * ab) * flick;
-            bb_push(1, ned2r(p), s, 0.1f + 0.15f * k, BK_FIRE, k + team * 9.0f, (Vector3){ 1, 1, 1 }, (1.3f - 0.2f * k) * ab, (Vector3){ 0 }, 1);
+        for (int k = 0; k < 7; k++) {
+            Vec3 p = v3add(j->rb.pos, v3scale(ax, 7.5f + k * (1.12f + .98f * ab)));
+            float s = fmaxf(.35f,1.32f-.13f*k) * (0.7f + 0.6f * ab) * flick;
+            Vector3 col=k<2?(Vector3){1.0f,.88f,.65f}:k&1?(Vector3){.72f,.82f,1.0f}:(Vector3){.84f,.80f,1.0f};
+            bb_push(1,ned2r(p),s,.1f+.11f*k,BK_GLOW,k+team*9.f,col,(1.35f-.10f*k)*ab,norm3(ned2r(ax)),1.5f+ab*1.26f);
         }
-    } else if (j->power > 0.6f) bb_push(1, ned2r(v3add(j->rb.pos, v3scale(ax, 7.2f))), 0.9f, 0.6f, BK_GLOW, 0, (Vector3){ 1.0f, 0.5f, 0.25f }, 0.7f, (Vector3){ 0 }, 1);
+    } else if (j->power > 0.6f) bb_push(1, ned2r(v3add(j->rb.pos, v3scale(ax, 7.2f))), 0.36f, 0.6f, BK_GLOW, 0, (Vector3){ .45f, .65f, 1.0f }, 0.18f, (Vector3){ 0 }, 1);
     for (int s = -1; s <= 1; s += 2) {
         Vec3 tip = v3add(j->rb.pos, qrot(j->rb.q, v3(-4.4f, 4.7f * s, 0.15f)));
         float blink = (fmodf(fx_time + team * 0.37f, 1.2f) < 0.08f) ? 2.5f : 1.0f;
-        bb_push(1, ned2r(tip), 0.14f, 0, BK_GLOW, 0, s < 0 ? (Vector3){ 1.0f, 0.15f, 0.1f } : (Vector3){ 0.15f, 1.0f, 0.3f }, (preset_i == 2 ? .35f : .025f) * blink, (Vector3){ 0 }, 1);
-    }
-}
-
-/* ------------------------------------------------------------------ clouds: hashed cells around the camera */
-static unsigned hash2(int x, int y) { unsigned h = (unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^ (unsigned)(seed * 83492791u); h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15; return h; }
-static void fx_clouds(Vector3 cam) {
-    const float cell = 7000.0f; const int R = 6;
-    int cx = (int)floorf(cam.x / cell), cz = (int)floorf(cam.z / cell);
-    float dark = PRESETS[preset_i].cloud_dark;
-    Vector3 tint = { 1.0f - 0.45f * dark, 1.0f - 0.45f * dark, 1.0f - 0.4f * dark };
-    for (int a = -R; a <= R; a++) for (int b = -R; b <= R; b++) {
-        unsigned h = hash2(cx + a, cz + b);
-        if ((h & 7u) < 5u) continue;                                            /* scattered: ~3/8 of cells */                                                     /* a quarter of the cells stay clear */
-        float x0 = (cx + a + (float)((h >> 4) & 255) / 255.0f) * cell, z0 = (cz + b + (float)((h >> 12) & 255) / 255.0f) * cell;
-        float y0 = 3000.0f + (float)((h >> 20) & 255) / 255.0f * 2500.0f;
-        int puffs = 3 + (int)(h >> 29);
-        for (int k = 0; k < puffs; k++) {
-            unsigned g = hash2((int)h + k, k * 7);
-            Vector3 p = { x0 + ((float)(g & 1023) / 1023.0f - 0.5f) * 3000.0f, y0 + ((float)((g >> 10) & 255) / 255.0f) * 300.0f, z0 + ((float)((g >> 18) & 1023) / 1023.0f - 0.5f) * 3000.0f };
-            float s = 380.0f + (float)(g >> 28) * 40.0f, aspect = 2.2f + (float)((g >> 24) & 15) / 15.0f;
-            bb_push(0, p, s, 0.5f, 4, (float)(g & 63), tint, 0.9f, (Vector3){ 0 }, aspect);
-        }
+        bb_push(1, ned2r(tip), 0.045f, 0, BK_GLOW, 0, s < 0 ? (Vector3){ 1.0f, 0.15f, 0.1f } : (Vector3){ 0.15f, 1.0f, 0.3f }, (preset_i == 2 ? .24f : .008f) * blink, (Vector3){ 0 }, 1);
     }
 }
 
@@ -457,7 +494,6 @@ static void fx_draw(Camera3D cam) {
         bb_push(b->kind == BK_SMOKE ? 0 : 1, b->p, s, a, b->kind, b->seed, (Vector3){ b->col.r / 255.0f, b->col.g / 255.0f, b->col.b / 255.0f }, b->alpha * (b->kind == BK_GLOW ? 1.0f - a : 1.0f), b->dir, b->stretch);
     }
     for (int i = 0; i < env.n_jets; i++) fx_jet_glows(&env.jets[i], env.jets[i].team);
-    fx_clouds(cam.position);
     set3(bb_sh, L_bb[0], r); set3(bb_sh, L_bb[1], u); set3(bb_sh, L_bb[2], cam.position); set3(bb_sh, L_bb[3], fx_sun());
     set3(bb_sh, L_bb[4], P->sun_col); set3(bb_sh, L_bb[5], P->ambient_sky); set3(bb_sh, L_bb[6], P->fog);
     SetShaderValue(bb_sh, L_bb[7], &fx_time, SHADER_UNIFORM_FLOAT);
@@ -481,6 +517,21 @@ static void fx_draw(Camera3D cam) {
 }
 
 /* ------------------------------------------------------------------ bloom post-process */
+static void fx_cloud_render(Camera3D cam) {
+    Vector3 f=norm3(Vector3Subtract(cam.target,cam.position)),r=norm3(Vector3CrossProduct(f,cam.up)),u=Vector3CrossProduct(r,f);
+    float th=tanf(cam.fovy*.5f*DEG2RAD), tw=th*(float)fx_w/(float)fx_h, tn[2]={tw,th};
+    set3(cloud_sh,L_cloud[0],f);set3(cloud_sh,L_cloud[1],r);set3(cloud_sh,L_cloud[2],u);set3(cloud_sh,L_cloud[3],cam.position);
+    set3(cloud_sh,L_cloud[4],fx_sun());set3(cloud_sh,L_cloud[5],PRESETS[preset_i].sun_col);
+    SetShaderValue(cloud_sh,L_cloud[6],tn,SHADER_UNIFORM_VEC2);SetShaderValue(cloud_sh,L_cloud[7],&fx_time,SHADER_UNIFORM_FLOAT);
+    SetShaderValue(cloud_sh,L_cloud[10],&terrain_grid_origin,SHADER_UNIFORM_VEC2);
+    BeginTextureMode(cloud_rt);ClearBackground(BLANK);BeginBlendMode(BLEND_ALPHA_PREMULTIPLY);BeginShaderMode(cloud_sh);
+    SetShaderValueTexture(cloud_sh,L_cloud[8],scene_rt.depth);
+    SetShaderValueTexture(cloud_sh,L_cloud[9],terrain_height_tex);
+    Texture2D white={rlGetTextureIdDefault(),1,1,1,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+    DrawTexturePro(white,(Rectangle){0,0,1,1},(Rectangle){0,0,(float)cloud_rt.texture.width,(float)cloud_rt.texture.height},(Vector2){0},0,WHITE);
+    EndShaderMode();EndBlendMode();EndTextureMode();
+}
+
 static void fx_bloom_composite(void) {
     Rectangle src = { 0, 0, (float)fx_w, (float)-fx_h };
     if (bloom_on) {

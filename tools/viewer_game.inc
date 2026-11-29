@@ -129,6 +129,7 @@ static void duel_start(int mode, int diff, int spectate) {
     seed++;
     use_nn = 0; red_nn = 0;
     sim_reset();
+    showcase_terrain_apply();
     if (mode != MODE_GAUNTLET) {
         int red = -1;
         for (int i = 1; i < env.n_jets; i++) if (env.jets[i].team == 1 && red < 0) red = i; else if (i != 0) env.jets[i].alive = 0;
@@ -520,10 +521,10 @@ static void hud_world(Camera3D cam, int jet, int player) {
         float cone_angle=(g_weapon_sel==VWPN_AAM || g_seeker_state==2)?35.0f:15.0f;
         float radius = H * .5f * tanf(cone_angle * DEG2RAD) / tanf(cam.fovy * .5f * DEG2RAD);
         if (g_seeker_state == 0) {
-            for (int k = 0; k < 36; k += 2) {
-                float a0 = k * 10.0f * DEG2RAD, a1 = (k + 1) * 10.0f * DEG2RAD;
+            for (int k = 0; k < 72; k += 2) {
+                float a0 = k * 5.0f * DEG2RAD, a1 = (k + 1) * 5.0f * DEG2RAD;
                 DrawLineEx((Vector2){W*.5f+cosf(a0)*radius,H*.5f+sinf(a0)*radius},
-                           (Vector2){W*.5f+cosf(a1)*radius,H*.5f+sinf(a1)*radius},1.4f,(Color){190,229,236,145});
+                           (Vector2){W*.5f+cosf(a1)*radius,H*.5f+sinf(a1)*radius},1.0f,(Color){132,244,185,155});
             }
             DrawText(g_weapon_sel == VWPN_AAM ? "RADAR SEARCH" : "IR SEARCH", (int)(W*.5f+radius+7), H/2-8, 11, HG);
         } else if (g_seeker_state == 1) {
@@ -732,6 +733,13 @@ static void telemetry_panel(int jet, int x, int y, const char* title) {
 }
 
 /* ------------------------------------------------------------------ menus */
+static int ui_last_hover = -1;
+static int ui_feedback(Rectangle r, int hover) {
+    int id = (int)r.x * 4099 + (int)r.y * 131 + (int)r.width;
+    if (hover && id != ui_last_hover) { audio_ui_hover(); ui_last_hover = id; }
+    if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { audio_ui_click(); return 1; }
+    return 0;
+}
 static int button(Rectangle r, const char* label, const char* sub, int selected) {
     Vector2 m = GetMousePosition();
     int hover = CheckCollisionPointRec(m, r);
@@ -739,7 +747,7 @@ static int button(Rectangle r, const char* label, const char* sub, int selected)
     DrawRectangleLinesEx(r, 1, hover || selected ? (Color){ 150, 210, 255, 255 } : (Color){ 255, 255, 255, 50 });
     DrawText(label, (int)r.x + 16, (int)r.y + (sub ? 8 : (int)r.height / 2 - 10), 20, RAYWHITE);
     if (sub) DrawText(sub, (int)r.x + 16, (int)r.y + 32, 14, (Color){ 180, 200, 220, 255 });
-    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    return ui_feedback(r, hover);
 }
 
 static void controls_reference(int x, int y, int font_size) {
@@ -768,7 +776,7 @@ static int menu_action(Rectangle area, const char* label, int accent, float* sli
     DrawText(label, (int)(area.x + 14 + target), (int)(area.y + (area.height - 20) * .5f), 20,
              RAYWHITE);
     if (hover || accent) DrawText(">", (int)(area.x + area.width - 22), (int)(area.y + 12), 18, color);
-    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    return ui_feedback(area, hover);
 }
 
 static int menu_row(Rectangle area, const char* label, int accent, float* slide) {
@@ -788,17 +796,17 @@ static int menu_row(Rectangle area, const char* label, int accent, float* slide)
     }
     DrawText(label, (int)(area.x + 14 + target), (int)(area.y + (area.height - 20) * .5f), 20, RAYWHITE);
     if (hover || accent) DrawText(">", (int)(area.x + area.width - 22), (int)(area.y + 12), 18, color);
-    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    return ui_feedback(area, hover);
 }
 
 static int menu_pill(Rectangle area, const char* label, int selected, int size) {
     int hover = CheckCollisionPointRec(GetMousePosition(), area);
-    Color color = selected ? (Color){ 255, 186, 78, 255 } : (Color){ 152, 220, 236, 255 };
+    Color color = selected ? (Color){ 255, 186, 78, 255 } : (Color){ 207, 240, 249, 255 };
     DrawRectangleRec(area, Fade(color, selected ? .16f : hover ? .12f : .05f));
     DrawRectangleLinesEx(area, 1, Fade(color, selected || hover ? .88f : .25f));
     DrawText(label, (int)(area.x + (area.width - MeasureText(label, size)) * .5f),
              (int)(area.y + (area.height - size) * .5f), size, color);
-    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    return ui_feedback(area, hover);
 }
 
 static void glass_card(Rectangle area, unsigned char alpha) {
@@ -814,43 +822,42 @@ static void glass_card(Rectangle area, unsigned char alpha) {
 
 static void menu_screen(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
-    int x = W / 24, title_y = H < 680 ? 24 : H / 10, y = title_y + 130;
-    int span = 328;
-    DrawRectangleGradientH(0, 0, (int)(W * .42f), H, (Color){ 3, 9, 15, 225 }, (Color){ 3, 9, 15, 0 });
-    DrawText("VIPER", x, title_y, 67, RAYWHITE);
-    DrawText("VIPER", x + 1, title_y, 67, RAYWHITE);
-    DrawRectangleGradientH(x + 2, title_y + 76, span, 1, (Color){ 121, 225, 245, 230 }, (Color){ 121, 225, 245, 32 });
-    DrawText("// NEURAL AIR SUPERIORITY SHOWCASE", x + 2, title_y + 87, 14, (Color){ 151, 225, 239, 255 });
-    DrawText("MODEL: VIPER_PILOT.BIN  |  6-DOF  |  5 HZ GRU", x + 2, title_y + 108, 11, LIGHTGRAY);
+    int x = 36, title_y = H < 680 ? 18 : 34, y = title_y + 126;
+    int span = 360;
+    DrawRectangleGradientH(0, 0, (int)(W * .32f), H, (Color){ 3, 9, 15, 238 }, (Color){ 3, 9, 15, 0 });
+    DrawText("VIPER", x, title_y, 56, RAYWHITE);
+    DrawRectangleGradientH(x + 2, title_y + 64, span, 1, (Color){ 121, 225, 245, 230 }, (Color){ 121, 225, 245, 24 });
+    DrawText("// NEURAL AIR SUPERIORITY SHOWCASE", x + 2, title_y + 75, 13, (Color){ 151, 225, 239, 255 });
+    DrawText("VIPER_PILOT.BIN  /  6-DOF  /  5 HZ GRU", x + 2, title_y + 96, 11, LIGHTGRAY);
     if (g_menu_page == 0) {
         static float slide[4];
         if (menu_row((Rectangle){ (float)x, (float)y, (float)span, 44 }, "PLAY 1V1 DUEL", 1, &slide[0])) { viewer_reset_match(g_mode,g_diff,0,ST_COUNTDOWN); return; }
         if (menu_row((Rectangle){ (float)x, (float)y + 54, (float)span, 44 }, "SPECTATE AI", 0, &slide[1])) { viewer_reset_match(g_mode, DIFF_ACE, 1, ST_COUNTDOWN); return; }
         if (menu_row((Rectangle){ (float)x, (float)y + 108, (float)span, 44 }, "SETTINGS", 0, &slide[2])) g_menu_page = 2;
         if (menu_row((Rectangle){ (float)x, (float)y + 162, (float)span, 44 }, "QUIT", 0, &slide[3])) g_quit = 1;
-        int card_x=x, card_y=y+218;
+        int card_x=x, card_y=y+216;
         int card_w=span;
-        Rectangle card={(float)card_x,(float)card_y,(float)card_w,286};
-        glass_card(card, 184);
+        Rectangle card={(float)card_x,(float)card_y,(float)card_w,270};
+        glass_card(card, 142);
         DrawText("SORTIE CONFIG",card_x+16,card_y+13,15,(Color){155,223,238,255});
         DrawText("MODE",card_x+16,card_y+43,11,LIGHTGRAY);
         const int gap=5, inner=card_w-32, seg=(inner-2*gap)/3;
         for(int k=0;k<3;k++) {
             Rectangle item={(float)(card_x+16+k*(seg+gap)),(float)(card_y+59),(float)seg,31};
-            if(menu_pill(item,MODE_NAMES[k],g_mode==k,10)) g_mode=k;
+            if(menu_pill(item,MODE_NAMES[k],g_mode==k,14)) g_mode=k;
         }
         DrawText("DIFFICULTY",card_x+16,card_y+103,11,LIGHTGRAY);
         const char* diffs[3]={"ROOKIE","VETERAN","NEURAL ACE"};
         for(int k=0;k<3;k++) {
             Rectangle item={(float)(card_x+16+k*(seg+gap)),(float)(card_y+119),(float)seg,31};
-            if(menu_pill(item,diffs[k],g_diff==k,11)) g_diff=k;
+            if(menu_pill(item,diffs[k],g_diff==k,14)) g_diff=k;
         }
         DrawText("MATCHUP",card_x+16,card_y+163,11,LIGHTGRAY);
         int half=(inner-gap)/2;
         if(menu_pill((Rectangle){(float)(card_x+16),(float)(card_y+179),(float)half,31},
-                     "BRAIN VS BRAIN",!g_spec_red_script,10)) g_spec_red_script=0;
+                     "BRAIN VS BRAIN",!g_spec_red_script,14)) g_spec_red_script=0;
         if(menu_pill((Rectangle){(float)(card_x+16+half+gap),(float)(card_y+179),(float)half,31},
-                     "BRAIN VS SCRIPTED",g_spec_red_script,9)) g_spec_red_script=1;
+                     "BRAIN VS SCRIPTED",g_spec_red_script,14)) g_spec_red_script=1;
         DrawText(TextFormat("%s  /  %s",MODE_NAMES[g_mode],DIFF_NAMES[g_diff]),
                  card_x+16,card_y+226,11,(Color){193,210,219,255});
         DrawText(g_spec_red_script?"MATCHUP: BRAIN VS SCRIPTED":"MATCHUP: BRAIN VS BRAIN",

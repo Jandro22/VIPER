@@ -34,7 +34,7 @@ static void tt_step(const char* name) {
     /* render a frame so the terrain mesh is rebuilt for this world, then compare it with the simulator */
     update_camera(1.0f / 60.0f); render();
     float mh = tt_mesh_height_near(b->rb.pos), sh = viper_ground_height(&env.world, b->rb.pos.x, b->rb.pos.y);
-    snprintf(line, sizeof line, "%-9s terrain: mesh %.0f m vs simulator %.0f m under the blue jet (cell 400 m), world id %d", name, mh, sh, env.world.terrain_id);
+    snprintf(line, sizeof line, "%-9s terrain: mesh %.0f m vs simulator %.0f m under the blue jet (cell 200 m), world id %d", name, mh, sh, env.world.terrain_id);
     tt_check(fabsf(mh - sh) < 250.0f, line);
     for (float t = 0; t < 5.0f; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); fx_update(1.0f / 60.0f); update_camera(1.0f / 60.0f); }
     red = opponent_of(0);

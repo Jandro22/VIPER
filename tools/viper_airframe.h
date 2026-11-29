@@ -1,18 +1,32 @@
 /* Viewer geometry in body coordinates: +X nose, +Y right, +Z down. */
-static Model showcase_f16;
+typedef struct { Model model; Vector3 center; float normalize; int long_axis; } ShowcaseModel;
+static ShowcaseModel showcase_blue, showcase_red;
+
+static int airframe_try_load(ShowcaseModel* out, const char* path) {
+    if (!FileExists(path)) return 0;
+    Model model = LoadModel(path);
+    if (!IsModelValid(model)) { UnloadModel(model); return 0; }
+    BoundingBox b = GetModelBoundingBox(model);
+    Vector3 extent = Vector3Subtract(b.max, b.min);
+    int axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
+    float length = axis == 0 ? extent.x : axis == 1 ? extent.y : extent.z;
+    out->model = model; out->center = Vector3Scale(Vector3Add(b.min, b.max), .5f);
+    out->normalize = 15.0f / fmaxf(length, .01f); out->long_axis = axis;
+    return 1;
+}
 
 static void airframe_load(void) {
     const char* paths[] = { "assets/models/f16.glb", "assets/models/f16.obj" };
     for (int i = 0; i < 2; i++) {
-        if (!FileExists(paths[i])) continue;
-        Model model = LoadModel(paths[i]);
-        if (IsModelValid(model)) { showcase_f16 = model; return; }
-        UnloadModel(model);
+        if (airframe_try_load(&showcase_blue, paths[i])) break;
     }
+    if (!airframe_try_load(&showcase_red, "assets/models/aggressor.glb") && IsModelValid(showcase_blue.model))
+        airframe_try_load(&showcase_red, paths[0]);
 }
 
 static void airframe_unload(void) {
-    if (IsModelValid(showcase_f16)) UnloadModel(showcase_f16);
+    if (IsModelValid(showcase_blue.model)) UnloadModel(showcase_blue.model);
+    if (IsModelValid(showcase_red.model)) UnloadModel(showcase_red.model);
 }
 
 static void airframe_quad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color color, int two_sided) {
@@ -54,15 +68,27 @@ static void draw_jet(const Pose* p, float scale, const JetState* jet) {
     Color accent = red ? (Color){ 39, 46, 54, 255 } : (Color){ 88, 99, 110, 255 };
     Color flash = red ? (Color){ 234, 70, 36, 255 } : (Color){ 57, 106, 190, 255 };
     Color radome = { 60, 65, 72, 255 }, frame = { 42, 47, 54, 255 };
-    if (IsModelValid(showcase_f16)) {
-        /* Imported models use meters, Y up and the nose pointing along -Z. */
-        Vector3 origin = B(0,0,0), x = Vector3Subtract(B(0,1,0), origin);
-        Vector3 y = Vector3Subtract(B(0,0,-1), origin), z = Vector3Subtract(B(-1,0,0), origin);
-        Matrix world = { .m0=x.x, .m1=x.y, .m2=x.z, .m4=y.x, .m5=y.y, .m6=y.z,
-                         .m8=z.x, .m9=z.y, .m10=z.z, .m12=origin.x, .m13=origin.y, .m14=origin.z, .m15=1 };
-        Matrix transform = MatrixMultiply(showcase_f16.transform, world);
-        for (int i = 0; i < showcase_f16.meshCount; i++)
-            DrawMesh(showcase_f16.meshes[i], showcase_f16.materials[showcase_f16.meshMaterial[i]], transform);
+    ShowcaseModel* sm = red ? &showcase_red : &showcase_blue;
+    if (IsModelValid(sm->model)) {
+        /* Normalize arbitrary artist units to a 15 m fighter and align the longest source axis to body-forward. */
+        float ns = sm->normalize;
+        Vector3 origin = B(0,0,0), sx, sy, sz;
+        if (sm->long_axis == 2) { /* common glTF convention: nose -Z, Y up */
+            sx=Vector3Scale(Vector3Subtract(B(0,1,0),origin),ns);
+            sy=Vector3Scale(Vector3Subtract(B(0,0,-1),origin),ns);
+            sz=Vector3Scale(Vector3Subtract(B(-1,0,0),origin),ns);
+        } else { /* common aerospace convention: nose +X, Z up */
+            sx=Vector3Scale(Vector3Subtract(B(1,0,0),origin),ns);
+            sy=Vector3Scale(Vector3Subtract(B(0,-1,0),origin),ns);
+            sz=Vector3Scale(Vector3Subtract(B(0,0,-1),origin),ns);
+        }
+        Vector3 o = Vector3Subtract(origin, Vector3Add(Vector3Scale(sx,sm->center.x),
+                    Vector3Add(Vector3Scale(sy,sm->center.y),Vector3Scale(sz,sm->center.z))));
+        Matrix world = { .m0=sx.x, .m1=sx.y, .m2=sx.z, .m4=sy.x, .m5=sy.y, .m6=sy.z,
+                         .m8=sz.x, .m9=sz.y, .m10=sz.z, .m12=o.x, .m13=o.y, .m14=o.z, .m15=1 };
+        Matrix transform = MatrixMultiply(sm->model.transform, world);
+        for (int i = 0; i < sm->model.meshCount; i++)
+            DrawMesh(sm->model.meshes[i], sm->model.materials[sm->model.meshMaterial[i]], transform);
     } else {
         static const float hull[][4] = {
             { 4.65f, .03f, .55f, .56f }, { 2.75f, .02f, .78f, .80f }, { .6f, .06f, .96f, .97f },

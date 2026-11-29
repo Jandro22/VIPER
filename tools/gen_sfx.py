@@ -141,6 +141,16 @@ def main():
     tt = t(d)
     wh = band(pink(d), 300, 6000) * np.exp(-((tt - 0.6) / 0.25) ** 2)
     save("whoosh.wav", norm(wh, 0.8))
+    # restrained tactical UI ticks: a short glassy hover transient and a firmer two-tone commit click
+    d = 0.055
+    tt = t(d)
+    hover = (np.sin(2 * np.pi * 1480 * tt) + 0.35 * np.sin(2 * np.pi * 2960 * tt)) * env_exp(d, 0.014, 0.0004)
+    save("ui_hover.wav", norm(hover, 0.28))
+    d = 0.085
+    tt = t(d)
+    click = (np.sin(2 * np.pi * 780 * tt) + 0.55 * np.sin(2 * np.pi * 1170 * tt)) * env_exp(d, 0.022, 0.0003)
+    click += band(white(d), 1800, 7000) * env_exp(d, 0.006, 0.0002) * 0.18
+    save("ui_click.wav", norm(click, 0.38))
 
 
 if __name__ == "__main__":

@@ -194,7 +194,24 @@ static void render(void) {
     rlDrawRenderBatchActive();
     if (IsShaderValid(unit_shader)) EndShaderMode();
     rlDrawRenderBatchActive();
-    if (fx_ready) fx_draw(g_cam); else draw_blasts(g_cam, GetFrameTime());
+    if (fx_ready) {
+        EndMode3D();
+        EndTextureMode();
+        fx_cloud_render(g_cam);
+        BeginTextureMode(scene_rt);
+        BeginBlendMode(BLEND_ALPHA_PREMULTIPLY);
+        DrawTexturePro(cloud_rt.texture,
+            (Rectangle){0,0,(float)cloud_rt.texture.width,-(float)cloud_rt.texture.height},
+            (Rectangle){0,0,(float)fx_w,(float)fx_h}, (Vector2){0}, 0, WHITE);
+        EndBlendMode();
+        BeginMode3D(g_cam);
+        fx_draw(g_cam);
+    } else {
+        rlDisableDepthMask();
+        draw_blasts(g_cam, GetFrameTime());
+        rlDrawRenderBatchActive();
+        rlEnableDepthMask();
+    }
     rlEnableBackfaceCulling();
     EndMode3D();
     if (fx_ready) { EndTextureMode(); BeginDrawing(); ClearBackground(BLACK); fx_bloom_composite(); }
@@ -226,15 +243,17 @@ static void render(void) {
             if (g_tele && red >= 0) telemetry_panel(red, W - 320, 226, "RED");
             DrawText(TextFormat("SPECTATE  %s  |  camera: %s", MODE_NAMES[g_mode], g_spec_cam == 0 ? "BLUE" : g_spec_cam == 1 ? "RED" : "ORBIT"), 20, 16, 18, RAYWHITE);
         } else if (g_tele && red >= 0) telemetry_panel(red, W - 320, 20, "ENEMY NEURAL BRAIN  [T]");
+        else if (!g_spectate) DrawText("[T] AI TELEMETRY", W - MeasureText("[T] AI TELEMETRY", 11) - 18, 14, 11, (Color){ 150, 205, 215, 120 });
         if (g_state == ST_COUNTDOWN) {
             const char* t = g_count > 2 ? "3" : g_count > 1 ? "2" : "1";
             DrawText(t, W / 2 - MeasureText(t, 110) / 2, H / 2 - 160, 110, HY);
             DrawText("WEAPONS HOLD", W / 2 - MeasureText("WEAPONS HOLD", 24) / 2, H / 2 - 40, 24, HY);
         } else if (g_state == ST_PLAYING && g_match_t < 1.2f) {
-            int ey = H / 2 - 300; if (ey < 50) ey = 50;
-            DrawRectangle(W / 2 - 72, ey, 144, 30, (Color){ 8, 14, 22, 150 });
-            DrawRectangleLines(W / 2 - 72, ey, 144, 30, (Color){ 140, 195, 225, 100 });
-            DrawText("ENGAGE", W / 2 - MeasureText("ENGAGE", 17) / 2, ey + 6, 17, HY);
+            float life=vclampf(g_match_t/1.2f,0,1),wipe=vclampf(life/.28f,0,1),fade=vclampf((1.f-life)/.28f,0,1);
+            wipe=wipe*wipe*(3.f-2.f*wipe); fade=fade*fade*(3.f-2.f*fade);
+            int ey=72, half=(int)(150*wipe); Color ac=(Color){125,226,242,(unsigned char)(220*fade)};
+            DrawLine(W/2-half-92,ey+10,W/2-92,ey+10,ac); DrawLine(W/2+92,ey+10,W/2+half+92,ey+10,ac);
+            DrawText("// WEAPONS FREE //",W/2-MeasureText("// WEAPONS FREE //",15)/2,ey,15,ac);
         }
         if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) DrawText(TextFormat("%d:%02d", (int)g_match_t / 60, (int)g_match_t % 60), W / 2 - 24, 16, 22, RAYWHITE);
         if (g_result && g_state == ST_PLAYING) DrawText(g_result, W / 2 - MeasureText(g_result, 64) / 2, H / 3, 64, !strcmp(g_result, "VICTORY") ? HY : HR);
@@ -281,6 +300,18 @@ int main(int argc, char** argv) {
     if (test_tr) return run_transition_test();
     viewer_reset_match(mode, DIFF_ACE, 1, ST_MENU);
     if (shot) {
+        Vector3 low_camera = {0};
+        if (!strcmp(shot_state, "cloud-low")) {
+            float nearest = 1e30f;
+            for (int a = -28; a <= 28; ++a) for (int b = -28; b <= 28; ++b) {
+                float x = a * 500.0f, y = b * 500.0f;
+                float dist = x*x + y*y;
+                if (dist < nearest && viper_ground_height(&env.world,x,y) < -40.0f) {
+                    nearest = dist;
+                    low_camera = ned2r(v3(x,y,-850.0f));
+                }
+            }
+        }
         if (!strcmp(shot_state, "duel") || !strcmp(shot_state, "pause") || !strcmp(shot_state, "debrief")) viewer_reset_match(mode, diff, 0, ST_COUNTDOWN);
         else if (!strcmp(shot_state, "spectate")) viewer_reset_match(mode, diff, 1, ST_COUNTDOWN);
         for (float t = 0; t < shot_s; t += 1.0f / 60.0f) { step_state(1.0f / 60.0f); update_viewer_effects(1.0f / 60.0f); update_camera(1.0f / 60.0f); }
@@ -291,10 +322,35 @@ int main(int argc, char** argv) {
         printf("state %d  t %.1f s  result %s  jets alive %d/%d  dist %.0f m\n", g_state, g_match_t, g_result ? g_result : "-", env.jets[0].alive,
                opponent_of(0) >= 0, opponent_of(0) >= 0 ? v3len(v3sub(env.jets[0].rb.pos, env.jets[opponent_of(0)].rb.pos)) : -1.0f);
         double t0 = GetTime(); int frames = getenv("VIPER_FRAMES") ? atoi(getenv("VIPER_FRAMES")) : 4;
-        for (int k = 0; k < frames; k++) { if (k > 3 && g_state != ST_PAUSED) { step_state(1.0f / 60.0f); update_viewer_effects(1.0f / 60.0f); } update_camera(1.0f / 60.0f); render(); }
+        for (int k = 0; k < frames; k++) {
+            if (k > 3 && g_state != ST_PAUSED) {
+                step_state(1.0f / 60.0f);
+                update_viewer_effects(1.0f / 60.0f);
+            }
+            update_camera(1.0f / 60.0f);
+            if (!strcmp(shot_state, "cloud-low")) {
+                g_cam.position = low_camera;
+                g_cam.target = Vector3Add(low_camera, (Vector3){1200, 1650, -2000});
+                g_cam.up = (Vector3){0,1,0};
+            }
+            render();
+        }
         printf("rendered %d frames, %.2f ms per frame (simulation included)\n", frames, (GetTime() - t0) * 1000.0 / frames);
+        if (fx_ready && !strcmp(shot_state, "cloud-low") && getenv("VIPER_CLOUD_COVERAGE")) {
+            Image cloud = LoadImageFromTexture(cloud_rt.texture);
+            if (cloud.data && cloud.format == PIXELFORMAT_UNCOMPRESSED_R16G16B16A16) {
+                const unsigned short* pixels = cloud.data;
+                int covered = 0, count = cloud.width * cloud.height;
+                /* Cloud alpha is nonnegative. Binary16 values in this range sort
+                 * by their bit patterns, and 0x3400 represents 0.25. */
+                for (int i = 0; i < count; ++i) covered += pixels[4*i+3] >= 0x3400;
+                printf("below-deck viewport cloud coverage (opacity >= 25%%): %.1f%%\n",
+                       100.0 * covered / count);
+            }
+            if (cloud.data) UnloadImage(cloud);
+        }
         TakeScreenshot(shot);
-        fx_unload(); renderer_unload(); CloseWindow(); viper_nn_free(nn);
+        ui_unload(); fx_unload(); renderer_unload(); CloseWindow(); viper_nn_free(nn);
         return 0;
     }
     while (!WindowShouldClose() && !g_quit) {
@@ -315,7 +371,7 @@ int main(int argc, char** argv) {
         audio_update(dt, g_cam, (g_spectate || g_state == ST_MENU) ? follow_jet() : 0, g_state == ST_PLAYING || g_state == ST_COUNTDOWN || g_state == ST_MENU);
         render();
     }
-    audio_unload(); fx_unload(); renderer_unload(); CloseWindow();
+    audio_unload(); ui_unload(); fx_unload(); renderer_unload(); CloseWindow();
     viper_nn_free(nn);
     return 0;
 }
