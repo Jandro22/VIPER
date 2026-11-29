@@ -3,7 +3,7 @@
 Everything is built from shaped noise (white / pink / brown through band filters), decaying envelopes, smooth sine tones and
 sub-bass transients - no square or sawtooth waves.  Drop real recordings with the same file names into assets/sfx/ to
 replace any of them; the viewer loads whatever is there at start-up.
-usage: python tools/gen_sfx.py [out_dir] [--tactical-only]"""
+usage: python tools/gen_sfx.py [out_dir] [--tactical-only | --atmosphere-only]"""
 import os
 import sys
 
@@ -13,7 +13,7 @@ from scipy.io import wavfile
 
 SR = 44100
 rng = np.random.default_rng(1234)
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "sfx")
+OUT = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "sfx")
 
 
 def t(sec):
@@ -152,6 +152,65 @@ def main():
     click += band(white(d), 1800, 7000) * env_exp(d, 0.006, 0.0002) * 0.18
     save("ui_click.wav", norm(click, 0.38))
     tactical_audio()
+    atmosphere_audio()
+
+
+def atmosphere_audio():
+    """radio squelch, cloud wind rush and the ambient score (own seed: the older files stay bit-identical)"""
+    global rng
+    rng = np.random.default_rng(9009)
+    # squelch: a key click, a short burst of band-limited static, a softer tail click
+    d = 0.14
+    tt = t(d)
+    static = band(white(d), 700, 3800) * np.where(tt < 0.095, 1.0, np.exp(-(tt - 0.095) / 0.008)) * (1 - np.exp(-tt / 0.002))
+    key = band(white(d), 1800, 6500) * env_exp(d, 0.004, 0.0002) * 2.2
+    tail = np.zeros_like(tt)
+    i0 = int(0.1 * SR)
+    tail[i0:] = band(white(d), 1200, 5000)[:len(tt) - i0] * env_exp(d, 0.005, 0.0002)[:len(tt) - i0] * 1.5
+    save("radio_click.wav", norm(static * 0.55 + key + tail, 0.42))
+    # wind rush inside cloud: broad pink noise with slow gusts
+    d = 6.0
+    tt = t(d)
+    gust = 1 + 0.28 * np.sin(2 * np.pi * tt * 2 / 5.75) + 0.17 * np.sin(2 * np.pi * tt * 7 / 5.75 + 1.7)
+    rush = band(pink(d), 220, 2600) * gust + 0.45 * band(brown(d), 60, 300) + 0.12 * band(white(d), 4000, 9000) * gust
+    save("wind_rush.wav", norm(loopable(rush), 0.75))
+    # pad: a low D-minor stack of detuned sines with slow swells; every partial and swell completes whole cycles in the loop
+    length = 16.0
+    tt = t(length)
+
+    def loop_f(f):
+        return round(f * length) / length
+
+    pad = np.zeros_like(tt)
+    voices = [(36.71, 1.00, 1, 0.0), (73.42, 0.75, 2, 1.3), (110.0, 0.46, 3, 2.1), (146.83, 0.30, 1, 4.0),
+              (174.61, 0.20, 2, 0.7), (220.0, 0.11, 3, 5.2)]
+    for f, amp, swell, phase in voices:
+        for detune in (-0.19, 0.0, 0.23):
+            fq = loop_f(f + detune)
+            tone = np.sin(2 * np.pi * fq * tt + phase) + 0.12 * np.sin(2 * np.pi * loop_f(2 * (f + detune)) * tt + 2 * phase)
+            pad += amp * tone * (0.68 + 0.32 * np.sin(2 * np.pi * swell * tt / length + phase + 9 * detune)) / 3
+    air = loopable(band(white(length + 0.5), 280, 900, 2), 0.5)
+    pad += 0.035 * air * (0.6 + 0.4 * np.sin(2 * np.pi * 2 * tt / length))
+    save("music_pad.wav", norm(pad, 0.55))
+    # pulse: a soft two-beat low heartbeat at 80 bpm with a faint muted tick on the off-beat
+    length = 12.0
+    pulse = np.zeros(int(length * SR))
+
+    def place(at, sound):
+        i = int(at * SR)
+        n = min(len(sound), len(pulse) - i)
+        pulse[i:i + n] += sound[:n]
+
+    for beat in range(16):
+        base = beat * 0.75
+        for offset, gain, f0 in ((0.0, 1.0, 55.0), (0.19, 0.55, 49.0)):
+            u = t(0.34)
+            thump = np.sin(2 * np.pi * np.cumsum(f0 * (1 + 0.5 * np.exp(-u / 0.03))) / SR) * env_exp(0.34, 0.085, 0.012)
+            place(base + offset, gain * thump)
+        place(base + 0.375, 0.07 * band(white(0.06), 900, 2400) * env_exp(0.06, 0.012, 0.002))
+    drone = np.sin(2 * np.pi * (round(73.42 * length) / length) * t(length))
+    pulse += 0.10 * drone * (0.5 - 0.5 * np.cos(2 * np.pi * t(length) / 0.75))
+    save("music_pulse.wav", norm(pulse, 0.7))
 
 
 def tactical_audio():
@@ -168,4 +227,9 @@ def tactical_audio():
 
 
 if __name__ == "__main__":
-    tactical_audio() if "--tactical-only" in sys.argv else main()
+    if "--tactical-only" in sys.argv:
+        tactical_audio()
+    elif "--atmosphere-only" in sys.argv:
+        atmosphere_audio()
+    else:
+        main()

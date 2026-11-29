@@ -1,6 +1,7 @@
 /* viewer_game.inc - included by viper_viewer.c: the 1v1 neural-AI dogfight showcase.
  *   states: MENU (live AI-vs-AI cinematic behind the menu) -> COUNTDOWN (3 s, weapons held) -> PLAYING <-> PAUSED -> DEBRIEF;
- *   modes: WVR dogfight (9 km neutral merge, Fox-2 + guns), BVR to merge (32 km, full loadout), Ace Gauntlet (mixed arena);
+ *   modes: WVR dogfight (13 km bracket entry, Fox-2 + guns), BVR to merge (32 km, full loadout), Ace Gauntlet (three named
+ *   aces one after another, repair between waves), 2v2 Furball (player and a neural wingman against two bandits);
  *   difficulty: ROOKIE = scripted red, VETERAN = the brain with 3 decisions (0.6 s) of reaction latency, ACE = the brain;
  *   spectate: brain vs brain (or vs script) with Blue / Red / orbit cameras and the live brain telemetry panel.
  * The circling fix: when two AI jets lock into a level turning circle with nobody able to shoot, the one that has turned
@@ -19,17 +20,22 @@ enum { ST_MENU = 0, ST_COUNTDOWN, ST_PLAYING, ST_PAUSED, ST_DEBRIEF, ST_KILLCAM,
 static void replay_reset(void);
 static void replay_open(int end);
 static void replay_decision(int jet, const ViperNetTrace* trace);
-enum { MODE_WVR = 0, MODE_BVR, MODE_GAUNTLET };
+enum { MODE_WVR = 0, MODE_BVR, MODE_GAUNTLET, MODE_FURBALL, MODE_COUNT };
 enum { DIFF_ROOKIE = 0, DIFF_VETERAN, DIFF_ACE };
-static const char* MODE_NAMES[3] = { "WVR DOGFIGHT", "BVR TO MERGE", "ACE GAUNTLET" };
+static const char* MODE_NAMES[MODE_COUNT] = { "WVR DOGFIGHT", "BVR TO MERGE", "ACE GAUNTLET", "2V2 FURBALL" };
 static const char* DIFF_NAMES[3] = { "ROOKIE", "VETERAN", "VIPER NEURAL ACE" };
+/* the gauntlet ladder: one new opponent per wave */
+static const struct { const char* name; const char* tag; int brain, latency, aim9; uint8_t livery; } ACES[3] = {
+    { "KESTREL-1",  "SCRIPTED ROOKIE",        0, 0, 2,        LIV_KESTREL },
+    { "VANGUARD-1", "VETERAN / 0.6 S REACTION", 1, 3, WVR_AIM9, LIV_SPLINTER },
+    { "SOL-1",      "NEURAL ACE",             1, 0, WVR_AIM9, LIV_BOSS },
+};
+#define WAVE_CLEAR_S 4.5f
 
-static int g_state = ST_MENU, g_weapon_sel_unused, g_mode = MODE_WVR, g_diff = DIFF_ACE, g_spectate = 0, g_spec_red_script = 0, g_menu_page = 0;
+static int g_state = ST_MENU, g_mode = MODE_WVR, g_diff = DIFF_ACE, g_spectate = 0, g_spec_red_script = 0, g_menu_page = 0;
 static int g_debug = 0, g_tele = 0, g_tele_user_override = 0, g_invert = 0, g_spec_cam = 0, g_zoom;
 static int g_player_cam, g_rack_ir, g_rack_radar;
-static int g_radio_enabled = 1, radio_state;
-static float radio_until, radio_next;
-static const char* radio_line;
+static int g_radio_enabled = 1;
 static int g_seeker_state, g_seeker_target = -1;
 static int g_seeker_weapon = -1;
 static float g_seeker_dwell, g_hit_until;
@@ -39,11 +45,23 @@ static float g_sens = 1.0f, g_fov = 62.0f, g_count = 0.0f, g_match_t = 0.0f, g_e
 static const char* g_result = NULL;
 static char g_cause[64];
 static int g_shots, g_hits, g_quit;
-static float g_peak_g, g_gun_fired_t = -99.0f;
-static float g_closest_merge, aftermath_t, aftermath_smoke;
-static int aftermath_valid;
-static Vector3 aftermath_origin, aftermath_velocity;
-static Quat aftermath_attitude;
+static int g_msl_fired, g_splashes, g_rank = -1, g_new_best;
+static float g_peak_g, g_gun_fired_t = -99.0f, g_gun_t[VIPER_MAX_JETS];
+static float g_closest_merge, aftermath_t;
+static int aftermath_valid, aftermath_wreck = -1;
+static int g_wave = 1; static float g_wave_wait;
+static char g_banner[96], g_banner_sub[96]; static float g_banner_t, g_banner_life; static Color g_banner_col;
+static int g_friendly_collisions; static float g_min_friendly_sep = 1e30f;
+static int g_force_kill = -1;                  /* tests only: shoot this jet down on the next step */
+
+static void banner(const char* main_line, const char* sub_line, Color col, float life) {
+    snprintf(g_banner, sizeof g_banner, "%s", main_line); snprintf(g_banner_sub, sizeof g_banner_sub, "%s", sub_line);
+    g_banner_col = col; g_banner_t = 0; g_banner_life = life;
+}
+
+#include "viewer_profile.inc"
+#include "viewer_radio.inc"
+#include "viewer_mcam.inc"
 
 /* ------------------------------------------------------------------ AI pilots */
 typedef struct {
@@ -58,6 +76,7 @@ typedef struct {
 } GamePilot;
 static GamePilot gp;
 static void graph_reset(void);
+static void graph_reset_jet(int jet);
 static float g_vol_master, g_vol_sfx; static void audio_reset(void);
 
 static int opponent_of(int jet) {
@@ -68,6 +87,17 @@ static int opponent_of(int jet) {
         if (d < bd) { bd = d; best = i; }
     }
     return best;
+}
+/* the jet's radar target when it is a live enemy, else the nearest bandit */
+static int target_of(int jet) {
+    int t = env.jets[jet].target;
+    if (t >= 0 && t < env.n_jets && env.jets[t].alive && env.jets[t].team != env.jets[jet].team) return t;
+    return opponent_of(jet);
+}
+static int jets_alive(int team) {
+    int n = 0;
+    for (int i = 0; i < env.n_jets; i++) n += env.jets[i].alive && env.jets[i].team == team;
+    return n;
 }
 
 /* Two equal pilots in a level turning fight can chase each other's tails forever: neither ever gets the nose on.  When an
@@ -97,6 +127,47 @@ static void stalemate_breaker(ViperEnv* e, int jet, int32_t* act) {
     }
 }
 
+/* Formation safety on top of the core Auto-ACAS (which only reacts in the last second or so): an AI jet that is closing on a
+ * friendly steers away from it, the higher one up and the lower one down.  It works through the same action heads the
+ * pilot uses, so physics and the flight-control stack are untouched.  Returns 1 while it is steering. */
+static int wingman_deconflict(ViperEnv* e, int jet, int32_t* act) {
+    const JetState* j = &e->jets[jet];
+    Vec3 vh = v3scale(j->rb.vel, 1.0f / fmaxf(v3len(j->rb.vel), 1.0f));
+    int worst = -1; float urgency = 0; Vec3 miss_w = v3(0, 0, 0);
+    for (int k = 0; k < e->n_jets; k++) {
+        const JetState* o = &e->jets[k];
+        if (k == jet || !o->alive || o->team != j->team) continue;
+        Vec3 r = v3sub(o->rb.pos, j->rb.pos), dv = v3sub(o->rb.vel, j->rb.vel);
+        float range = v3len(r);
+        if (range > 1600.0f) continue;
+        float t = vclampf(-v3dot(r, dv) / fmaxf(v3dot(dv, dv), 1.0f), 0.0f, 5.0f);
+        Vec3 miss = v3add(r, v3scale(dv, t));
+        float md = v3len(miss);
+        if (!(range < 260.0f || (md < 260.0f && v3dot(r, dv) < 0))) continue;
+        float u = (260.0f - fminf(md, range)) / 260.0f + (5.0f - t) / 5.0f + 0.01f;
+        if (u > urgency) { urgency = u; worst = k; miss_w = miss; }
+    }
+    if (worst < 0) return 0;
+    const JetState* o = &e->jets[worst];
+    float dz = j->rb.pos.z - o->rb.pos.z;                                      /* NED: negative = we are higher */
+    float vertical = dz < -5.0f ? 1.0f : dz > 5.0f ? -1.0f : (jet > worst ? 1.0f : -1.0f);
+    if (vertical < 0 && j->agl < 900.0f) vertical = 1.0f;
+    Vec3 away = v3scale(miss_w, -1.0f);
+    away = v3sub(away, v3scale(vh, v3dot(away, vh)));
+    if (v3len(away) < 8.0f) { Vec3 rt = v3(-vh.y, vh.x, 0); away = v3scale(rt, jet > worst ? 1.0f : -1.0f); }
+    away = v3scale(away, 1.0f / fmaxf(v3len(away), 1e-3f));
+    Vec3 want = v3add(vh, v3add(v3scale(away, 0.55f), v3(0, 0, -0.45f * vertical)));
+    want = v3scale(want, 1.0f / fmaxf(v3len(want), 1e-3f));
+    Vec3 right, up; float pole = 0;
+    viper_frame_basis(vh, viper_lift_axis(j, vh), e->frame_cfg, &right, &up, &pole);
+    float az = atan2f(v3dot(want, right), v3dot(want, vh)), el = asinf(vclampf(v3dot(want, up), -1.0f, 1.0f));
+    int baz = 0, bel = 0; float da = 1e9f, de = 1e9f;
+    for (int k = 0; k < VIPER_N_DAZ; k++) if (fabsf(viper_daz_rad(k) - az) < da) { da = fabsf(viper_daz_rad(k) - az); baz = k; }
+    for (int k = 0; k < VIPER_N_DEL; k++) if (fabsf(viper_del_rad(k) - el) < de) { de = fabsf(viper_del_rad(k) - el); bel = k; }
+    act[A_REF] = REF_OWN_VEL; act[A_DAZ] = baz; act[A_DEL] = bel; act[A_GFRAC] = VIPER_N_GFRAC - 1;
+    return 1;
+}
+
 static void game_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
     (void)user;
     if (gp.brainy[jet]) {
@@ -112,6 +183,7 @@ static void game_hook(ViperEnv* e, int jet, int32_t* act, void* user) {
         else { memcpy(act, gp.hist[jet][0], sizeof(now)); memmove(gp.hist[jet][0], gp.hist[jet][1], sizeof(gp.hist[jet][0]) * (size_t)(L - 1)); memcpy(gp.hist[jet][L - 1], now, sizeof(now)); }
     }
     if (gp.brainy[jet]) stalemate_breaker(e, jet, act);
+    wingman_deconflict(e, jet, act);
     if (gp.hold) {                                                     /* countdown: straight and level, weapons held */
         act[A_WPN] = 0; act[A_REF] = REF_OWN_VEL; act[A_DAZ] = VIPER_DAZ_ZERO; act[A_DEL] = VIPER_DEL_ZERO; act[A_SPEED] = SPD_440; act[A_CM] = 0;
     }
@@ -131,31 +203,64 @@ static void place_jet(int i, float x, float y, float alt, float hdg, int amraam,
     viper_fpec_reset(&env.fpec[i], j); viper_fcc_reset(&env, i);
 }
 
+static void engage_intent(int i, int target) {
+    if (target < 0) return;
+    CommanderIntent* in = &env.agent[i].intent;
+    in->mode = MODE_ENGAGE_AIR; in->roe = 1; in->override_ok = 1; in->aggr = 0.7f;
+    in->wp = env.jets[target].rb.pos; in->des_alt = -env.jets[i].rb.pos.z; in->des_speed = 221;
+}
+
+/* clear a jet slot's pilot memory (new match, or a new ace taking over the slot) */
+static void gp_reset_jet(int i) {
+    gp.brain.tick[i] = 0; gp.brain.seen[i] = 0; memset(gp.brain.h[i], 0, sizeof gp.brain.h[i]);
+    memset(&gp.trace[i], 0, sizeof gp.trace[i]); memset(gp.hist[i], 0, sizeof gp.hist[i]); memset(gp.last[i], 0, sizeof gp.last[i]);
+    gp.hist_n[i] = 0; gp.yaw_prev[i] = gp.turn_s[i] = gp.brk[i] = gp.cool[i] = 0; gp.turn_sign[i] = 0;
+    gp.gun_prev[i] = env.jets[i].gun_rounds;
+}
+
+static void assign_ace(int slot, int wave) {
+    gp.brainy[slot] = (uint8_t)(nn && ACES[wave - 1].brain);
+    gp.latency[slot] = (uint8_t)ACES[wave - 1].latency;
+    snprintf(g_callsign[slot], sizeof g_callsign[slot], "%s", ACES[wave - 1].name);
+    g_livery[slot] = ACES[wave - 1].livery;
+}
+
 static void duel_start(int mode, int diff, int spectate) {
     g_mode = mode; g_diff = diff; g_spectate = spectate;
-    scen_idx = mode == MODE_BVR ? SCEN_BVR : (mode == MODE_WVR ? SCEN_WVR : SCEN_MIXED); level = mode == MODE_GAUNTLET ? 3 : 2;
+    scen_idx = mode == MODE_BVR ? SCEN_BVR : SCEN_WVR; level = 2;
     seed++;
     use_nn = 0; red_nn = 0;
-    sim_reset();
+    int team_size = mode == MODE_FURBALL ? 2 : 1;
+    g_sim_agents = team_size; sim_reset(); g_sim_agents = 1;
     showcase_terrain_apply();
-    if (mode != MODE_GAUNTLET) {
-        int red = -1;
-        for (int i = 1; i < env.n_jets; i++) if (env.jets[i].team == 1 && red < 0) red = i; else if (i != 0) env.jets[i].alive = 0;
-        float sep = mode == MODE_WVR ? 13000.0f : 32000.0f;
-        float x0 = env.jets[0].rb.pos.x, y0 = env.jets[0].rb.pos.y, hdg = (float)(seed % 360) * DEG2RAD;
-        float top = 0.0f;                                              /* clear the highest ground on the way */
-        for (float t = -0.4f; t <= 1.4f; t += 0.02f) top = fmaxf(top, viper_ground_height(&env.world, x0 + cosf(hdg) * sep * t, y0 + sinf(hdg) * sep * t));
-        float alt = fmaxf(4500.0f + (float)(seed % 1000), top + 1800.0f);
-        /* bracket entry: both jets point 35-45 deg off the line of sight, to opposite sides, so neither starts in the
-         * other's lock cone; the 3 s hold keeps seekers cold, and both must turn in to earn the first lock */
-        float off = (35.0f + (float)(seed % 11)) * DEG2RAD * ((seed & 1) ? 1.0f : -1.0f);
-        int am = mode == MODE_BVR ? 4 : 0;
-        place_jet(0, x0, y0, alt, hdg + off, am, WVR_AIM9);
-        if (red >= 0) place_jet(red, x0 + cosf(hdg) * sep, y0 + sinf(hdg) * sep, alt, hdg + PI_F + off, am, WVR_AIM9);
-        for (int i = 0; i < env.n_jets; i++) if (env.jets[i].alive) {
-            int o = i == 0 ? red : 0;
-            if (o >= 0) { env.agent[i].intent.mode = MODE_ENGAGE_AIR; env.agent[i].intent.roe = 1; env.agent[i].intent.wp = env.jets[o].rb.pos; env.agent[i].intent.des_alt = alt; env.agent[i].intent.des_speed = 221; }
+    int red[2] = { -1, -1 }, n_red = 0;
+    for (int i = team_size; i < env.n_jets; i++) {
+        if (env.jets[i].team == 1 && n_red < team_size) red[n_red++] = i; else env.jets[i].alive = 0;
+    }
+    float sep = mode == MODE_BVR ? 32000.0f : 13000.0f;
+    float x0 = env.jets[0].rb.pos.x, y0 = env.jets[0].rb.pos.y, hdg = (float)(seed % 360) * DEG2RAD;
+    float top = 0.0f;                                                  /* clear the highest ground on the way */
+    for (float t = -0.4f; t <= 1.4f; t += 0.02f) top = fmaxf(top, viper_ground_height(&env.world, x0 + cosf(hdg) * sep * t, y0 + sinf(hdg) * sep * t));
+    float alt = fmaxf(4500.0f + (float)(seed % 1000), top + 1800.0f);
+    /* bracket entry: both sides point 35-45 deg off the line of sight, to opposite sides, so neither starts in the
+     * other's lock cone; the 3 s hold keeps seekers cold, and both must turn in to earn the first lock */
+    float off = (35.0f + (float)(seed % 11)) * DEG2RAD * ((seed & 1) ? 1.0f : -1.0f);
+    int am = mode == MODE_BVR ? 4 : 0;
+    for (int side = 0; side < 2; side++) {
+        float h = hdg + off + (side ? PI_F : 0.0f);
+        float lx = x0 + (side ? cosf(hdg) * sep : 0.0f), ly = y0 + (side ? sinf(hdg) * sep : 0.0f);
+        for (int k = 0; k < team_size; k++) {
+            int i = side ? red[k] : k;
+            if (i < 0) continue;
+            /* second ship: 700 m abeam, 350 m in trail, 150 m high */
+            float x = lx + k * (-sinf(h) * 700.0f - cosf(h) * 350.0f), y = ly + k * (cosf(h) * 700.0f - sinf(h) * 350.0f);
+            place_jet(i, x, y, alt + k * 150.0f, h, am, mode == MODE_GAUNTLET && side ? ACES[0].aim9 : WVR_AIM9);
         }
+    }
+    for (int k = 0; k < team_size; k++) {
+        if (red[k] < 0) continue;
+        engage_intent(k, red[k]);
+        engage_intent(red[k], k);
     }
     snapshot_prev();
     memset(&gp, 0, sizeof(gp));
@@ -163,9 +268,15 @@ static void duel_start(int mode, int diff, int spectate) {
     viper_brain_pilot_init(&gp.brain, nn);
     for (int i = 0; i < VIPER_MAX_JETS; i++) {
         int blue = env.jets[i].team == 0;
-        gp.brainy[i] = nn && (blue ? spectate : (spectate ? !g_spec_red_script : diff != DIFF_ROOKIE));
-        gp.latency[i] = (!blue && !spectate && diff == DIFF_VETERAN) ? 3 : 0;
+        gp.brainy[i] = (uint8_t)(nn && (blue ? spectate || i > 0 : (spectate ? !g_spec_red_script : diff != DIFF_ROOKIE)));
+        gp.latency[i] = (uint8_t)((!blue && !spectate && diff == DIFF_VETERAN) ? 3 : 0);
+        gp.gun_prev[i] = env.jets[i].gun_rounds;
+        snprintf(g_callsign[i], sizeof g_callsign[i], "%s", i < team_size ? (i ? "VIPER-2" : "VIPER-1") : (i == red[1] ? "CRIMSON-2" : "CRIMSON-1"));
+        g_livery[i] = (uint8_t)(i < team_size ? (i ? LIV_WING : LIV_VIPER) : LIV_CRIMSON);
+        g_gun_t[i] = -99.0f;
     }
+    g_wave = 1; g_wave_wait = 0;
+    if (mode == MODE_GAUNTLET && red[0] >= 0) assign_ace(red[0], 1);
     gp.hold = 1;
     env.live_accum = 0; env.live_phase = 0; env.max_ticks = 100000000u;
     env.player_jet = spectate ? 255 : 0;
@@ -173,7 +284,41 @@ static void duel_start(int mode, int diff, int spectate) {
     viper_set_ai_hook(&env, game_hook, &gp); viper_set_red_hook(&env, game_hook, &gp);
     fx_reset(); clear_trails();
     g_count = 3.0f; g_match_t = 0.0f; g_end_t = -1.0f; g_result = NULL; g_cause[0] = 0; g_shots = g_hits = 0; g_peak_g = 1.0f;
+    g_msl_fired = 0; g_splashes = 0; g_rank = RANK_NONE; g_new_best = 0; g_banner_life = 0;
     g_state = ST_COUNTDOWN;
+}
+
+/* Gauntlet: the next ace arrives 12 km out, nose on, from the side of the map with the most room; the player is repaired
+ * and rearmed in the same breath. */
+static void gauntlet_spawn_wave(int wave) {
+    const int r = 1;
+    JetState* p = &env.jets[0];
+    float cx = env.world.hm_x0 + 0.5f * (env.world.hm_n - 1) * env.world.hm_cell;
+    float cy = env.world.hm_y0 + 0.5f * (env.world.hm_n - 1) * env.world.hm_cell;
+    float dx = cx - p->rb.pos.x, dy = cy - p->rb.pos.y;
+    float bearing = sqrtf(dx * dx + dy * dy) > 9000.0f ? atan2f(dy, dx) : atan2f(p->rb.vel.y, p->rb.vel.x);
+    float sx = p->rb.pos.x + cosf(bearing) * 12000.0f, sy = p->rb.pos.y + sinf(bearing) * 12000.0f;
+    float top = 0.0f;
+    for (float t = 0.0f; t <= 1.0f; t += 0.02f)
+        top = fmaxf(top, viper_ground_height(&env.world, p->rb.pos.x + (sx - p->rb.pos.x) * t, p->rb.pos.y + (sy - p->rb.pos.y) * t));
+    float alt = vclampf(fmaxf(-p->rb.pos.z, top + 1800.0f), top + 1800.0f, fmaxf(top + 1800.0f, 7500.0f));
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) env.missiles[m].active = 0;
+    g_wave = wave;
+    env.jets[r].team = 1; env.jets[r].cm_charges = 30;
+    place_jet(r, sx, sy, alt, bearing + PI_F + 0.5f * ((wave & 1) ? 1.0f : -1.0f), 0, ACES[wave - 1].aim9);
+    gp_reset_jet(r); assign_ace(r, wave);
+    graph_reset_jet(r);
+    engage_intent(r, 0); engage_intent(0, r);
+    env.agent[r].done = 0;
+    p->health = 1.0f; p->n_aim9 = WVR_AIM9; p->gun_rounds = 510; p->cm_charges = 30; p->wpn_cd = 0; p->fuel_kg = fmaxf(p->fuel_kg, 2200.0f);
+    jtrail[r].n = jtrail[r].head = 0;
+    snapshot_prev();
+    char line[96];
+    if (wave == 3) snprintf(line, sizeof line, "// WAVE 3/3 - BOSS INBOUND: %s //", ACES[2].name);
+    else snprintf(line, sizeof line, "// WAVE %d/3 - INBOUND: %s //", wave, ACES[wave - 1].name);
+    banner(line, TextFormat("%s   |   AMMO + HULL RESTORED", ACES[wave - 1].tag), wave == 3 ? RC_BOSS : RC_AWACS, 5.0f);
+    radio_say("AWACS", RC_AWACS, RK_ENTRY, 1.0f, 4, wave == 3 ? "New contact: SOL-1. That is their ace." : TextFormat("New contact: %s, nose on, twelve kilometres.", ACES[wave - 1].name));
+    if (wave == 3) radio_say("SOL-1", RC_BOSS, RK_TAUNT, 1.0f, 4, "Two down. Now show me what you have, Viper.");
 }
 
 /* missile interpolation: the simulator moves missiles at 20 Hz; the display draws them between the last two positions */
@@ -202,14 +347,16 @@ static Vector3 cam_dir, cam_upv;
 static void viewer_reset_match(int mode, int diff, int spectate, int state) {
     replay_reset();
     terrain_dirty = 1;
-    aftermath_valid = 0; aftermath_t = aftermath_smoke = 0;
+    aftermath_valid = 0; aftermath_t = 0; aftermath_wreck = -1;
     g_closest_merge = INFINITY; g_gun_fired_t = -99.0f;
-    radio_state = 0; radio_until = radio_next = 0; radio_line = NULL;
+    radio_reset();
+    mc_reset();
     g_seeker_state = 0; g_seeker_target = -1; g_seeker_weapon = -1; g_seeker_dwell = 0;
     g_hit_until = 0; g_hit_flash = 0;
     g_hit_serial = 0;
     g_zoom = 0;
     g_player_cam = 0;
+    g_spec_cam = 0;
     if (!g_tele_user_override) g_tele = !!spectate;
     duel_start(mode, diff, spectate);
     g_rack_ir = env.jets[0].n_aim9;
@@ -222,24 +369,68 @@ static void viewer_reset_match(int mode, int diff, int spectate, int state) {
 }
 
 /* ------------------------------------------------------------------ simulation step with event detection */
-static int enemies_alive(void) {
-    int n = 0;
-    for (int i = 0; i < env.n_jets; i++) n += env.jets[i].alive && env.jets[i].team == 1;
-    if (g_mode == MODE_GAUNTLET) {
-        for (int s = 0; s < VIPER_MAX_SAMS; s++) n += env.sams[s].alive;
-        for (int g = 0; g < VIPER_MAX_GROUND; g++) n += env.ground[g].alive && env.ground[g].type != GU_FRIENDLY_TROOPS;
+static int enemies_alive(void) { return jets_alive(1); }
+
+/* who brought a jet down: the owner of a missile that was guiding on it and ended this step, else a recent cannon shooter */
+static int find_killer(int victim, const MissileState* before, int* weapon) {
+    *weapon = MSL_NONE;
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* b = &before[m];
+        if (!b->active || b->team == env.jets[victim].team || b->type == MSL_BOMB) continue;
+        int ended = !env.missiles[m].active || env.missiles[m].owner != b->owner;
+        if (ended && v3len(v3sub(env.missiles[m].pos, env.jets[victim].rb.pos)) < 600.0f) { *weapon = b->type; return b->owner; }
     }
-    return n;
+    if (env.jets[victim].crash_reason != CRASH_SHOT) return -1;
+    int best = -1; float bd = 1500.0f;
+    for (int k = 0; k < env.n_jets; k++) {
+        if (env.jets[k].team == env.jets[victim].team || g_match_t - g_gun_t[k] > 0.7f) continue;
+        float d = v3len(v3sub(env.jets[k].rb.pos, env.jets[victim].rb.pos));
+        if (d < bd) { bd = d; best = k; }
+    }
+    return best;
+}
+
+static int find_hit_owner(int victim, const MissileState* before) {
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++)
+        if (before[m].active && !env.missiles[m].active && before[m].target == victim) return before[m].owner;
+    return -1;
+}
+
+static void on_kill(int i, int killer, int weapon) {
+    const JetState* j = &env.jets[i];
+    int shot = j->crash_reason == CRASH_SHOT;
+    if (j->team == 1) {
+        g_splashes++;
+        if (!shot) snprintf(g_cause, sizeof g_cause, "%s CRASHED (%s)", g_callsign[i], j->crash_reason == CRASH_HULL ? "terrain" : "departure");
+        else if (weapon == MSL_AIM9X) snprintf(g_cause, sizeof g_cause, "AIM-9X SPLASH");
+        else if (weapon == MSL_AMRAAM) snprintf(g_cause, sizeof g_cause, "AIM-120 SPLASH");
+        else snprintf(g_cause, sizeof g_cause, killer >= 0 ? "GUNS KILL" : "BANDIT DOWN");
+        int wing = killer == 1 && env.jets[1].team == 0;
+        const char* call = g_mode == MODE_GAUNTLET && g_wave == 3 ? "SPLASH! SOL-1 is down!"
+                           : g_splashes == 1 ? "SPLASH ONE!" : g_splashes == 2 ? "SPLASH TWO!" : "SPLASH THREE!";
+        radio_say(wing ? "VIPER-2" : "AWACS", wing ? RC_WING : RC_AWACS, RK_SPLASH, 1.0f, 5, call);
+        if (g_state == ST_PLAYING && enemies_alive() > 0)
+            banner(TextFormat("// SPLASH: %s //", g_callsign[i]), wing ? "KILL CREDIT: VIPER-2" : g_cause, (Color){ 255, 205, 110, 255 }, 2.6f);
+    } else if (i == 0 && (!g_spectate || jets_alive(0) == 0)) {
+        if (!shot) snprintf(g_cause, sizeof g_cause, j->crash_reason == CRASH_HULL ? "FLEW INTO TERRAIN" : "DEPARTED CONTROLLED FLIGHT");
+        else snprintf(g_cause, sizeof g_cause, "SHOT DOWN BY %s", killer >= 0 ? g_callsign[killer] : "BANDIT");
+    } else {
+        if (jets_alive(0) == 0) snprintf(g_cause, sizeof g_cause, "%s DOWN, NO SURVIVORS", g_callsign[i]);
+        radio_say("AWACS", RC_AWACS, RK_DOWN, 1.0f, 5, TextFormat("%s is down.", g_callsign[i]));
+        if (g_state == ST_PLAYING && jets_alive(0) > 0) banner(TextFormat("// %s DOWN //", g_callsign[i]), "FIGHT ON", RC_BOSS, 2.6f);
+    }
 }
 
 static void game_sim(float dt) {
     if (dt <= 0.0f) return;
     aftermath_valid = 0;
-    uint8_t ja[VIPER_MAX_JETS], sa[VIPER_MAX_SAMS], ga[VIPER_MAX_GROUND]; float hp[VIPER_MAX_JETS];
+    uint8_t ja[VIPER_MAX_JETS], sa[VIPER_MAX_SAMS], ga[VIPER_MAX_GROUND]; float hp[VIPER_MAX_JETS]; int guns_before[VIPER_MAX_JETS];
+    static MissileState mb[VIPER_MAX_MISSILES];
     int msl_before = env.jets[0].n_amraam + env.jets[0].n_aim9 + env.jets[0].n_harm, gun_before = env.jets[0].gun_rounds;
-    for (int i = 0; i < VIPER_MAX_JETS; i++) { ja[i] = env.jets[i].alive; hp[i] = env.jets[i].health; }
+    for (int i = 0; i < VIPER_MAX_JETS; i++) { ja[i] = env.jets[i].alive; hp[i] = env.jets[i].health; guns_before[i] = env.jets[i].gun_rounds; }
     for (int i = 0; i < VIPER_MAX_SAMS; i++) sa[i] = env.sams[i].alive;
     for (int i = 0; i < VIPER_MAX_GROUND; i++) ga[i] = env.ground[i].alive;
+    memcpy(mb, env.missiles, sizeof mb);
     int any_msl = 0;
     for (int m = 0; m < VIPER_MAX_MISSILES; m++) any_msl |= env.missiles[m].active && env.missiles[m].type != MSL_BOMB;
     int guns = 0;
@@ -247,83 +438,115 @@ static void game_sim(float dt) {
     gp.quiet_s = (any_msl || guns) ? 0.0f : gp.quiet_s + dt;
     snapshot_prev();
     viper_step_live(&env, dt);
+    if (g_force_kill >= 0) { viper_jet_damage(&env, g_force_kill, 99.0f, 0); g_force_kill = -1; }
     missile_interp_after_step();
     snapshot_prev();
+    for (int i = 0; i < env.n_jets; i++) if (env.jets[i].gun_rounds < guns_before[i]) g_gun_t[i] = g_match_t;
     if (!g_spectate) {
         int opp = opponent_of(0);
         if (opp >= 0 && env.jets[0].alive)
             g_closest_merge = fminf(g_closest_merge, v3len(v3sub(env.jets[opp].rb.pos, env.jets[0].rb.pos)));
         int msl_after = env.jets[0].n_amraam + env.jets[0].n_aim9 + env.jets[0].n_harm;
-        if (msl_after < msl_before) g_shots += msl_before - msl_after;
+        if (msl_after < msl_before) { g_shots += msl_before - msl_after; g_msl_fired += msl_before - msl_after; }
         if (env.jets[0].gun_rounds < gun_before) { if (g_match_t - g_gun_fired_t > 0.5f) g_shots++; g_gun_fired_t = g_match_t; }
         if (env.jets[0].alive && env.jets[0].nz > g_peak_g) g_peak_g = env.jets[0].nz;
     }
-    for (int i = 0; i < VIPER_MAX_JETS; i++) {
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* ms = &env.missiles[m];
+        if (!ms->active || (mb[m].active && ms->age >= mb[m].age && ms->owner == mb[m].owner)) continue;
+        if (ms->owner == 0) mc_note_launch(m);
+        if (ms->owner == 1 && env.jets[1].team == 0 && ms->type != MSL_BOMB)
+            radio_say("VIPER-2", RC_WING, RK_FOX, 4.0f, 3, ms->type == MSL_AMRAAM ? "FOX THREE!" : "FOX TWO!");
+    }
+    for (int a = 0; a < env.n_jets; a++) for (int b = a + 1; b < env.n_jets; b++) {
+        if (!ja[a] || !ja[b] || env.jets[a].team != env.jets[b].team) continue;
+        float d = v3len(v3sub(env.jets[a].rb.pos, env.jets[b].rb.pos));
+        if (env.jets[a].alive && env.jets[b].alive) g_min_friendly_sep = fminf(g_min_friendly_sep, d);
+        else if (!env.jets[a].alive && !env.jets[b].alive && d < 80.0f && env.jets[a].crash_reason == CRASH_HULL) g_friendly_collisions++;
+    }
+    for (int i = 0; i < env.n_jets; i++) {
         if (!ja[i]) continue;
         int died = !env.jets[i].alive, hit = env.jets[i].health < hp[i] - 0.02f;
-        if (died && (!aftermath_valid || i == 0)) {
-            aftermath_valid = 1;
-            aftermath_origin = ned2r(env.jets[i].rb.pos);
-            aftermath_velocity = ned2r(env.jets[i].rb.vel);
-            aftermath_attitude = env.jets[i].rb.q;
+        int weapon = MSL_NONE, killer = died ? find_killer(i, mb, &weapon) : -1;
+        if (died) {
+            int w = kill_spawn(env.jets[i].rb.pos, env.jets[i].rb.vel, env.jets[i].rb.q, g_livery[i], i);
+            if (!aftermath_valid || i == 0) { aftermath_valid = 1; aftermath_wreck = w; aftermath_t = 0; }
+            on_kill(i, killer, weapon);
+        } else if (hit) { fx_hit_burst(ned2r(env.jets[i].rb.pos)); audio_explosion(env.jets[i].rb.pos, g_listener); }
+        if (env.jets[i].team != env.jets[0].team && (died || hit)) {
+            int mine = !g_spectate && (died ? killer == 0 : g_match_t - g_gun_fired_t < 1.0f || find_hit_owner(i, mb) == 0);
+            if (mine) { g_hits++; fx_record_hit(env.jets[i].rb.pos, env.jets[i].health < .5f); }
         }
-        if (died || hit) add_blast(env.jets[i].rb.pos);
-        if (hit && env.jets[i].team != env.jets[0].team)
-            fx_record_hit(env.jets[i].rb.pos, env.jets[i].health < .5f);
-        if (env.jets[i].team == 1 && (died || hit)) {
-            g_hits += hit || died;
-            if (died && !g_cause[0]) {
-                int msl = -1;
-                for (int m = 0; m < VIPER_MAX_MISSILES; m++) if (env.missiles[m].team == 0 && v3len(v3sub(env.missiles[m].pos, env.jets[i].rb.pos)) < 600.0f) msl = env.missiles[m].type;
-                if (env.jets[i].crash_reason != CRASH_SHOT) snprintf(g_cause, sizeof g_cause, "BANDIT CRASHED (%s)", env.jets[i].crash_reason == CRASH_HULL ? "terrain" : "departure");
-                else if (msl == MSL_AIM9X) snprintf(g_cause, sizeof g_cause, "AIM-9X SPLASH");
-                else if (msl == MSL_AMRAAM) snprintf(g_cause, sizeof g_cause, "AIM-120 SPLASH");
-                else snprintf(g_cause, sizeof g_cause, g_match_t - g_gun_fired_t < 3.0f ? "GUNS KILL" : "BANDIT DOWN");
-            }
-        }
-        if (env.jets[i].team == 0 && i == 0 && died && !g_cause[0])
-            snprintf(g_cause, sizeof g_cause, env.jets[0].crash_reason == CRASH_SHOT ? "SHOT DOWN BY BANDIT" : "FLEW INTO TERRAIN");
     }
     for (int i = 0; i < VIPER_MAX_SAMS; i++) if (sa[i] && !env.sams[i].alive) add_blast(env.sams[i].pos);
     for (int i = 0; i < VIPER_MAX_GROUND; i++) if (ga[i] && !env.ground[i].alive) add_blast(env.ground[i].pos);
     static float tclock; tclock += dt;
     if (tclock > 0.2f) { tclock = 0; for (int i = 0; i < env.n_jets; i++) if (env.jets[i].alive) trail_push(&jtrail[i], ned2r(env.jets[i].rb.pos)); }
+    /* gauntlet intermission: the wave is down, give the explosion its moment, then bring in the next ace */
+    if (g_mode == MODE_GAUNTLET && g_wave < 3 && !enemies_alive() && jets_alive(0) > 0 && env.jets[0].alive) {
+        if (g_wave_wait <= 0.0f) {
+            g_wave_wait = WAVE_CLEAR_S;
+            banner(TextFormat("// WAVE %d/3 CLEARED //", g_wave), "REARM AND HULL REPAIR ON THE WAY", (Color){ 255, 205, 110, 255 }, WAVE_CLEAR_S);
+        } else {
+            g_wave_wait -= dt;
+            if (g_wave_wait <= 0.0f) gauntlet_spawn_wave(g_wave + 1);
+        }
+    }
+}
+
+/* Ace-Combat style grade: victory earns B, plus one step each for two of {fast, hull intact, economical}, all three = S */
+static int match_rank(void) {
+    static const float PAR[MODE_COUNT] = { 90.0f, 150.0f, 330.0f, 150.0f };
+    static const int BANDITS[MODE_COUNT] = { 1, 1, 3, 2 };
+    if (!g_result || strcmp(g_result, "VICTORY")) return RANK_C;
+    int points = (g_end_t <= PAR[g_mode]) + (env.jets[0].health >= 0.75f) + (g_msl_fired <= 2 * BANDITS[g_mode]);
+    return points >= 3 ? RANK_S : points == 2 ? RANK_A : RANK_B;
 }
 
 static void game_check_end(void) {
     if (g_result) return;
-    int me = env.jets[0].alive, them = enemies_alive();
-    float limit = g_mode == MODE_GAUNTLET ? 900.0f : 360.0f;
+    int me = g_spectate ? jets_alive(0) > 0 : env.jets[0].alive;
+    int them = enemies_alive() + (g_mode == MODE_GAUNTLET ? 3 - g_wave : 0);
+    float limit = g_mode == MODE_GAUNTLET ? 900.0f : g_mode == MODE_FURBALL ? 480.0f : 360.0f;
     if (!me && !them) g_result = "DRAW";
     else if (!me) g_result = g_spectate ? "RED WINS" : "DEFEAT";
     else if (!them) g_result = g_spectate ? "BLUE WINS" : "VICTORY";
     else if (g_match_t > limit) { g_result = "DRAW"; snprintf(g_cause, sizeof g_cause, "TIME LIMIT"); }
-    if (g_result) g_end_t = g_match_t;
+    if (g_result) {
+        g_end_t = g_match_t;
+        if (!g_spectate && g_state == ST_PLAYING) {
+            g_rank = match_rank();
+            g_new_best = profile_record(g_mode, g_rank, !strcmp(g_result, "VICTORY"), g_end_t);
+        }
+    }
 }
 
-static void tactical_radio_update(void) {
-    int bandit = opponent_of(0), state = 0;
-    const char* call = NULL;
-    if (g_result && !strcmp(g_result, "VICTORY")) {
-        state = 7; call = "SPLASH ONE";
-    } else if (bandit >= 0 && gp.brainy[bandit] && !gp.hold) {
-        const int32_t* action = gp.last[bandit];
-        switch (action[A_REF]) {
-        case REF_NOTCH_L: state = 1; call = "BANDIT BREAKING LEFT"; break;
-        case REF_NOTCH_R: state = 2; call = "BANDIT BREAKING RIGHT"; break;
-        case REF_CRANK_L: state = 3; call = "BANDIT TURNING LEFT"; break;
-        case REF_CRANK_R: state = 4; call = "BANDIT TURNING RIGHT"; break;
-        default: break;
-        }
-        if (action[A_WPN] == VWPN_GUN) { state = 5; call = "BANDIT COMMITTING TO GUNS"; }
-        if (action[A_WPN] == VWPN_AAM) { state = 6; call = "BANDIT SELECTING RADAR MISSILE"; }
+/* combat-beat radio calls that depend on the picture rather than on a single event */
+static void tactical_radio_update(float dt) {
+    radio_tick(dt);
+    if (g_state != ST_PLAYING || g_result) return;
+    const JetState* me = &env.jets[0];
+    int bandit = opponent_of(0);
+    if (!radio_started && bandit >= 0) {
+        radio_started = 1;
+        Vec3 d = v3sub(env.jets[bandit].rb.pos, me->rb.pos);
+        int brg = ((int)roundf(atan2f(d.y, d.x) * RAD2DEG) + 360) % 360;
+        const char* what = g_mode == MODE_FURBALL ? "two bandits" : g_mode == MODE_GAUNTLET ? "KESTREL-1" : "bandit";
+        radio_say("AWACS", RC_AWACS, RK_START, 600.0f, 2, TextFormat("Viper, %s bearing %03d for %.0f km. Weapons free.", what, brg, v3len(d) * 0.001f));
     }
-    if (state != radio_state && call && (g_match_t >= radio_next || state == 7)) {
-        radio_line = call;
-        radio_until = g_match_t + 3.0f;
-        radio_next = g_match_t + 5.0f;
+    int warn = 0;
+    for (int m = 0; m < VIPER_MAX_MISSILES; m++) {
+        const MissileState* ms = &env.missiles[m];
+        if (ms->active && ms->team != me->team && ms->target == 0) warn |= 1 << m;
     }
-    radio_state = state;
+    if (me->alive && (warn & ~radio_warn_mask))
+        radio_say("AWACS", RC_AWACS, RK_WARN, 8.0f, 4, "Missile launch, Viper! Break and flare!");
+    radio_warn_mask = warn;
+    if (me->alive && bandit >= 0 && me->nz > 4.5f && v3len(v3sub(env.jets[bandit].rb.pos, me->rb.pos)) < 900.0f) {
+        int wing = g_mode == MODE_FURBALL && env.jets[1].alive;
+        radio_say(wing ? "VIPER-2" : "AWACS", wing ? RC_WING : RC_AWACS, RK_MERGE, 30.0f, 1,
+                  wing ? "Tight merge, Lead. I have your six." : "Close merge. Watch your energy.");
+    }
 }
 
 /* ------------------------------------------------------------------ camera rig */
@@ -373,7 +596,9 @@ static void player_input(Camera3D* cam, float dt) {
     Vector2 md = md_f;
     int free_look = IsKeyDown(KEY_C), padlock = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
     Vec3 nose = qrot(j->rb.q, v3(1, 0, 0));
-    if (!free_look && !padlock) {
+    int riding = mc_flying();                          /* missile cam: the Instructor holds gentle level flight */
+    if (riding) { free_look = 0; padlock = 0; }
+    if (!free_look && !padlock && !riding) {
         Vec3 cr = v3(-0, 0, 0), cu;
         Vector3 f = norm3(Vector3Subtract(cam->target, cam->position)), r = norm3(Vector3CrossProduct(f, cam->up)), u = Vector3CrossProduct(r, f);
         cr = v3(-r.z, r.x, -r.y); cu = v3(-u.z, u.x, -u.y);
@@ -387,6 +612,14 @@ static void player_input(Camera3D* cam, float dt) {
     m->pitch_ovr = (int8_t)(IsKeyDown(KEY_W) - IsKeyDown(KEY_S));
     m->roll_ovr = (int8_t)(IsKeyDown(KEY_D) - IsKeyDown(KEY_A));
     m->yaw_ovr = (int8_t)(IsKeyDown(KEY_E) - IsKeyDown(KEY_Q));
+    if (riding) {
+        m->pitch_ovr = m->roll_ovr = m->yaw_ovr = 0;
+        float h = atan2f(j->rb.vel.y, j->rb.vel.x), climb = j->agl < 900.0f ? 0.14f : 0.0f;
+        Vec3 level_aim = v3(cosf(climb) * cosf(h), cosf(climb) * sinf(h), -sinf(climb));
+        Vec3 a = v3add(m->aim, v3scale(v3sub(level_aim, m->aim), 1.0f - expf(-dt / 0.35f)));
+        m->aim = v3scale(a, 1.0f / fmaxf(v3len(a), 1e-6f));
+        recenter_t = 0;
+    }
     if ((prev_pitch_ovr && !m->pitch_ovr) || (prev_free && !free_look) || (m->roll_ovr && !m->pitch_ovr)) recenter_t = 0.35f;
     prev_pitch_ovr = m->pitch_ovr; prev_free = free_look;
     if (recenter_t > 0) {                                              /* glide the aim to the nose: no snap back to an old cursor */
@@ -471,7 +704,7 @@ static void player_input(Camera3D* cam, float dt) {
             if (g_weapon_sel == VWPN_GUN) fire = VWPN_GUN;
             else if (g_seeker_state == 2) fire = g_weapon_sel;
         }
-        else if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) fire = VWPN_GUN;
+        else if (IsMouseButtonDown(MOUSE_BUTTON_LEFT) && !riding) fire = VWPN_GUN;
     }
     viper_set_player(&env, 0, NULL, fire, IsKeyPressed(KEY_F) ? 1 : 0);
 }
@@ -565,7 +798,7 @@ static void hud_world(Camera3D cam, int jet, int player) {
     const JetState* j = &env.jets[jet];
     int W = GetScreenWidth(), H = GetScreenHeight();
     Vector2 s;
-    Vector2 edges[VIPER_MAX_MISSILES+1];
+    Vector2 edges[VIPER_MAX_MISSILES+VIPER_MAX_JETS+1];
     int edge_count = 0;
     Vec3 nose = qrot(j->rb.q, v3(1, 0, 0)), vh = v3scale(j->rb.vel, 1.0f / fmaxf(v3len(j->rb.vel), 1));
     if (player && proj(cam, v3add(j->rb.pos, v3scale(env.player_aim.aim, 3000.0f)), &s)) DrawCircleLines((int)s.x, (int)s.y, 18, RAYWHITE), DrawCircleLines((int)s.x, (int)s.y, 19, (Color){ 255, 255, 255, 120 });
@@ -619,7 +852,7 @@ static void hud_world(Camera3D cam, int jet, int player) {
         }
     }
     /* target diamond, closure, lock, edge chevron, gun pipper */
-    int opp = j->target >= 0 && j->target < VIPER_MAX_JETS && env.jets[j->target].alive ? j->target : opponent_of(jet);
+    int opp = target_of(jet);
     if (opp >= 0) {
         const JetState* o = &env.jets[opp];
         float r = v3len(v3sub(o->rb.pos, j->rb.pos));
@@ -635,6 +868,7 @@ static void hud_world(Camera3D cam, int jet, int player) {
             DrawText(r > 2000 ? TextFormat("%.1f km", r / 1000) : TextFormat("%.0f m", r), (int)s.x + 22, (int)s.y - 16, 18, dc);
             DrawText(TextFormat("%+.0f kt", closure * 1.944f), (int)s.x + 22, (int)s.y + 2, 14, dc);
             if (wez) DrawText(player ? "SHOOT" : "LOCK", (int)s.x - 22, (int)s.y + 22, 18, HR);
+            DrawText(g_callsign[opp], (int)s.x - MeasureText(g_callsign[opp], 12) / 2, (int)s.y - 34, 12, dc);
             if (player && g_seeker_target == opp) {
                 int radar = g_weapon_sel == VWPN_AAM;
                 float aspect_deg = acosf(vclampf(v3dot(v3scale(o->rb.vel, 1.0f / fmaxf(o->V, 1)), v3scale(los, -1)), -1, 1)) * RAD2DEG;
@@ -669,6 +903,21 @@ static void hud_world(Camera3D cam, int jet, int player) {
         } else {
             edge_arrow(cam, o->rb.pos, dc, TextFormat("%.1f", r / 1000), edges, &edge_count);
         }
+    }
+    /* everyone else: wingman as a cyan diamond, further bandits as small red boxes */
+    for (int k = 0; k < env.n_jets; k++) {
+        const JetState* o = &env.jets[k];
+        if (k == jet || k == opp || !o->alive) continue;
+        int friend_ = o->team == j->team;
+        Color c = friend_ ? (Color){ 70, 232, 255, 255 } : (Color){ 255, 108, 92, 235 };
+        float r = v3len(v3sub(o->rb.pos, j->rb.pos));
+        if (hud_target_visible(cam, o->rb.pos, &s)) {
+            if (friend_) { diamond(s, 13, c, 0); DrawCircle((int)s.x, (int)s.y, 2, c); }
+            else DrawRectangleLines((int)s.x - 10, (int)s.y - 10, 20, 20, c);
+            int label_y = friend_ ? (int)s.y - 30 : (int)s.y + 15;          /* bandit labels hang below: the target's sit above */
+            DrawText(g_callsign[k], (int)s.x - MeasureText(g_callsign[k], 12) / 2, label_y, 12, c);
+            DrawText(r > 2000 ? TextFormat("%.1f km", r / 1000) : TextFormat("%.0f m", r), (int)s.x - 16, (int)s.y + (friend_ ? 16 : 29), 11, c);
+        } else edge_arrow(cam, o->rb.pos, c, friend_ ? g_callsign[k] : NULL, edges, &edge_count);
     }
     /* inbound missiles */
     int inbound = 0, offscreen = 0;
@@ -772,6 +1021,9 @@ static GraphDisplay graph_display[VIPER_MAX_JETS];
 static void graph_reset(void) {
     memset(graph_display, 0, sizeof graph_display);
 }
+static void graph_reset_jet(int jet) {
+    memset(&graph_display[jet], 0, sizeof graph_display[jet]);
+}
 
 static void graph_top(const float* values, int count, int* indices) {
     unsigned char used[VNN_MAX_H] = {0};
@@ -800,13 +1052,13 @@ static void graph_panel(int jet, int x, int y) {
     DrawRectangle(x,y,330,gp.brainy[jet] && nn ? 236 : 64,(Color){12,16,22,199});
     DrawLine(x,y,x+330,y,Fade(accent,.8f));
     if (!gp.brainy[jet] || !nn) {
-        DrawText("SCRIPTED STATE MACHINE",x+12,y+8,16,bright);
+        DrawText(TextFormat("%s // SCRIPTED",g_callsign[jet]),x+12,y+8,16,bright);
         int ref = gp.last[jet][A_REF];
         const char* state = ref >= 0 && ref < VIPER_N_REF ? REF_NAMES[ref] : "HOLD";
         DrawText(TextFormat("SENSE  >  %s  >  ACT", state),x+12,y+35,15,accent);
         return;
     }
-    DrawText(red ? "RED NEURAL BRAIN" : "BLUE NEURAL BRAIN",x+12,y+8,16,bright);
+    DrawText(TextFormat("%s // NEURAL BRAIN",g_callsign[jet]),x+12,y+8,16,bright);
     if (!t->hidden_count) {
         DrawText("WAITING FOR INFERENCE",x+12,y+38,15,accent);
         return;
@@ -981,10 +1233,30 @@ static int button(Rectangle r, const char* label, const char* sub, int selected)
 static void controls_reference(int x, int y, int font_size) {
     DrawText("Mouse aim | W/S pitch | A/D roll | Q/E rudder\n"
              "Wheel / Shift / Ctrl throttle | B airbrake | G gear\n"
-             "LMB cannon | Space missile | 1 AIM-9X | 2 AMRAAM\n"
-             "X / MMB target | F flares | RMB padlock | C free look\n"
-             "Z zoom | V camera | T telemetry | Esc pause\n"
-             "Spectate: Tab cycles cameras", x, y, font_size, LIGHTGRAY);
+             "LMB cannon | Space missile | HOLD Space missile cam\n"
+             "1 AIM-9X | 2 AMRAAM | X / MMB target | F flares\n"
+             "RMB padlock | C free look | Z zoom | V camera\n"
+             "T telemetry | Esc pause | Spectate: Tab cycles jets", x, y, font_size, LIGHTGRAY);
+}
+
+/* horizontal drag slider, 0..1; returns 1 when released after a change */
+static int slider(Rectangle r, const char* label, float* value) {
+    static int dragging;
+    Vector2 m = GetMousePosition();
+    int hover = CheckCollisionPointRec(m, r), id = (int)r.y + 1, released = 0;
+    if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { dragging = id; audio_ui_click(); }
+    if (dragging == id) {
+        *value = vclampf((m.x - (r.x + 270)) / (r.width - 290), 0.0f, 1.0f);
+        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) { dragging = 0; released = 1; }
+    }
+    DrawRectangleRec(r, (Color){ 10, 20, 32, 190 });
+    DrawRectangleLinesEx(r, 1, hover || dragging == id ? (Color){ 150, 210, 255, 255 } : (Color){ 255, 255, 255, 50 });
+    DrawText(TextFormat("%s  %d%%", label, (int)(*value * 100 + 0.5f)), (int)r.x + 16, (int)r.y + (int)r.height / 2 - 8, 17, RAYWHITE);
+    int tx = (int)r.x + 270, tw = (int)r.width - 290, cy = (int)(r.y + r.height / 2);
+    DrawRectangle(tx, cy - 1, tw, 2, (Color){ 255, 255, 255, 80 });
+    DrawRectangle(tx, cy - 1, (int)(tw * *value), 3, RAYWHITE);
+    DrawRectangle(tx + (int)(tw * *value) - 3, cy - 9, 7, 18, RAYWHITE);
+    return released;
 }
 
 static int menu_action(Rectangle area, const char* label, int accent, float* slide) {
@@ -1014,6 +1286,22 @@ static int editorial_button(Rectangle area, const char* label, int selected, int
     DrawText(label, (int)area.x + 12, (int)(area.y + (area.height - size) * .5f),
              size, hover || selected ? (Color){24,24,27,255} : RAYWHITE);
     return ui_feedback(area, hover);
+}
+
+static const char* mmss(float t) { return t > 0 ? TextFormat("%d:%02d", (int)t / 60, (int)t % 60) : "--:--"; }
+
+/* monochrome record badge under each mode on the sortie briefing */
+static void rank_badge(int x, int y, int mode, int selected) {
+    const ModeRecord* r = &g_profile[mode];
+    unsigned char a = selected ? 255 : 150;
+    Color ink = { 240, 242, 245, a };
+    if (r->rank == RANK_S) { DrawRectangle(x, y, 28, 28, ink); DrawText("S", x + 14 - MeasureText("S", 20) / 2, y + 4, 20, (Color){ 20, 20, 24, 255 }); }
+    else {
+        const char* letter = r->rank == RANK_NONE ? "-" : RANK_NAMES[r->rank];
+        DrawRectangleLines(x, y, 28, 28, ink); DrawText(letter, x + 14 - MeasureText(letter, 20) / 2, y + 4, 20, ink);
+    }
+    DrawText(TextFormat("BEST %s", mmss(r->best_time)), x + 36, y + 1, 11, ink);
+    DrawText(TextFormat("STREAK %d", r->streak), x + 36, y + 15, 11, ink);
 }
 
 static void menu_screen(void) {
@@ -1051,63 +1339,82 @@ static void menu_screen(void) {
     } else if (g_menu_page == 1 || g_menu_page == 3) {
         int spectate = g_menu_page == 3;
         int width = W - 2*x;
-        int final_y = H - 204;
+        int panel_h = 222, final_y = H - panel_h - 30;
         briefing_open += (1.0f-briefing_open)*(1.0f-expf(-16.0f*GetFrameTime()));
         int top = final_y + (int)((1.0f-briefing_open)*52);
-        DrawRectangle(x, top, width, 160, (Color){25,25,28,224});
+        DrawRectangle(x, top, width, panel_h, (Color){25,25,28,224});
         DrawText(spectate ? "SPECTATE BRIEFING" : "SORTIE BRIEFING", x+18, top+14, 20, RAYWHITE);
-        DrawText("MODE", x+18, top+50, 15, LIGHTGRAY);
-        DrawText("OPPONENT", x+18, top+94, 15, LIGHTGRAY);
-        int cell = (width-140)/3;
+        DrawText("MODE", x+18, top+52, 15, LIGHTGRAY);
+        if (!spectate) DrawText("RECORD", x+18, top+95, 15, LIGHTGRAY);
+        DrawText("OPPONENT", x+18, top+138, 15, LIGHTGRAY);
+        int cell = (width-140)/MODE_COUNT;
         if (cell > 168) cell = 168;
         const char* difficulty[] = {"ROOKIE", "VETERAN", "NEURAL ACE"};
         const char* matchup[] = {"BRAIN VS BRAIN", "BRAIN VS SCRIPTED"};
-        for (int k = 0; k < 3; ++k) {
-            Rectangle item = {(float)(x+112+k*cell), (float)(top+44), (float)(cell-4), 30};
+        for (int k = 0; k < MODE_COUNT; ++k) {
+            Rectangle item = {(float)(x+112+k*cell), (float)(top+46), (float)(cell-4), 30};
             if (editorial_button(item, MODE_NAMES[k], g_mode == k, 15)) g_mode = k;
-            item.y += 44;
-            if (spectate) {
-                if (k < 2 && editorial_button(item, matchup[k], g_spec_red_script == k, 15)) g_spec_red_script = k;
-            } else if (editorial_button(item, difficulty[k], g_diff == k, 15)) g_diff = k;
+            if (!spectate) rank_badge(x+112+k*cell+4, top+88, k, g_mode == k);
         }
-        if (width >= 950) {
-            int map_x = x+width-235, map_y = top+17;
+        if (g_mode == MODE_GAUNTLET) {
+            DrawText(TextFormat("%s  >  %s  >  %s", ACES[0].name, ACES[1].name, ACES[2].name), x+124, top+137, 16, RAYWHITE);
+            DrawText("THREE WAVES / ONE LIFE / REPAIR BETWEEN WAVES", x+124, top+164, 11, LIGHTGRAY);
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                Rectangle item = {(float)(x+112+k*cell), (float)(top+131), (float)(cell-4), 30};
+                if (spectate) {
+                    if (k < 2 && editorial_button(item, matchup[k], g_spec_red_script == k, 15)) g_spec_red_script = k;
+                } else if (editorial_button(item, difficulty[k], g_diff == k, 15)) g_diff = k;
+            }
+            if (g_mode == MODE_FURBALL)
+                DrawText(spectate ? "FOUR SHIPS: VIPER-1 + VIPER-2  VS  CRIMSON-1 + CRIMSON-2" : "WINGMAN VIPER-2: NEURAL  |  BANDITS: CRIMSON-1 + CRIMSON-2",
+                         x+112, top+172, 11, LIGHTGRAY);
+        }
+        if (width >= 1090) {
+            int map_x = x+width-235, map_y = top+17, ships = g_mode == MODE_FURBALL ? 2 : 1;
             DrawRectangleLines(map_x,map_y,217,89,(Color){151,211,255,115});
             DrawText("ENTRY GEOMETRY",map_x+9,map_y+8,11,RAYWHITE);
-            DrawLine(map_x+39,map_y+50,map_x+177,map_y+50,(Color){151,211,255,108});
-            DrawLine(map_x+39,map_y+50,map_x+65,map_y+37,(Color){124,213,255,255});
-            DrawLine(map_x+177,map_y+50,map_x+151,map_y+63,(Color){255,101,93,255});
-            DrawCircle(map_x+39,map_y+50,3,(Color){124,213,255,255});
-            DrawCircle(map_x+177,map_y+50,3,(Color){255,101,93,255});
-            const char* entry = g_mode == MODE_GAUNTLET ? "VARIABLE TERRAIN ENTRY" :
-                TextFormat("%d KM  /  %.2f KM NOMINAL ALT",g_mode==MODE_WVR?13:32,
+            DrawLine(map_x+39,map_y+46,map_x+177,map_y+46,(Color){151,211,255,108});
+            for (int k = 0; k < ships; ++k) {
+                int dy = k * 13;
+                DrawLine(map_x+39,map_y+46+dy,map_x+65,map_y+33+dy,(Color){124,213,255,255});
+                DrawLine(map_x+177,map_y+46+dy,map_x+151,map_y+59+dy,(Color){255,101,93,255});
+                DrawCircle(map_x+39,map_y+46+dy,3,(Color){124,213,255,255});
+                DrawCircle(map_x+177,map_y+46+dy,3,(Color){255,101,93,255});
+            }
+            const char* entry = g_mode == MODE_GAUNTLET ? "13 KM, THEN 12 KM PER WAVE" :
+                TextFormat("%d KM  /  %.2f KM NOMINAL ALT",g_mode==MODE_BVR?32:13,
                            (4500.f+(float)((seed+1)%1000))*.001f);
-            DrawText(entry,map_x+9,map_y+71,10,LIGHTGRAY);
+            DrawText(entry,map_x+9,map_y+74,10,LIGHTGRAY);
         }
-        if (editorial_button((Rectangle){(float)(x+width-174),(float)(top+118),156,32},
+        if (editorial_button((Rectangle){(float)(x+width-174),(float)(top+panel_h-42),156,32},
                              "LAUNCH [ENTER]", 1, 18) || IsKeyPressed(KEY_ENTER)) {
             audio_ui_confirm();
             viewer_reset_match(g_mode, spectate ? DIFF_ACE : g_diff, spectate, ST_COUNTDOWN);
         }
-        DrawText("BACK [ESC]", x+18, top+130, 15, LIGHTGRAY);
+        DrawText("BACK [ESC]", x+18, top+panel_h-22, 14, LIGHTGRAY);
     } else {
         char b[64];
+        #define ROW(n, wide) (Rectangle){ (float)x, (float)(y + (n) * 48), (float)(wide), 42 }
         snprintf(b, sizeof b, "MOUSE SENSITIVITY  %.2f", g_sens);
-        if (button((Rectangle){ (float)x, (float)y, 420, 46 }, b, NULL, 0)) g_sens = g_sens >= 2.0f ? 0.4f : g_sens + 0.2f;
-        if (button((Rectangle){ (float)x, (float)(y + 54), 420, 46 }, g_invert ? "INVERT Y  ON" : "INVERT Y  OFF", NULL, 0)) g_invert ^= 1;
+        if (button(ROW(0, 420), b, NULL, 0)) g_sens = g_sens >= 2.0f ? 0.4f : g_sens + 0.2f;
+        if (button(ROW(1, 420), g_invert ? "INVERT Y  ON" : "INVERT Y  OFF", NULL, 0)) g_invert ^= 1;
         snprintf(b, sizeof b, "FIELD OF VIEW  %.0f", g_fov);
-        if (button((Rectangle){ (float)x, (float)(y + 108), 420, 46 }, b, NULL, 0)) g_fov = g_fov >= 80 ? 50 : g_fov + 5;
-        if (button((Rectangle){ (float)x, (float)(y + 162), 420, 46 }, g_tele ? "AI TELEMETRY  SHOWN" : "AI TELEMETRY  HIDDEN", NULL, 0)) { g_tele ^= 1; g_tele_user_override = 1; }
+        if (button(ROW(2, 420), b, NULL, 0)) g_fov = g_fov >= 80 ? 50 : g_fov + 5;
+        if (button(ROW(3, 420), g_tele ? "AI TELEMETRY  SHOWN" : "AI TELEMETRY  HIDDEN", NULL, 0)) { g_tele ^= 1; g_tele_user_override = 1; }
         snprintf(b, sizeof b, "LIGHTING  %s", PRESETS[preset_i].name);
-        if (button((Rectangle){ (float)x, (float)(y + 216), 420, 46 }, b, NULL, 0)) preset_i = (preset_i + 1) % 3;
-        if (button((Rectangle){ (float)x, (float)(y + 270), 205, 46 }, bloom_on ? "BLOOM  ON" : "BLOOM  OFF", NULL, 0)) bloom_on ^= 1;
-        snprintf(b, sizeof b, "MASTER %d%%", (int)(g_vol_master * 100 + 0.5f));
-        if (button((Rectangle){ (float)(x + 215), (float)(y + 270), 100, 46 }, b, NULL, 0)) g_vol_master = g_vol_master >= 0.99f ? 0.0f : g_vol_master + 0.1f;
-        snprintf(b, sizeof b, "SFX %d%%", (int)(g_vol_sfx * 100 + 0.5f));
-        if (button((Rectangle){ (float)(x + 320), (float)(y + 270), 100, 46 }, b, NULL, 0)) g_vol_sfx = g_vol_sfx >= 0.99f ? 0.0f : g_vol_sfx + 0.1f;
-        if (editorial_button((Rectangle){ (float)x + 130, (float)y + 434, 144, 30 }, g_radio_enabled ? "TACTICAL RADIO ON" : "TACTICAL RADIO OFF", g_radio_enabled, 12)) g_radio_enabled ^= 1;
-        controls_reference(x, y + 329, 13);
-        if (menu_action((Rectangle){ (float)x, (float)y + 426, 118, 46 }, "BACK", 0, NULL)) g_menu_page = 0;
+        if (button(ROW(4, 420), b, NULL, 0)) preset_i = (preset_i + 1) % 3;
+        if (button(ROW(5, 420), bloom_on ? "BLOOM  ON" : "BLOOM  OFF", NULL, 0)) bloom_on ^= 1;
+        snprintf(b, sizeof b, "MASTER  %d%%", (int)(g_vol_master * 100 + 0.5f));
+        if (button(ROW(6, 207), b, NULL, 0)) g_vol_master = g_vol_master >= 0.99f ? 0.0f : g_vol_master + 0.1f;
+        snprintf(b, sizeof b, "SFX  %d%%", (int)(g_vol_sfx * 100 + 0.5f));
+        if (button((Rectangle){ (float)(x + 213), (float)(y + 6 * 48), 207, 42 }, b, NULL, 0)) g_vol_sfx = g_vol_sfx >= 0.99f ? 0.0f : g_vol_sfx + 0.1f;
+        if (slider(ROW(7, 420), "MUSIC / AMBIENCE", &g_vol_music)) profile_save();
+        #undef ROW
+        DrawRectangle(x, y + 384, 420, 94, (Color){ 10, 20, 32, 190 });
+        controls_reference(x + 12, y + 390, 12);
+        if (menu_action((Rectangle){ (float)x, (float)y + 484, 118, 42 }, "BACK", 0, NULL)) g_menu_page = 0;
+        if (editorial_button((Rectangle){ (float)x + 130, (float)y + 490, 160, 30 }, g_radio_enabled ? "TACTICAL RADIO ON" : "TACTICAL RADIO OFF", g_radio_enabled, 12)) g_radio_enabled ^= 1;
     }
 }
 
@@ -1119,7 +1426,7 @@ static void pause_screen(void) {
     if (W >= 1100) controls_reference(x + 347, y + 12, 15);
     else controls_reference(x - 50, y + 282, 12);
     if (button((Rectangle){ (float)x, (float)y, 320, 48 }, "RESUME", NULL, 0)) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) viewer_cursor(0); }
-    if (button((Rectangle){ (float)x, (float)(y + 58), 320, 48 }, "RESTART DUEL", NULL, 0)) { seed--; viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN); }
+    if (button((Rectangle){ (float)x, (float)(y + 58), 320, 48 }, "RESTART SORTIE", NULL, 0)) { seed--; viewer_reset_match(g_mode, g_diff, g_spectate, ST_COUNTDOWN); }
     if (button((Rectangle){ (float)x, (float)(y + 116), 320, 48 }, "SWITCH TO SPECTATE", NULL, 0)) viewer_reset_match(g_mode, g_diff, 1, ST_COUNTDOWN);
     if (button((Rectangle){ (float)x, (float)(y + 174), 320, 48 }, "MAIN MENU", NULL, 0)) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
     if (button((Rectangle){ (float)x, (float)(y + 232), 320, 48 }, "QUIT", NULL, 0)) g_quit = 1;
@@ -1129,24 +1436,31 @@ static void debrief_screen(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
     DrawRectangleGradientH(0, 0, W * 2 / 3, H, (Color){ 3, 9, 15, 224 }, (Color){ 3, 9, 15, 0 });
     Color c = !strcmp(g_result, "VICTORY") || !strcmp(g_result, "BLUE WINS") ? RAYWHITE : (!strcmp(g_result, "DRAW") ? RAYWHITE : (Color){231,67,61,255});
-    int x=W/24,y=H/2-170,w=400,h=g_spectate?266:306;
+    int rows = 2 + (g_mode == MODE_GAUNTLET) + (g_spectate ? 0 : 3);
+    int x=W/24,y=H/2-190,w=400,h=104+34*rows;
     DrawRectangleRec((Rectangle){(float)x,(float)y,(float)w,(float)h}, (Color){24,24,27,219});
     Color accent=c;
     DrawRectangle(x,y,w,3,accent);
     DrawText(g_result,x+18,y+15,40,c);
-    DrawText(TextFormat("%s  /  %s",MODE_NAMES[g_mode],g_spectate?"SPECTATE":DIFF_NAMES[g_diff]),x+18,y+62,13,LIGHTGRAY);
+    DrawText(TextFormat("%s  /  %s",MODE_NAMES[g_mode],g_spectate?"SPECTATE":g_mode==MODE_GAUNTLET?"ACE LADDER":DIFF_NAMES[g_diff]),x+18,y+62,13,LIGHTGRAY);
+    if (!g_spectate && g_rank >= 0) {
+        DrawRectangleLines(x+w-76,y+16,58,58,RAYWHITE);
+        DrawText(RANK_NAMES[g_rank],x+w-47-MeasureText(RANK_NAMES[g_rank],44)/2,y+23,44,RAYWHITE);
+        if (g_new_best) DrawText("NEW BEST",x+w-47-MeasureText("NEW BEST",10)/2,y+78,10,(Color){255,205,110,255});
+    }
     int row_y=y+94, label_x=x+18;
     #define DROW(label,value) do { const char* value_text=(value); DrawText(label,label_x,row_y,13,(Color){153,174,187,255}); g_mono=1; int value_width=MeasureText(value_text,15); DrawText(value_text,x+w-18-value_width,row_y,15,RAYWHITE); g_mono=0; DrawLine(x+16,row_y+24,x+w-16,row_y+24,(Color){150,185,201,46}); row_y+=34; } while(0)
     DROW("MATCH TIME",TextFormat("%d:%02d",(int)g_end_t/60,(int)g_end_t%60));
     DROW("OUTCOME",g_cause[0]?g_cause:"-");
+    if (g_mode==MODE_GAUNTLET) DROW("LADDER",TextFormat("WAVE %d/3  %s",g_wave,ACES[g_wave-1].name));
     if(!g_spectate) {
         DROW("SHOTS / HITS",TextFormat("%d / %d",g_shots,g_hits));
         DROW("PEAK G",TextFormat("%.1f",g_peak_g));
-        DROW("CLOSEST MERGE",isfinite(g_closest_merge)?TextFormat("%.0f M",g_closest_merge):"-");
+        DROW("WIN STREAK",TextFormat("%d  (BEST %d)",g_profile[g_mode].streak,g_profile[g_mode].best_streak));
     }
     #undef DROW
     int button_y=y+h+18;
-    if (editorial_button((Rectangle){(float)x,(float)(button_y+53),400,42},"TACTICAL REPLAY  [V]",0,18) ||
+    if (editorial_button((Rectangle){(float)x,(float)(button_y+53),400,42},"REPLAY THEATER  [V]",0,18) ||
         IsKeyPressed(KEY_V)) {
         replay_open(0);
         return;
@@ -1156,4 +1470,19 @@ static void debrief_screen(void) {
     } else if (editorial_button((Rectangle){ (float)x + 195, (float)button_y, 205, 46 }, "MAIN MENU  [M]", 0, 18) || IsKeyPressed(KEY_M)) {
         viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
     }
+}
+
+/* wave / kill banners: wipe in under the heading tape, hold, fade */
+static void banner_draw(void) {
+    if (g_banner_t >= g_banner_life) return;
+    int W = GetScreenWidth();
+    float in = vclampf(g_banner_t / 0.3f, 0, 1), out = vclampf((g_banner_life - g_banner_t) / 0.5f, 0, 1);
+    in = in * in * (3.0f - 2.0f * in);
+    int y = 132, half = (int)((MeasureText(g_banner, 26) / 2 + 60) * in);
+    DrawRectangle(W / 2 - half, y - 10, half * 2, 66, (Color){ 5, 10, 18, (unsigned char)(150 * out) });
+    DrawRectangle(W / 2 - half, y - 10, half * 2, 2, Fade(g_banner_col, out));
+    DrawRectangle(W / 2 - half, y + 54, half * 2, 2, Fade(g_banner_col, out));
+    if (in < 0.85f) return;
+    DrawText(g_banner, W / 2 - MeasureText(g_banner, 26) / 2, y, 26, Fade(g_banner_col, out));
+    DrawText(g_banner_sub, W / 2 - MeasureText(g_banner_sub, 13) / 2, y + 34, 13, Fade(RAYWHITE, .85f * out));
 }

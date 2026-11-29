@@ -42,6 +42,19 @@ static Vector3 airframe_section(const Pose* p, float s, float x, float y, float 
     return body2r(p, x, y + w * cosf(angle), z + h * sinf(angle), s);
 }
 
+/* paint: top, belly, panel accent, tail / wingtip flash, radome, splinter tones */
+typedef struct { Color top, lower, accent, flash, radome; int splinter; Color tone[2]; } Livery;
+static const Livery LIVERIES[LIV_COUNT] = {
+    /* VIPER-1  */ { { 103, 112, 121, 255 }, { 164, 171, 175, 255 }, { 88, 99, 110, 255 }, { 57, 106, 190, 255 }, { 60, 65, 72, 255 }, 0, { { 0 } } },
+    /* VIPER-2  */ { { 110, 121, 130, 255 }, { 172, 181, 186, 255 }, { 78, 96, 110, 255 }, { 38, 205, 224, 255 }, { 52, 66, 76, 255 }, 0, { { 0 } } },
+    /* CRIMSON  */ { { 55, 65, 77, 255 }, { 83, 95, 108, 255 }, { 39, 46, 54, 255 }, { 234, 70, 36, 255 }, { 60, 65, 72, 255 }, 0, { { 0 } } },
+    /* KESTREL  */ { { 166, 142, 104, 255 }, { 190, 176, 148, 255 }, { 122, 98, 66, 255 }, { 232, 166, 40, 255 }, { 88, 72, 54, 255 }, 0, { { 0 } } },
+    /* SPLINTER */ { { 62, 70, 82, 255 }, { 78, 88, 100, 255 }, { 34, 40, 50, 255 }, { 150, 168, 190, 255 }, { 30, 34, 42, 255 }, 1, { { 98, 108, 122, 255 }, { 30, 36, 46, 255 } } },
+    /* SOL      */ { { 27, 27, 31, 255 }, { 212, 210, 204, 255 }, { 150, 16, 30, 255 }, { 255, 32, 48, 255 }, { 176, 12, 30, 255 }, 2, { { 168, 18, 34, 255 }, { 17, 17, 20, 255 } } },
+    /* CHARRED  */ { { 30, 26, 24, 255 }, { 44, 36, 30, 255 }, { 18, 15, 14, 255 }, { 120, 44, 16, 255 }, { 20, 17, 16, 255 }, 0, { { 0 } } },
+};
+static int g_livery_override = -1;             /* wrecks and replays paint a jet that is not a live sim slot */
+
 static void airframe_shell(const Pose* p, float s, float y, const float (*sections)[4], int count,
                           Color top, Color bottom, Color accent, int panel_style) {
     for (int i = 0; i < count - 1; i++) {
@@ -50,6 +63,7 @@ static void airframe_shell(const Pose* p, float s, float y, const float (*sectio
         for (int k = 0; k < 12; k++) {
             Color c = k < 6 ? bottom : top;
             if (panel_style && ((i + k / 2) % 4 == 0)) c = accent;
+            if (panel_style == 2) { int h = (i * 7 + k * 3 + (k / 3) * 5) % 7; if (h == 1 || h == 4) c = LIVERIES[LIV_SPLINTER].tone[h == 4]; }
             c = shade(c, .87f + .22f * fabsf(sinf((k + .5f) * PI_F / 6.0f)));
             Vector3 a0 = airframe_section(p, s, a[0], y, a[1], a[2], a[3], k);
             Vector3 a1 = airframe_section(p, s, a[0], y, a[1], a[2], a[3], k + 1);
@@ -62,12 +76,12 @@ static void airframe_shell(const Pose* p, float s, float y, const float (*sectio
 
 static void draw_jet(const Pose* p, float scale, const JetState* jet) {
     #define B(x,y,z) body2r(p, x, y, z, scale)
-    int red = jet && jet->team != 0;
-    Color top = red ? (Color){ 55, 65, 77, 255 } : (Color){ 103, 112, 121, 255 };
-    Color lower = red ? (Color){ 83, 95, 108, 255 } : (Color){ 164, 171, 175, 255 };
-    Color accent = red ? (Color){ 39, 46, 54, 255 } : (Color){ 88, 99, 110, 255 };
-    Color flash = red ? (Color){ 234, 70, 36, 255 } : (Color){ 57, 106, 190, 255 };
-    Color radome = { 60, 65, 72, 255 }, frame = { 42, 47, 54, 255 };
+    int slot_ = jet && jet >= env.jets && jet < env.jets + VIPER_MAX_JETS ? (int)(jet - env.jets) : -1;
+    int livery = g_livery_override >= 0 ? g_livery_override : slot_ >= 0 ? g_livery[slot_] : jet && jet->team != 0 ? LIV_CRIMSON : LIV_VIPER;
+    const Livery* L = &LIVERIES[livery];
+    int red = livery != LIV_VIPER && livery != LIV_WING;
+    Color top = L->top, lower = L->lower, accent = L->accent, flash = L->flash, radome = L->radome, frame = { 42, 47, 54, 255 };
+    int hull_style = L->splinter == 1 ? 2 : 1;
     ShowcaseModel* sm = red ? &showcase_red : &showcase_blue;
     if (IsModelValid(sm->model)) {
         /* Normalize arbitrary artist units to a 15 m fighter and align the longest source axis to body-forward. */
@@ -104,7 +118,7 @@ static void draw_jet(const Pose* p, float scale, const JetState* jet) {
         static const float duct[][4] = { { 1.96f,.99f,.03f,.02f }, { 2.72f,.91f,.54f,.27f } };
         static const float nozzle[][4] = { { -6.1f,0,.65f,.64f }, { -6.65f,0,.63f,.62f }, { -7.32f,0,.55f,.55f } };
         Color metal = { 91, 89, 88, 255 }, dark_metal = { 53, 53, 55, 255 };
-        airframe_shell(p, scale, 0, hull, 6, top, lower, accent, 1);
+        airframe_shell(p, scale, 0, hull, 6, top, lower, accent, hull_style);
         airframe_shell(p, scale, 0, nose, 3, radome, shade(radome,.82f), radome, 0);
         airframe_shell(p, scale, 0, spine, 3, top, accent, accent, 0);
         airframe_shell(p, scale, 0, canopy, 5, (Color){ 73, 104, 121, 255 }, frame, frame, 0);
@@ -119,7 +133,7 @@ static void draw_jet(const Pose* p, float scale, const JetState* jet) {
         for (int side = -1; side <= 1; side += 2) {
             float y = .012f * side;
             airframe_quad(B(-5.33f,y,-3.44f), B(-5.63f,y,-3.15f), B(-7.00f,y,-3.15f), B(-7.00f,y,-3.44f), flash, 1);
-            if (!red) airframe_quad(B(-5.64f,y,-3.15f), B(-5.73f,y,-3.07f), B(-7.00f,y,-3.07f), B(-7.00f,y,-3.15f), RAYWHITE, 1);
+            if (livery == LIV_VIPER) airframe_quad(B(-5.64f,y,-3.15f), B(-5.73f,y,-3.07f), B(-7.00f,y,-3.07f), B(-7.00f,y,-3.15f), RAYWHITE, 1);
         }
         DrawCylinderEx(B(-5.25f,0,-3.56f), B(-7.32f,0,-3.56f), .12f*scale, .12f*scale, 6, frame);
         for (int side = -1; side <= 1; side += 2) {
@@ -127,6 +141,14 @@ static void draw_jet(const Pose* p, float scale, const JetState* jet) {
             airframe_quad(B(2.3f,.67f*d,.12f), B(-.5f,1.55f*d,.16f), B(-3.8f,1.48f*d,.17f), B(-3.8f,.62f*d,.12f), accent, 1);
             airframe_quad(B(.2f,1.05f*d,.15f), B(-3.0f,4.55f*d,.24f), B(-4.18f,4.55f*d,.24f), B(-4.45f,1.02f*d,.16f), top, 1);
             airframe_quad(B(-2.83f,4.36f*d,.21f), B(-3.0f,4.55f*d,.22f), B(-4.18f,4.55f*d,.22f), B(-4.20f,4.36f*d,.21f), flash, 1);
+            if (L->splinter == 1) {          /* splinter wedges across the wing */
+                tri(B(-.6f,1.4f*d,.12f), B(-3.4f,3.4f*d,.19f), B(-2.9f,1.3f*d,.12f), L->tone[0]); tri(B(-2.9f,1.3f*d,.12f), B(-3.4f,3.4f*d,.19f), B(-.6f,1.4f*d,.12f), L->tone[0]);
+                tri(B(-2.2f,2.9f*d,.17f), B(-4.1f,4.1f*d,.21f), B(-4.2f,2.2f*d,.15f), L->tone[1]); tri(B(-4.2f,2.2f*d,.15f), B(-4.1f,4.1f*d,.21f), B(-2.2f,2.9f*d,.17f), L->tone[1]);
+            }
+            if (L->splinter == 2) {          /* boss: broad crimson leading-edge chevrons, both surfaces */
+                airframe_quad(B(.25f,1.1f*d,.12f), B(-2.9f,4.45f*d,.2f), B(-3.55f,4.45f*d,.2f), B(-.75f,1.1f*d,.12f), L->tone[0], 1);
+                airframe_quad(B(-5.0f,.9f*d,.15f), B(-6.45f,2.65f*d,.3f), B(-7.0f,2.6f*d,.3f), B(-5.75f,.85f*d,.15f), L->tone[0], 1);
+            }
             float roll = jet ? .65f * sinf(jet->da * d) : 0;
             airframe_quad(B(-4.36f,1.45f*d,.17f), B(-4.20f,4.25f*d,.24f), B(-4.7f,4.25f*d,.24f+roll), B(-5.06f,1.45f*d,.17f+roll), accent, 1);
             float pitch = jet ? 1.5f * sinf(jet->de) : 0;

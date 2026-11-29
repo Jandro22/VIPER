@@ -66,19 +66,31 @@ static const char* CLOUD_FS =
     " if(inner.y>inner.x){if(inner.x>a)b=min(b,inner.x);else if(inner.y>a)a=inner.y;}\n"
     " float raw=texture(uDepth,vec2(uv.x,1.-uv.y)).r;float eye=raw>0.?240000./mix(120000.,2.,raw):120000.;b=min(b,eye/max(dot(rd,uFwd),.08));\n"
     " if(b<=a){finalColor=vec4(0);return;}float ign=fract(hash13(vec3(gl_FragCoord.xy,13.))*.65+52.9829189*fract(dot(gl_FragCoord.xy+fract(uTime*11.)*.4,vec2(.06711056,.00583715))));\n"
-    " float ds=(b-a)/36.,T=1.;vec3 sum=vec3(0),sun=normalize(uSun);float mu=dot(rd,sun),phase=hg(mu,.76)*1.6+hg(mu,-.27)*.4;\n"
-    " for(int i=0;i<36;i++){float t=a+(float(i)+ign)*ds;vec3 pos=uCam+rd*t;vec2 tile=((pos.xz-uGrid)*vec2(1,-1)/200.+.5)/384.;\n"
+    " float ds=(b-a)/30.,T=1.;vec3 sum=vec3(0),sun=normalize(uSun);float mu=dot(rd,sun),phase=hg(mu,.76)*1.6+hg(mu,-.27)*.4;\n"
+    " for(int i=0;i<30;i++){float t=a+(float(i)+ign)*ds;vec3 pos=uCam+rd*t;vec2 tile=((pos.xz-uGrid)*vec2(1,-1)/200.+.5)/384.;\n"
     "  if(raw<=0.&&all(greaterThanEqual(tile,vec2(0)))&&all(lessThanEqual(tile,vec2(1)))&&pos.y<texture(uTerrain,tile).r)break;\n"
     "  float d=shape(pos);if(d<.055)continue;\n"
     "  vec3 q=pos*.0015+vec3(uTime*.014,0.,0.);float h=clamp((altitude(pos)-1600.)/1800.,0.,1.);\n"
     "  float billows=perlin(q*.63)*.36+(1.-cell(q*.58))*.24;\n"
-    "  float erosion=cell(q*2.)*.16+cell(q*5.1)*mix(.08,.20,h);\n"
+    "  float far=smoothstep(8000.,15000.,t);float fine=far<1.?mix(cell(q*5.1),.50,far):.50;float mid=smoothstep(18000.,28000.,t);float coarse=mid<1.?mix(cell(q*2.),.50,mid):.50;float erosion=coarse*.16+fine*mix(.08,.20,h);\n"
     "  d=smoothstep(.08,.53,d+billows-erosion)*(1.-smoothstep(45000.,90000.,t));if(d<.001)continue;\n"
-    "  float od=0.;for(int j=0;j<5;j++){vec3 offset=sun*(float(j)+.5)*240.;float local=n3((pos+offset)*.000544);\n"
-    "   float height=h+offset.y/1800.;od+=max(0.,d+(local-.5)*.43)*smoothstep(0.,.1,height)*(1.-smoothstep(.65,1.,height))*.90;}\n"
+    "  float od=0.;for(int j=0;j<4;j++){vec3 offset=sun*(float(j)+.5)*290.;float local=n3((pos+offset)*.000544);\n"
+    "   float height=h+offset.y/1800.;od+=max(0.,d+(local-.5)*.43)*smoothstep(0.,.1,height)*(1.-smoothstep(.65,1.,height))*1.12;}\n"
     "  float light=max(exp(-od),.25*exp(-od*.25));\n"
     "  vec3 c=vec3(.24,.37,.60)+uSunCol*light*(.78+phase)*vec3(1.14,1.02,.88);c=mix(c,vec3(.39,.52,.72),smoothstep(45000.,90000.,t));\n"
-    "  float opacity=1.-exp(-d*ds*.00145*exp(-pow(t/30000.,2.)));sum+=T*opacity*c;T*=1.-opacity;if(T<.025)break;}finalColor=vec4(sum,1.-T);}\n";
+    "  float opacity=1.-exp(-d*ds*.00145*exp(-pow(t/30000.,2.)));sum+=T*opacity*c;T*=1.-opacity;if(T<.04)break;}finalColor=vec4(sum,1.-T);}\n";
+
+/* depth-aware upsample of the low-resolution cloud buffer: a pixel only takes cloud traced at a similar scene depth, so
+ * aircraft and ridge silhouettes stay sharp */
+static const char* CLOUD_UP_FS =
+    "#version 330\n in vec2 fragTexCoord; out vec4 finalColor; uniform sampler2D texture0, uDepth; uniform vec2 uLow;\n"
+    "float eye(vec2 c){float raw=texture(uDepth,c).r;return raw>0.?240000./mix(120000.,2.,raw):120000.;}\n"
+    "void main(){vec2 p=fragTexCoord*uLow-.5,i=floor(p),f=p-i;float here=eye(fragTexCoord);vec4 sum=vec4(0.);float total=0.;\n"
+    " for(int k=0;k<4;k++){vec2 o=vec2(k&1,k>>1),c=(i+o+.5)/uLow;vec2 b=mix(1.-f,f,o);"
+    " float w=(b.x*b.y+.002)/(.01+abs(eye(c)-here)/here);sum+=w*texture(texture0,c);total+=w;}\n"
+    " finalColor=sum/total;}\n";
+static Shader cloud_up_sh; static int L_up_depth, L_up_low;
+static RenderTexture2D scene_color;           /* scene colour without its depth, so the composite may sample that depth */
 
 static const char* BB_VS =
     "#version 330\n in vec3 vertexPosition; in vec2 vertexTexCoord; in mat4 instanceTransform;\n"
@@ -148,7 +160,8 @@ static const char* COMP_FS =
     " float luma=dot(graded,vec3(.2126,.7152,.0722)); finalColor=vec4(clamp(mix(vec3(luma),graded,1.16),0.,1.),1.);}\n";
 static Shader sky_sh, cloud_sh, bb_sh, bright_sh, blur_sh, comp_sh; static int L_bloomtex, L_bloomk, L_expo, fx_hdr;
 static Mesh quad_mesh; static Material bb_mat;
-static RenderTexture2D scene_rt, bloom_a, bloom_b, cloud_rt;
+static RenderTexture2D scene_rt, bloom_a, bloom_b, cloud_rt, cloud_near_rt, *cloud_out;
+static float g_cloud_density;      /* smoothed 0..1 at the camera (viewer_cloud.inc) */
 static int fx_ready, fx_w, fx_h, bloom_on = 1;
 static int L_sky[10], L_bb[8], L_thr, L_dir, L_ribbon_time;
 static float fx_time;
@@ -187,10 +200,15 @@ static RenderTexture2D load_rt_hdr(int w, int h, int depth) {
 static void fx_targets(void) {
     int w = GetScreenWidth(), h = GetScreenHeight();
     if (w == fx_w && h == fx_h) return;
-    if (fx_w) { UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); UnloadRenderTexture(cloud_rt); }
+    if (fx_w) { rlUnloadFramebuffer(scene_color.id); UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); UnloadRenderTexture(cloud_rt); UnloadRenderTexture(cloud_near_rt); }
     fx_hdr = 1;
     scene_rt = load_rt_hdr(w, h, 1); bloom_a = load_rt_hdr(w / 2, h / 2, 0); bloom_b = load_rt_hdr(w / 2, h / 2, 0);
-    cloud_rt = load_rt_hdr(w * 65 / 100, h * 65 / 100, 0);
+    cloud_rt = load_rt_hdr(w * 45 / 100, h * 45 / 100, 0);
+    cloud_near_rt = load_rt_hdr(w * 34 / 100, h * 34 / 100, 0);   /* inside the deck every ray marches dense cloud, and it is all soft */
+    SetTextureFilter(cloud_near_rt.texture, TEXTURE_FILTER_BILINEAR);
+    scene_color = (RenderTexture2D){ 0 };
+    scene_color.id = rlLoadFramebuffer(); scene_color.texture = scene_rt.texture;
+    rlFramebufferAttach(scene_color.id, scene_rt.texture.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
     SetTextureFilter(bloom_a.texture, TEXTURE_FILTER_BILINEAR); SetTextureFilter(bloom_b.texture, TEXTURE_FILTER_BILINEAR); SetTextureFilter(cloud_rt.texture, TEXTURE_FILTER_BILINEAR);
     fx_w = w; fx_h = h;
 }
@@ -203,8 +221,10 @@ static void fx_init(void) {
     blur_sh = LoadShaderFromMemory(NULL, BLUR_FS);
     comp_sh = LoadShaderFromMemory(NULL, COMP_FS);
     ribbon_sh = LoadShaderFromMemory(NULL, RIBBON_FS);
+    cloud_up_sh = LoadShaderFromMemory(NULL, CLOUD_UP_FS);
+    L_up_depth = GetShaderLocation(cloud_up_sh, "uDepth"); L_up_low = GetShaderLocation(cloud_up_sh, "uLow");
     L_ribbon_time = GetShaderLocation(ribbon_sh, "uTime");
-    if (!IsShaderValid(sky_sh) || !IsShaderValid(cloud_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh) || !IsShaderValid(comp_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
+    if (!IsShaderValid(sky_sh) || !IsShaderValid(cloud_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh) || !IsShaderValid(comp_sh) || !IsShaderValid(cloud_up_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
     const char* sk[10] = { "uFwd", "uRight", "uUp", "uSun", "uZenith", "uHorizon", "uSunCol", "uTan", "uCam", "uTime" };
     for (int k = 0; k < 10; k++) L_sky[k] = GetShaderLocation(sky_sh, sk[k]);
     const char* ck[11] = { "uFwd", "uRight", "uUp", "uCam", "uSun", "uSunCol", "uTan", "uTime", "uDepth", "uTerrain", "uGrid" };
@@ -223,9 +243,9 @@ static void fx_init(void) {
 }
 static void fx_unload(void) {
     if (!fx_ready) return;
-    UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); UnloadRenderTexture(cloud_rt);
+    UnloadRenderTexture(scene_rt); UnloadRenderTexture(bloom_a); UnloadRenderTexture(bloom_b); UnloadRenderTexture(cloud_rt); UnloadRenderTexture(cloud_near_rt);
     UnloadShader(sky_sh); UnloadShader(cloud_sh); UnloadShader(bright_sh); UnloadShader(blur_sh); UnloadShader(comp_sh); UnloadShader(bb_sh); UnloadMesh(quad_mesh);
-    UnloadShader(ribbon_sh);
+    UnloadShader(ribbon_sh); UnloadShader(cloud_up_sh); rlUnloadFramebuffer(scene_color.id);
 }
 
 static void set3(Shader s, int loc, Vector3 v) { float f[3] = { v.x, v.y, v.z }; SetShaderValue(s, loc, f, SHADER_UNIFORM_VEC3); }
@@ -354,7 +374,11 @@ static int vortex_rib[VIPER_MAX_JETS][2], flare_rib[VIPER_MAX_JETS], gun_was[VIP
 static float flare_rib_age[VIPER_MAX_JETS];
 static float rib_clock, gun_clock[VIPER_MAX_JETS], salvo_t[VIPER_MAX_JETS]; static int salvo_left[VIPER_MAX_JETS];
 
+static void kill_reset(void);
+static void kill_update(float dt);
+static int g_fx_replay;                        /* replay playback: the recorded charge count already shows each salvo */
 static void fx_reset(void) {
+    kill_reset();
     memset(bills, 0, sizeof(bills)); memset(ribs, 0, sizeof(ribs)); memset(msl_was, 0, sizeof(msl_was));
     memset(salvo_left, 0, sizeof(salvo_left)); memset(viper_sc_flares, 0, sizeof(viper_sc_flares)); bb_n[0] = bb_n[1] = 0;
     for (int i = 0; i < VIPER_MAX_JETS; i++) { vortex_rib[i][0] = vortex_rib[i][1] = -1; flare_rib[i] = -1; flare_rib_age[i] = 9; }
@@ -400,7 +424,12 @@ static void fx_update(float dt) {
         if (ms->active && ms->type != MSL_BOMB) {
             Vector3 p = ned2r(g_mrender[m]), d = norm3(ned2r(ms->vel));
             fx_missile_smoke(m, Vector3Subtract(p, Vector3Scale(d, 2.5f)), sample);
-            bb_push(1, Vector3Subtract(p, Vector3Scale(d, 2.5f)), 2.8f, 0.1f, BK_FIRE, (float)m, (Vector3){ 1, 1, 1 }, 1.2f, (Vector3){ 0 }, 1);   /* motor */
+            Vector3 nozzle = Vector3Subtract(p, Vector3Scale(d, 2.0f));
+            float seen = vclampf((Vector3Distance(nozzle, g_view_pos) - 6.0f) / 110.0f, 0.0f, 1.0f);   /* far: a bright point; close: a small flame */
+            bb_push(1, nozzle, 0.30f + 2.5f * seen, 0.1f, BK_FIRE, (float)m, (Vector3){ 1, 1, 1 }, 0.75f + 0.45f * seen, (Vector3){ 0 }, 1);   /* motor */
+            if (seen < 1.0f) for (int k = 0; k < 4; k++)
+                bb_push(1, Vector3Subtract(nozzle, Vector3Scale(d, 0.45f + 0.55f * k)), 0.20f - 0.03f * k, 0.15f + 0.12f * k, BK_GLOW, (float)(m + k),
+                        (Vector3){ 1.0f, 0.78f - 0.09f * k, 0.42f }, (1.0f - seen) * (1.1f - 0.2f * k), d, 2.6f);
         } else if (msl_was[m] && msl_rib[m] >= 0) ribs[msl_rib[m]].active = 0;
         msl_was[m] = ms->active && ms->type != MSL_BOMB;
     }
@@ -430,7 +459,7 @@ static void fx_update(float dt) {
         if (j->cm_charges < cm_was[i]) {
             if (viper_sc_flares[i] == 0) viper_sc_flare_age[i] = 0.0f;
             viper_sc_flares[i] += cm_was[i] - j->cm_charges;
-            if (!salvo_left[i]) { salvo_left[i] = 2; salvo_t[i] = 0.3f; }
+            if (!salvo_left[i] && !g_fx_replay) { salvo_left[i] = 2; salvo_t[i] = 0.3f; }
         }
         if (salvo_left[i]) {
             salvo_t[i] -= dt;
@@ -466,6 +495,7 @@ static void fx_update(float dt) {
         if (j->health < 0.5f && frnd(0, 1) < dt * 30) fx_emit(BK_SMOKE, ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-7, 0, 0)))), (Vector3){ 0, 3, 0 }, 7.0f, 4.0f, 19.0f, (Color){ 35, 34, 33, 255 }, 0.82f);
         if (j->health < 0.35f && frnd(0, 1) < dt * 40) fx_emit(BK_FIRE, ned2r(v3add(j->rb.pos, qrot(j->rb.q, v3(-7, 0, 0)))), (Vector3){ 0 }, 0.4f, 3.0f, 6.0f, WHITE, 1.0f);
     }
+    kill_update(dt);
     for (int i = 0; i < NBB; i++) {
         Bill* b = &bills[i];
         if (!b->alive) continue;
@@ -498,6 +528,8 @@ static void fx_jet_glows(const JetState* j, int team) {
     }
 }
 
+#include "viewer_kill.inc"
+
 static void fx_draw(Camera3D cam) {
     if (!fx_ready) return;
     const Preset* P = &PRESETS[preset_i];
@@ -506,6 +538,8 @@ static void fx_draw(Camera3D cam) {
         const Bill* b = &bills[i];
         if (!b->alive) continue;
         float a = b->age / b->life, s = b->size + (b->size_end - b->size) * a;
+        if (b->kind == BK_SPARK || b->kind == BK_GLOW)               /* flares dropping past the chase camera stay points */
+            s *= vclampf(Vector3Distance(b->p, cam.position) / 110.0f, 0.2f, 1.0f);
         bb_push(b->kind == BK_SMOKE ? 0 : 1, b->p, s, a, b->kind, b->seed, (Vector3){ b->col.r / 255.0f, b->col.g / 255.0f, b->col.b / 255.0f }, b->alpha * (b->kind == BK_GLOW ? 1.0f - a : 1.0f), b->dir, b->stretch);
     }
     for (int i = 0; i < env.n_jets; i++) fx_jet_glows(&env.jets[i], env.jets[i].team);
@@ -525,6 +559,8 @@ static void fx_draw(Camera3D cam) {
     EndBlendMode();
     BeginBlendMode(BLEND_ADDITIVE);
     if (bb_n[1]) DrawMeshInstanced(quad_mesh, bb_mat, bb_xf[1], bb_n[1]);
+    kill_draw_shocks(r, u);
+    rlDrawRenderBatchActive();
     EndBlendMode();
     rlDrawRenderBatchActive();
     rlEnableDepthMask();
@@ -539,12 +575,26 @@ static void fx_cloud_render(Camera3D cam) {
     set3(cloud_sh,L_cloud[4],fx_sun());set3(cloud_sh,L_cloud[5],PRESETS[preset_i].sun_col);
     SetShaderValue(cloud_sh,L_cloud[6],tn,SHADER_UNIFORM_VEC2);SetShaderValue(cloud_sh,L_cloud[7],&fx_time,SHADER_UNIFORM_FLOAT);
     SetShaderValue(cloud_sh,L_cloud[10],&terrain_grid_origin,SHADER_UNIFORM_VEC2);
-    BeginTextureMode(cloud_rt);ClearBackground(BLANK);BeginBlendMode(BLEND_ALPHA_PREMULTIPLY);BeginShaderMode(cloud_sh);
+    cloud_out = g_cloud_density > .22f ? &cloud_near_rt : &cloud_rt;
+    BeginTextureMode(*cloud_out);ClearBackground(BLANK);BeginBlendMode(BLEND_ALPHA_PREMULTIPLY);BeginShaderMode(cloud_sh);
     SetShaderValueTexture(cloud_sh,L_cloud[8],scene_rt.depth);
     SetShaderValueTexture(cloud_sh,L_cloud[9],terrain_height_tex);
     Texture2D white={rlGetTextureIdDefault(),1,1,1,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-    DrawTexturePro(white,(Rectangle){0,0,1,1},(Rectangle){0,0,(float)cloud_rt.texture.width,(float)cloud_rt.texture.height},(Vector2){0},0,WHITE);
+    DrawTexturePro(white,(Rectangle){0,0,1,1},(Rectangle){0,0,(float)cloud_out->texture.width,(float)cloud_out->texture.height},(Vector2){0},0,WHITE);
     EndShaderMode();EndBlendMode();EndTextureMode();
+}
+
+static void fx_cloud_composite(void) {
+    float low[2] = { (float)cloud_out->texture.width, (float)cloud_out->texture.height };
+    BeginTextureMode(scene_color);
+    BeginBlendMode(BLEND_ALPHA_PREMULTIPLY);
+    BeginShaderMode(cloud_up_sh);
+    SetShaderValue(cloud_up_sh, L_up_low, low, SHADER_UNIFORM_VEC2);
+    SetShaderValueTexture(cloud_up_sh, L_up_depth, scene_rt.depth);
+    DrawTexturePro(cloud_out->texture, (Rectangle){ 0, 0, low[0], -low[1] }, (Rectangle){ 0, 0, (float)fx_w, (float)fx_h }, (Vector2){ 0 }, 0, WHITE);
+    EndShaderMode();
+    EndBlendMode();
+    EndTextureMode();
 }
 
 static void fx_bloom_composite(void) {
