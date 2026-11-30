@@ -420,8 +420,7 @@ static void dbg_timeline_reset(const char* load_line) {
 /* ================================================================ performance */
 #define DBG_PERF_N 240
 static float dbg_sim_ms[DBG_PERF_N], dbg_render_ms[DBG_PERF_N]; static long dbg_perf_n;
-static void dbg_perf_stats(const float* a, double* avg, double* p95, double* worst) {
-    long n = dbg_perf_n < DBG_PERF_N ? dbg_perf_n : DBG_PERF_N;
+static void dbg_perf_stats(const float* a, long n, double* avg, double* p95, double* worst) {
     float s[DBG_PERF_N]; double t = 0; *worst = 0;
     for (long k = 0; k < n; k++) { s[k] = a[k]; t += a[k]; if (a[k] > *worst) *worst = a[k]; }
     *avg = n ? t / n : 0;
@@ -699,6 +698,11 @@ static void dbg_inspect_renderer(void) {
     jkey("window"); jarr(); jint(GetScreenWidth()); jint(GetScreenHeight()); jarr_end();
     jkey("hdr_targets"); jarr(); jint(fx_w); jint(fx_h); jarr_end();
     JK_BOOL("post_fx", fx_ready); JK_BOOL("bloom", bloom_on); JK_STR("lighting", PRESETS[preset_i].name);
+    JK_INT("forest_instances", (int)forest_visible_count);
+    JK_INT("detailed_forest_instances", (int)forest_detail_count);
+    JK_INT("building_instances", (int)building_visible_count);
+    JK_INT("bridge_segments", bridge_visible_count);
+    JK_INT("pavement_texture_width", terrain_pavement_tex.width);
     jkey("shaders_valid"); jobj();
     JK_BOOL("terrain", IsShaderValid(terrain_shader)); JK_BOOL("unit", IsShaderValid(unit_shader)); JK_BOOL("blast", IsShaderValid(blast_shader));
     JK_BOOL("sky", IsShaderValid(sky_sh)); JK_BOOL("cloud", IsShaderValid(cloud_sh)); JK_BOOL("cloud_upsample", IsShaderValid(cloud_up_sh)); JK_BOOL("cloud_denoise", IsShaderValid(cloud_dn_sh));
@@ -710,10 +714,11 @@ static void dbg_inspect_renderer(void) {
 }
 static void dbg_inspect_perf(void) {
     double a, p, w;
+    long n = dbg_perf_n < DBG_PERF_N ? dbg_perf_n : DBG_PERF_N;
     jkey("performance"); jobj();
     JK_INT("ticks_measured", dbg_perf_n < DBG_PERF_N ? dbg_perf_n : DBG_PERF_N);
-    dbg_perf_stats(dbg_sim_ms, &a, &p, &w); jkey("simulation_ms"); jobj(); JK_NUM("avg", a); JK_NUM("p95", p); JK_NUM("worst", w); jobj_end();
-    dbg_perf_stats(dbg_render_ms, &a, &p, &w); jkey("render_cpu_ms"); jobj(); JK_NUM("avg", a); JK_NUM("p95", p); JK_NUM("worst", w); jobj_end();
+    dbg_perf_stats(dbg_sim_ms, n, &a, &p, &w); jkey("simulation_ms"); jobj(); JK_NUM("avg", a); JK_NUM("p95", p); JK_NUM("worst", w); jobj_end();
+    dbg_perf_stats(dbg_render_ms, n, &a, &p, &w); jkey("render_cpu_ms"); jobj(); JK_NUM("avg", a); JK_NUM("p95", p); JK_NUM("worst", w); jobj_end();
     JK_STR("gpu", "not measured separately: render_cpu_ms includes the buffer swap, so it bounds GPU time from above");
     JK_INT("snapshot_bytes", (long long)dbg_blob_size());
     jobj_end();
@@ -1017,6 +1022,7 @@ static const char* DBG_HELP[] = {
     "assert [all|ui|state|physics|render]",
     "describe [frame]                  the current screen as text: screen, clickable ids, visible text, aircraft in view, problems",
     "render-report | screenshot PATH | compare GOLDEN.png [max_mean_diff]   (screenshots only for questions about pixels)",
+    "map-shot PATH E UP S TARGET_E TARGET_UP TARGET_S [base] [frames N]   render a fixed island camera and optionally time it",
     "snapshot | rewind N | goto TICK | replay-check",
     "repro save PATH | repro run PATH | corpus [DIR] | fuzz ITERATIONS [seed S] [actions N] [out DIR]",
     "quit",
@@ -1243,6 +1249,57 @@ static int dbg_dispatch_one(const char* line) {
     else if (!strcmp(c, "render-report")) { dbg_issue_n = 0; dbg_render_report(1); }
     else if (!strcmp(c, "describe")) { render(); dbg_describe(dbg_has("frame")); }
     else if (!strcmp(c, "screenshot")) { const char* p = dbg_arg(1, "build/viperctl.png"); render(); TakeScreenshot(p); JK_STR("path", p); }
+    else if (!strcmp(c, "map-shot")) {
+        if (dbg_argc < 8 || !g_island) {
+            ok = 0; JK_STR("error", "map-shot requires an island map and six camera coordinates");
+        } else {
+            float points[6];
+            for (int i = 0; i < 6; i++) {
+                char* end;
+                points[i] = strtof(dbg_argv[i + 2], &end);
+                if (end == dbg_argv[i + 2] || *end || !isfinite(points[i])) ok = 0;
+            }
+            if (!ok) { JK_STR("error", "invalid camera coordinates"); }
+            else {
+                ViperWorld original = env.world;
+                viper_world_use_vmap(&env.world);
+                dbg_base_terrain = dbg_has("base");
+                Camera3D camera = {
+                    { points[0], points[1], points[2] },
+                    { points[3], points[4], points[5] },
+                    { 0, 1, 0 }, 55.0f, CAMERA_PERSPECTIVE
+                };
+                Vec3 focus = v3(-points[5], points[3], 0);
+                const char* frames_arg = dbg_after("frames");
+                if (frames_arg) {
+                    int n = atoi(frames_arg);
+                    if (n < 1) n = 1;
+                    if (n > DBG_PERF_N) n = DBG_PERF_N;
+                    float elapsed[DBG_PERF_N];
+                    for (int i = -8; i < n; i++) {
+                        double start = GetTime();
+                        render_world(camera, focus, -1);
+                        EndDrawing();
+                        if (i >= 0) elapsed[i] = (float)((GetTime() - start) * 1000.0);
+                    }
+                    double avg, p95, worst;
+                    dbg_perf_stats(elapsed, n, &avg, &p95, &worst);
+                    JK_INT("frames", n); JK_NUM("average_ms", avg);
+                    JK_NUM("p95_ms", p95); JK_NUM("worst_ms", worst);
+                }
+                render_world(camera, focus, -1);
+                rlDrawRenderBatchActive();
+                Image image = LoadImageFromScreen();
+                EndDrawing();
+                ok = image.data && ExportImage(image, dbg_argv[1]);
+                if (image.data) UnloadImage(image);
+                dbg_base_terrain = 0;
+                env.world = original;
+                terrain_dirty = 1;
+                JK_STR("path", dbg_argv[1]);
+            }
+        }
+    }
     else if (!strcmp(c, "compare")) {
         render();
         Image now = LoadImageFromScreen(), gold = LoadImage(dbg_arg(1, ""));

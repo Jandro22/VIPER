@@ -5,3 +5,4 @@
 *.sbatch text eol=lf
 *.bin binary
 *.pt binary
+*.vmap binary

@@ -135,7 +135,7 @@ static const char* TERRAIN_VS =
     "#version 330\n"
     "in vec3 vertexPosition;\n"
     "in vec3 vertexNormal;\n"
-    "uniform mat4 mvp; uniform float uWaterLevel,uTerrainTime; uniform int uWaterPass;\n"
+    "uniform mat4 mvp; uniform float uWaterLevel,uTerrainTime; uniform int uWaterPass; uniform vec3 uSurfaceGrid;\n"
     ""
     "out vec3 worldPos;\n"
     "out vec3 worldNormal; out float groundHeight;\n"
@@ -143,8 +143,10 @@ static const char* TERRAIN_VS =
     " if(uWaterPass!=0){vec2 p=worldPos.xz; float t=uTerrainTime;"
     "  vec2 d0=normalize(vec2(.91,.42)),d1=normalize(vec2(-.36,.93)),d2=normalize(vec2(.68,-.73));"
     "  float a0=dot(p,d0)*.0062+t*.85,a1=dot(p,d1)*.011-t*1.17,a2=dot(p,d2)*.019+t*1.72;"
-    "  worldPos.xz+=d0*cos(a0)*3.3+d1*cos(a1)*1.7+d2*cos(a2)*.7;"
-    "  worldPos.y=uWaterLevel+sin(a0)*3.3+sin(a1)*1.7+sin(a2)*.7;}"
+    "  float swell=uSurfaceGrid.z>0.?.065:1.;"
+    "  worldPos.xz+=swell*(d0*cos(a0)*3.3+d1*cos(a1)*1.7+d2*cos(a2)*.7);"
+    "  worldPos.y=uWaterLevel+swell*(sin(a0)*3.3+sin(a1)*1.7+sin(a2)*.7);}"
+    " else if(uSurfaceGrid.z>0.&&groundHeight<=.5) worldPos.y=-15.;"
     " worldNormal=normalize(vertexNormal); gl_Position=mvp*vec4(worldPos,1.0); }\n";
 
 static const char* TERRAIN_FS =
@@ -152,6 +154,8 @@ static const char* TERRAIN_FS =
     "in vec3 worldPos; in vec3 worldNormal; in float groundHeight;\n"
     "uniform vec3 uCameraPos; uniform vec3 uSunDir; uniform vec3 uFogColor;\n"
     "uniform vec3 uTerrainSunColor, uTerrainSky; uniform sampler2D texture0; uniform vec2 uGridOrigin;\n"
+    "uniform sampler2D uSurface,uIslandDem; uniform vec3 uSurfaceGrid,uTerrainHorizon;\n"
+    "uniform sampler2D uPavement; uniform int uPavementEnabled;\n"
     "uniform float uSnowLine, uWaterLevel, uTerrainTime; uniform int uContours, uWaterPass;\n"
     "out vec4 finalColor;\n"
     "float hash21(vec2 p){ vec3 q=fract(vec3(p.xyx)*0.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }\n"
@@ -178,6 +182,37 @@ static const char* TERRAIN_FS =
     "float fbm2(vec2 p){mat2 R=mat2(.80,.60,-.60,.80);vec2 q=R*p;"
     " return .55*gradNoise(q)+.29*gradNoise(R*q*2.07+11.3)+.16*gradNoise(R*R*q*4.31+5.7);}\n"
     "float triNoise(vec3 p,vec3 w){return w.y*fbm2(p.xz)+w.x*fbm2(p.zy+19.1)+w.z*fbm2(p.xy+47.7);}\n"
+    "int surfaceClass(ivec2 q,ivec2 extent){"
+    " return int(texelFetch(uSurface,clamp(q,ivec2(0),extent-1),0).r*255.+.5)&15;"
+    "}\n"
+    "vec2 surfaceIndex(vec2 p){return (p*vec2(1.,-1.)-uSurfaceGrid.xy)*uSurfaceGrid.z;}\n"
+    "float coastalHeight(vec2 p){return texture(uIslandDem,(surfaceIndex(p)+.5)/vec2(textureSize(uIslandDem,0))).r;}\n"
+    "vec3 horizonLight(vec3 direction,vec3 sun){"
+    " float mu=dot(normalize(vec3(direction.x,0.,direction.z)),sun);"
+    " vec3 beta=vec3(.020,.046,.105), loss=1.-exp(-(beta+.030)/.162);"
+    " float ray=.0596831*(1.+mu*mu), g=.94;"
+    " float mie=(1.-g*g)/(12.56637*pow(1.+g*g-2.*g*mu,1.5));"
+    " float sunset=exp(-max(sun.y,.025)*5.5);"
+    " return uTerrainHorizon*.52+beta*ray*loss*vec3(.52,.78,1.35)*7.8"
+    " +.0072*mie*loss*uTerrainSunColor*(1.6+2.8*sunset)"
+    " +vec3(1.,.34,.08)*sunset*(.2+.8*pow(max(mu,0.),5.));"
+    "}\n"
+    "float seaCoverage(vec2 p){"
+    " vec2 uv=surfaceIndex(p); ivec2 size=textureSize(uSurface,0), q=ivec2(floor(uv)); vec2 f=fract(uv);"
+    " float a=float(surfaceClass(q,size)==0), b=float(surfaceClass(q+ivec2(1,0),size)==0);"
+    " float c=float(surfaceClass(q+ivec2(0,1),size)==0), d=float(surfaceClass(q+1,size)==0);"
+    " return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);"
+    "}\n"
+    "vec3 landColor(int cls,float field,float heath){"
+    " if(cls==0)return vec3(.045,.093,.087);"
+    " if(cls==1)return vec3(.30,.29,.245);"
+    " if(cls==2)return mix(vec3(.145,.125,.101),vec3(.245,.213,.143),heath);"
+    " if(cls==3)return mix(vec3(.13,.22,.101),vec3(.255,.279,.146),field);"
+    " if(cls==4)return mix(vec3(.123,.197,.100),vec3(.170,.228,.113),field);"
+    " if(cls==5)return vec3(.188,.184,.169);"
+    " if(cls>=6&&cls<=8)return vec3(.075,.077,.079);"
+    " return vec3(.035,.084,.082);"
+    "}\n"
     "void main(){\n"
     " vec3 N=normalize(worldNormal); float h=worldPos.y;\n"
     " vec3 L=normalize(uSunDir), V=normalize(uCameraPos-worldPos); float d=distance(worldPos,uCameraPos);\n"
@@ -186,27 +221,75 @@ static const char* TERRAIN_FS =
     " float outAlpha=1.;"
     " if(uWaterPass!=0){float depth=uWaterLevel-ground(worldPos.xz);"
     " vec2 p=worldPos.xz; float t=uTerrainTime;"
+    " float sea=0.;"
+    " if(uSurfaceGrid.z>0.){sea=seaCoverage(p); if(sea<.32&&coastalHeight(p)>1.)discard;}"
     " float swellWarp=valueNoise(p*.0031+vec2(t*.018,-t*.013))*4.;"
     " float chopWarp=valueNoise(p*.0131+vec2(-t*.034,t*.029))*5.;"
     " float w0=dot(p,vec2(.022,.012))+t*1.4+swellWarp, w1=p.y*.14-t*2.+chopWarp, w2=dot(p,vec2(-.013,.022))-t*1.7+1.571-swellWarp;"
     " float w3=dot(p,vec2(.082,-.113))+t*2.3+chopWarp, w4=dot(p,vec2(-.105,-.092))-t*1.9-chopWarp;"
     " float w5=dot(p,vec2(.79,.66))+t*3.1, w6=dot(p,vec2(-.62,.81))-t*2.8;"
     " vec3 n=normalize(vec3(.078*ripple(w0)+.034*ripple(w1)+.021*ripple(w3)+.008*ripple(w5),1.,.094*ripple(w2)+.031*ripple(w4)+.014*ripple(w6)));"
-    " float fr=.035+.88*pow(1.-max(dot(n,V),0.),5.);"
+    " float fr=.055+.82*pow(1.-max(dot(n,V),0.),4.);"
     " vec3 sky=mix(uFogColor,uTerrainSky,sqrt(max(reflect(-V,n).y,0.)));"
     " vec3 water=mix(vec3(.018,.075,.081), vec3(.009,.052,.085),smoothstep(0.,80.,depth));"
-    " float highlight=pow(max(dot(reflect(-L,n),V),0.),360.)*sunlight(worldPos,L);"
-    " float sparkle=pow(max(dot(reflect(-L,normalize(n+vec3(.025,0.,-.02))),V),0.),1100.)*sunlight(worldPos,L);"
+    " float sun= sunlight(worldPos,L);"
+    " float highlight=pow(max(dot(reflect(-L,n),V),0.),240.)*sun;"
+    " float sparkle=pow(max(dot(reflect(-L,normalize(n+vec3(.025,0.,-.02))),V),0.),850.)*sun;"
     " float glitter=smoothstep(.73,.965,valueNoise(p*.092+vec2(t*1.7,-t*1.2)))*smoothstep(.46,.88,valueNoise(p*.206-vec2(t*.9,t*1.4)));"
     " float foam=(1.-smoothstep(0.,15.,depth))*smoothstep(.48,.82,valueNoise(p*.037+t*.16));"
     " lit=mix(water,sky,fr)+uTerrainSunColor*(highlight*(.025+.28*glitter)+sparkle*(.12+1.55*glitter))+vec3(.004,.007,.009)*foam;"
     " outAlpha=.94*smoothstep(-24.,190.,depth);"
+    " if(uSurfaceGrid.z>0.){"
+    " float waterDepth=15.*smoothstep(.48,1.,sea);"
+    " float shallows=1.-smoothstep(0.,5.,waterDepth);"
+    " vec3 ocean=mix(vec3(.025,.092,.114),vec3(.058,.163,.149),shallows);"
+    " vec3 softN=normalize(mix(vec3(0,1,0),n,.44));"
+    " float fresnel=.02+.98*pow(1.-max(dot(softN,V),0.),5.);"
+    " vec3 reflected=mix(uFogColor,uTerrainSky,sqrt(max(reflect(-V,softN).y,0.)));"
+    " float surf=(1.-smoothstep(.5,3.,waterDepth))*smoothstep(.45,.65,sea)"
+    " *smoothstep(.37,.72,valueNoise(p*.12+vec2(t*.28,-t*.13)));"
+    " lit=mix(ocean,reflected,fresnel)+uTerrainSunColor*(highlight*.032+sparkle*.045)+vec3(.10,.13,.12)*surf;"
+    " outAlpha=.99;"
+    " }"
     " }else{\n"
+    " if(uSurfaceGrid.z>0.&&h<80.){"
+    " float sea=seaCoverage(worldPos.xz);"
+    " if(sea>=.62||(sea>=.32&&coastalHeight(worldPos.xz)<=1.))discard;"
+    " }"
     " N=smoothNormal(worldPos.xz);\n"
     " vec3 valley=vec3(.081,.124,.096), pine=vec3(.045,.103,.075), slate=vec3(.28,.31,.35), snow=vec3(.90,.96,1.05);\n"
     " vec3 base=mix(valley,pine,smoothstep(250.0,1450.0,h));\n"
+    " if(uSurfaceGrid.z>0.){"
+    " vec2 ij=surfaceIndex(worldPos.xz);"
+    " ivec2 extent=textureSize(uSurface,0);"
+    " if(all(greaterThanEqual(ij,vec2(0)))&&all(lessThanEqual(ij,vec2(extent-1)))){"
+    " vec2 p=worldPos.xz, warp=vec2(valueNoise(p*.018),valueNoise(p*.018+19.7));"
+    " vec2 fine=vec2(valueNoise(p*.047+11.),valueNoise(p*.047-3.));"
+    " ij+=((warp-.5)*34.+(fine-.5)*11.)*uSurfaceGrid.z;"
+    " ivec2 q=ivec2(floor(ij)); vec2 f=fract(ij);"
+    " int a=surfaceClass(q,extent), b=surfaceClass(q+ivec2(1,0),extent);"
+    " int c=surfaceClass(q+ivec2(0,1),extent), e=surfaceClass(q+ivec2(1,1),extent);"
+    " bool forestEdge=a==4||b==4||c==4||e==4;"
+    " vec2 edge=max(vec2(forestEdge?.50:.23),min(vec2(.50),fwidth(ij)*.55));"
+    " f=smoothstep(.5-edge,.5+edge,f);"
+    " vec2 parcels=mat2(.87,.49,-.49,.87)*p*.0047+(warp-.5)*.12;"
+    " vec2 margin=abs(fract(parcels)-.5);"
+    " float hedge=smoothstep(.465,.495,max(margin.x,margin.y))*(1.-smoothstep(.10,.24,length(fwidth(parcels))));"
+    " float closeDetail=1.-smoothstep(2200.,5000.,d);"
+    " float field=smoothstep(.18,.82,.55*valueNoise(p*.0036)+.24*valueNoise(p*.0113+5.)+.21*hash21(floor(parcels)))-(.17+.18*closeDetail)*hedge;"
+    " float heath=.67*valueNoise(p*.0049)+.33*valueNoise(p*.021+8.);"
+    " vec3 row0=mix(landColor(a,field,heath),landColor(b,field,heath),f.x);"
+    " vec3 row1=mix(landColor(c,field,heath),landColor(e,field,heath),f.x);"
+    " base=mix(row0,row1,f.y);"
+    " vec2 detail=mat2(.81,.59,-.59,.81)*p*.14;"
+    " float footprint=max(length(dFdx(detail)),length(dFdy(detail)));"
+    " float grit=gradNoise(detail)-.5, scrub=gradNoise(detail*.28+4.1)-.5;"
+    " base*=1.+.52*grit*(1.-smoothstep(.28,.90,footprint))"
+    "         +.36*scrub*(1.-smoothstep(.65,2.5,footprint));"
+    " }}\n"
     " vec3 tw=N*N;tw*=tw;tw/=max(tw.x+tw.y+tw.z,1e-4);\n"
     " float broad=triNoise(worldPos*.0021,tw), grain=triNoise(worldPos*.0093,tw);\n"
+    " if(uSurfaceGrid.z>0.)base*=.85+.22*grain+.08*broad;\n"
     " float rock=max(1.0-smoothstep(0.70,0.86,N.y+0.07*(broad-.5)),smoothstep(1250.,1850.,h+260.*(broad-.5)));"
     /* soft layered strata: two gently warped sine beds that fade out before they can alias */
     " float p1=(h+150.*broad+35.*grain)*.019, p2=(h*.9+worldPos.x*.12+210.*broad)*.0071;"
@@ -217,15 +300,34 @@ static const char* TERRAIN_FS =
     " float hollow=smoothstep(10.,190.,(ground(worldPos.xz+vec2(400.,0.))+ground(worldPos.xz-vec2(400.,0.))+ground(worldPos.xz+vec2(0.,400.))+ground(worldPos.xz-vec2(0.,400.)))*.25-h);"
     " vec3 ice=mix(snow,vec3(.55,.73,.98),.55*hollow)*(.95+.10*grain);"
     " base=mix(base,ice,cap);\n"
+    " if(uPavementEnabled!=0){"
+    " vec2 uv=((worldPos.xz*vec2(1.,-1.)-uSurfaceGrid.xy)*.1+.5)/vec2(textureSize(uPavement,0));"
+    " float paving=texture(uPavement,uv).r;"
+    " float road=smoothstep(.075,.44,paving);"
+    " base=mix(base,mix(vec3(.079,.080,.080),vec3(.46),smoothstep(.85,1.,paving)),road);"
+    " }\n"
     " vec2 mp=mat2(.74,.67,-.67,.74)*worldPos.xz*.0057; float s0=gradNoise(mp), sx=gradNoise(mp+vec2(0.35,0.0)), sz=gradNoise(mp+vec2(0.0,0.35));\n"
     " vec3 Nm=normalize(N+vec3(s0-sx,0.,s0-sz)*(.08+.09*rock*(1.-cap)));\n"
     " float lightVis=sunlight(worldPos,L); float diffuse=max(dot(Nm,L),0.)*lightVis;\n"
+    " if(uSurfaceGrid.z>0.){"
+    " vec2 micro=worldPos.xz*.16; float fade=1.-smoothstep(.25,.9,length(fwidth(micro)));"
+    " float n0=valueNoise(micro);"
+    " float relief=.20+(1.-smoothstep(1700.,5000.,d))*(.19+.17*rock);"
+    " Nm=normalize(Nm+fade*relief*vec3(n0-valueNoise(micro+vec2(.32,0)),0,n0-valueNoise(micro+vec2(0,.32))));"
+    " diffuse=max(dot(Nm,L),0.)*lightVis;"
+    " }\n"
     " vec2 p=worldPos.xz; float basin=(ground(p+vec2(800.,0.))+ground(p-vec2(800.,0.))+ground(p+vec2(0.,800.))+ground(p-vec2(0.,800.)))*.25-h;"
     " float ao=(1.-.25*smoothstep(15.,220.,basin))*(1.-.07*rock*(1.-strata));"
     " vec3 hemi=mix(vec3(.34,.42,.53),vec3(.48,.55,.63),max(N.y,0.));"
-    " float shoreHeight=groundHeight-uWaterLevel; float wet=(uWaterLevel>0.)?1.-smoothstep(0.,110.,shoreHeight):0.;"
+    " float shoreHeight=groundHeight-uWaterLevel;"
+    " float wet=(uWaterLevel>0.)?1.-smoothstep(0.,uSurfaceGrid.z>0.?9.:110.,shoreHeight):0.;"
     " float wetNoise=.92+.08*valueNoise(worldPos.xz*.023); base=mix(base,base*vec3(.46,.58,.62),wet*.76*wetNoise);"
     " lit=base*(hemi*ao+uTerrainSunColor*(1.7*diffuse));\n"
+    " if(uSurfaceGrid.z>0.){"
+    " vec3 skyFill=mix(vec3(.24,.27,.26),vec3(.68,.76,.88),.5+.5*Nm.y);"
+    " float bounced=.14*max(0.,dot(Nm,vec3(.65,.35,.31)));"
+    " lit=base*(skyFill*ao+uTerrainSunColor*(1.48*diffuse+bounced));"
+    " }\n"
     " float glint=pow(max(dot(reflect(-L,Nm),V),0.),28.); lit+=uTerrainSunColor*cap*lightVis*(.42*glint+.07*pow(max(dot(Nm,L),0.),6.));\n"
     " if(uContours!=0){ float h250=h/250.0, h1000=h/1000.0;"
     " float w=max(fwidth(h250)*1.3,0.006), minorD=abs(fract(h250+0.5)-0.5);"
@@ -233,6 +335,10 @@ static const char* TERRAIN_FS =
     " float majorD=abs(fract(h1000+0.5)-0.5), majorLine=1.0-smoothstep(0.0,max(fwidth(h1000)*1.5,0.006),majorD);"
     " lit=mix(lit,vec3(0.12,0.16,0.15),minorLine*0.28); lit=mix(lit,vec3(0.08,0.12,0.12),majorLine*0.64); }\n"
     " } vec3 fogc=uFogColor+uTerrainSunColor*.10*pow(max(dot(-V,L),0.),6.);\n"
+    " if(uSurfaceGrid.z>0.){"
+    " air=max(air,1.-exp(-pow(d/23000.,1.36)));"
+    " if(d>14000.)fogc=mix(fogc,horizonLight(-V,L),smoothstep(14000.,43000.,d));"
+    " }"
     " finalColor=vec4(mix(lit,fogc,air),outAlpha);\n"
     "}\n";
 
@@ -282,6 +388,19 @@ static void sea_skirt_build(float x0, float x1, float z0, float z1) {
     UpdateMeshBuffer(sea_skirt, 0, sea_skirt.vertices, 24 * 3 * (int)sizeof(float), 0);
 }
 static Texture2D terrain_height_tex;
+static Texture2D terrain_surface_tex;
+static Texture2D terrain_island_dem_tex;
+static int terrain_horizon_loc;
+static int terrain_surface_grid_loc;
+static Texture2D terrain_pavement_tex;
+static int terrain_pavement_loc;
+static unsigned char* terrain_pavement;
+static int terrain_pavement_side;
+#ifdef VIPER_DEBUG
+static int dbg_base_terrain;
+#endif
+static void forest_unload(void);
+static void buildings_unload(void);
 static int terrain_grid_loc, terrain_water_loc, terrain_water_pass_loc, terrain_time_loc, terrain_light_loc, terrain_sky_loc, terrain_dirty = 1;
 static int terrain_camera_loc=-1, terrain_sun_loc=-1, terrain_fog_loc=-1, terrain_snow_loc=-1, terrain_contour_loc=-1;
 static Vector2 terrain_grid_origin;
@@ -310,7 +429,7 @@ static ViperNN* nn;
 static int32_t last_act[VIPER_ACT_BRANCHES];
 static int use_nn = 1, red_nn = 0, scen_idx = 1, level = 2;
 static Vector3 g_sun = { -0.38f, 0.42f, -0.78f };
-static Vector3 g_terrain_sun_color, g_terrain_sky;
+static Vector3 g_terrain_sun_color, g_terrain_sky, g_terrain_horizon;
 static float g_fog[3] = { 0.55f, 0.72f, 0.86f };
 static int fx_active, g_weapon_sel = VWPN_IR;
 static Vec3 g_mrender[VIPER_MAX_MISSILES]; static int g_mrender_on;   /* display-rate missile positions */
@@ -511,6 +630,15 @@ static void renderer_init(void) {
     terrain_snow_loc=GetShaderLocation(terrain_shader,"uSnowLine");
     terrain_contour_loc=GetShaderLocation(terrain_shader,"uContours");
     terrain_grid_loc=GetShaderLocation(terrain_shader,"uGridOrigin");
+    terrain_surface_grid_loc=GetShaderLocation(terrain_shader,"uSurfaceGrid");
+    terrain_horizon_loc=GetShaderLocation(terrain_shader,"uTerrainHorizon");
+    if (IsShaderValid(terrain_shader))
+        terrain_shader.locs[SHADER_LOC_MAP_SPECULAR]=GetShaderLocation(terrain_shader,"uSurface");
+    if (IsShaderValid(terrain_shader))
+        terrain_shader.locs[SHADER_LOC_MAP_OCCLUSION]=GetShaderLocation(terrain_shader,"uIslandDem");
+    terrain_pavement_loc=GetShaderLocation(terrain_shader,"uPavementEnabled");
+    if (IsShaderValid(terrain_shader))
+        terrain_shader.locs[SHADER_LOC_MAP_NORMAL]=GetShaderLocation(terrain_shader,"uPavement");
     terrain_water_loc=GetShaderLocation(terrain_shader,"uWaterLevel");
     terrain_water_pass_loc=GetShaderLocation(terrain_shader,"uWaterPass");
     terrain_time_loc=GetShaderLocation(terrain_shader,"uTerrainTime");
@@ -536,6 +664,13 @@ static void renderer_init(void) {
 
 static void renderer_unload(void) {
     airframe_unload();
+    forest_unload();
+    buildings_unload();
+    if (terrain_surface_tex.id) UnloadTexture(terrain_surface_tex);
+    if (terrain_island_dem_tex.id) UnloadTexture(terrain_island_dem_tex);
+    if (terrain_height_tex.id) UnloadTexture(terrain_height_tex);
+    if (terrain_pavement_tex.id) UnloadTexture(terrain_pavement_tex);
+    free(terrain_pavement);
     UnloadMesh(terrain_mesh); UnloadMesh(sea_skirt); UnloadMaterial(terrain_material);
     /* UnloadMaterial releases terrain_shader in this raylib build. */
     if (IsShaderValid(unit_shader)) UnloadShader(unit_shader);
@@ -607,7 +742,579 @@ static void draw_sam_site(Vector3 p, Color color, float scale, float phase) {
     DrawCylinderEx(dish0,dish1,6.0f*scale,6.0f*scale,10,(Color){179,187,188,255});
 }
 
-static void draw_terrain(Vec3 focus, Vector3 camera) {
+static void terrain_pavement_init(const ViperVmap* map) {
+    static int attempted;
+    if (attempted || (!map->road_count && !map->building_count)) return;
+    attempted = 1;
+    float span = (float)(map->n - 1) * map->cell;
+    if (span > 65535.0f) return;
+    int side = (int)ceilf(span / 10.0f) + 1;
+    terrain_pavement = calloc((size_t)side * side, 1);
+    if (!terrain_pavement) return;
+    terrain_pavement_side = side;
+    for (size_t k = 0; k < map->road_count; k++) {
+        VMapRoadSeg road = map->roads[k];
+        float dn = (float)((int)road.x1 - road.x0), de = (float)((int)road.y1 - road.y0);
+        float length_sq = dn*dn + de*de, radius = road.width * .5f;
+        if (length_sq == 0 || radius == 0) continue;
+        float length = sqrtf(length_sq);
+        float reach = radius + 6.0f;
+        int i0 = (int)fmaxf(0, floorf((fminf(road.x0, road.x1) - reach) / 10));
+        int j0 = (int)fmaxf(0, floorf((fminf(road.y0, road.y1) - reach) / 10));
+        int i1 = (int)fminf((float)(side - 1), ceilf((fmaxf(road.x0, road.x1) + reach) / 10));
+        int j1 = (int)fminf((float)(side - 1), ceilf((fmaxf(road.y0, road.y1) + reach) / 10));
+        for (int i = i0; i <= i1; i++) for (int j = j0; j <= j1; j++) {
+            float n = 10.0f * i - road.x0, e = 10.0f * j - road.y0;
+            float t = Clamp((n*dn + e*de) / length_sq, 0, 1);
+            float distance = hypotf(n - t*dn, e - t*de);
+            float coverage = Clamp((radius + 3.5f - distance) / 6.0f, 0, 1);
+            unsigned char value = (unsigned char)(coverage * 210);
+            if (road.road_class == VMAP_RUNWAY && !(road.flags & VMAP_ROAD_APRON) &&
+                distance < 5.5f && fmodf(t * length, 60.0f) < 24.0f)
+                value = 255;
+            unsigned char* pixel = &terrain_pavement[(size_t)i * side + j];
+            if (value > *pixel) *pixel = value;
+        }
+    }
+    Image image = { terrain_pavement, side, side, 1, PIXELFORMAT_UNCOMPRESSED_GRAYSCALE };
+    terrain_pavement_tex = LoadTextureFromImage(image);
+    if (terrain_pavement_tex.id) {
+        GenTextureMipmaps(&terrain_pavement_tex);
+        SetTextureFilter(terrain_pavement_tex, TEXTURE_FILTER_TRILINEAR);
+        SetTextureWrap(terrain_pavement_tex, TEXTURE_WRAP_CLAMP);
+        terrain_material.maps[MATERIAL_MAP_NORMAL].texture = terrain_pavement_tex;
+    }
+    /* The CPU copy also masks building footprints. Expand by a pixel radius
+     * so nearest-centre sampling never drops a footprint edge. */
+    for (size_t k = 0; k < map->building_count; k++) {
+        VMapBuilding b = map->buildings[k];
+        float yaw = b.yaw * (2.0f * PI / 256.0f);
+        float c = cosf(yaw), s = sinf(yaw);
+        float reach = hypotf(b.half_x + 8.0f, b.half_y + 8.0f);
+        int i0 = (int)fmaxf(0, floorf((b.cx - reach) / 10));
+        int j0 = (int)fmaxf(0, floorf((b.cy - reach) / 10));
+        int i1 = (int)fminf((float)(side - 1), ceilf((b.cx + reach) / 10));
+        int j1 = (int)fminf((float)(side - 1), ceilf((b.cy + reach) / 10));
+        for (int i = i0; i <= i1; i++) for (int j = j0; j <= j1; j++) {
+            float n = 10.0f * i - b.cx, e = 10.0f * j - b.cy;
+            if (fabsf(c*n + s*e) <= b.half_x + 8.0f &&
+                fabsf(c*e - s*n) <= b.half_y + 8.0f)
+                terrain_pavement[(size_t)i * side + j] = 255;
+        }
+    }
+}
+
+enum { FOREST_CHUNK = 32, FOREST_STEMS = 25, FOREST_EXTRA_BUDGET = 24000 };
+typedef struct {
+    size_t start, count;
+} ForestChunk;
+
+typedef struct {
+    Vector2 position;
+    float height;
+    Vector2 cell_center;
+    uint32_t seed, stems;
+} ForestTree;
+
+static ForestChunk* forest_chunks;
+static ForestTree* forest_trees;
+static Matrix* forest_visible;
+static size_t forest_visible_count;
+static size_t forest_detail_count;
+static Mesh forest_mesh;
+static Mesh forest_detail_mesh;
+static Material forest_material;
+static int forest_chunk_side, forest_camera_loc, forest_fog_loc;
+static int forest_detail_loc;
+
+static void forest_unload(void) {
+    free(forest_chunks);
+    free(forest_trees);
+    free(forest_visible);
+    if (forest_mesh.vaoId) UnloadMesh(forest_mesh);
+    if (forest_detail_mesh.vaoId) UnloadMesh(forest_detail_mesh);
+    if (forest_material.maps) UnloadMaterial(forest_material);
+}
+
+static uint32_t forest_hash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+static Vector2 forest_stem_offset(uint32_t seed, int stem, float cell) {
+    uint32_t hash = forest_hash(seed ^ ((uint32_t)stem + 1u) * 0x9e3779b9u);
+    int stratum = (7 * stem + (int)(seed % FOREST_STEMS)) % FOREST_STEMS;
+    return (Vector2){
+        ((stratum % 5 + .14f + .72f * (hash & 255u) / 255.0f) / 5.0f - .5f) * cell,
+        ((stratum / 5 + .14f + .72f * ((hash >> 8) & 255u) / 255.0f) / 5.0f - .5f) * cell
+    };
+}
+
+static int forest_surface_clear(float east, float north) {
+    int row = (int)roundf(north / 10.0f), col = (int)roundf(east / 10.0f);
+    return row < 0 || col < 0 || row >= terrain_pavement_side || col >= terrain_pavement_side ||
+           terrain_pavement[(size_t)row * terrain_pavement_side + col] <= 20;
+}
+
+static Mesh forest_profile_mesh(void) {
+    enum { SIDES = 6, RINGS = 7 };
+    Mesh mesh = { 0 };
+    mesh.triangleCount = (RINGS - 1) * SIDES * 2;
+    mesh.vertexCount = 3 * mesh.triangleCount;
+    mesh.vertices = MemAlloc((unsigned)(mesh.vertexCount * 3 * sizeof(float)));
+    if (!mesh.vertices) return (Mesh){ 0 };
+    /* Store direction and ring index. The vertex shader supplies the profile. */
+    static const int ring_offset[] = { 0, 1, 1, 0, 1, 0 };
+    static const int side_offset[] = { 0, 0, 1, 0, 1, 1 };
+    int index = 0;
+    for (int ring = 0; ring < RINGS - 1; ring++) for (int side = 0; side < SIDES; side++) {
+        for (int corner = 0; corner < 6; corner++) {
+            float angle = (side + side_offset[corner]) * (2.0f * PI / SIDES);
+            mesh.vertices[index++] = cosf(angle);
+            mesh.vertices[index++] = (float)(ring + ring_offset[corner]);
+            mesh.vertices[index++] = sinf(angle);
+        }
+    }
+    UploadMesh(&mesh, false);
+    return mesh;
+}
+
+static void forest_init(const ViperVmap* map) {
+    static int attempted;
+    if (attempted) return;
+    attempted = 1;
+    size_t count = 0;
+    for (size_t i = 0; i < (size_t)map->n * map->n; i++)
+        count += (map->surface[i] & 15) == VMAP_FOREST && map->h[i] > 1.0f;
+    if (!count) return;
+    forest_chunk_side = (map->n + FOREST_CHUNK - 1) / FOREST_CHUNK;
+    forest_chunks = calloc((size_t)forest_chunk_side * forest_chunk_side, sizeof(*forest_chunks));
+    forest_trees = malloc(count * sizeof(*forest_trees));
+    forest_visible = malloc((count + FOREST_EXTRA_BUDGET) * sizeof(*forest_visible));
+    if (!forest_chunks || !forest_trees || !forest_visible) return;
+
+    size_t next = 0;
+    for (int a = 0; a < forest_chunk_side; a++) for (int b = 0; b < forest_chunk_side; b++) {
+        ForestChunk* chunk = &forest_chunks[a * forest_chunk_side + b];
+        chunk->start = next;
+        for (int i = a * FOREST_CHUNK; i < (a + 1) * FOREST_CHUNK && i < map->n; i++)
+            for (int j = b * FOREST_CHUNK; j < (b + 1) * FOREST_CHUNK && j < map->n; j++) {
+                size_t ix = (size_t)i * map->n + j;
+                uint8_t surface = map->surface[ix];
+                if ((surface & 15) != VMAP_FOREST || map->h[ix] <= 1.0f) continue;
+                uint32_t hash = forest_hash((uint32_t)ix);
+                /* Surrounding forest cells distinguish stand interiors from patch edges. */
+                int neighbors = 0;
+                for (int di = -1; di <= 1; di++) for (int dj = -1; dj <= 1; dj++) {
+                    int row = i+di, col = j+dj;
+                    if (row >= 0 && col >= 0 && row < map->n && col < map->n)
+                        neighbors += (map->surface[(size_t)row * map->n + col] & 15) == VMAP_FOREST;
+                }
+                uint32_t stems = 0;
+                Vector2 offset = { 0 };
+                Vector2 center = { map->y0 + j * map->cell, -(map->x0 + i * map->cell) };
+                for (int stem = 0; stem < 7 + 2 * neighbors; stem++) {
+                    Vector2 candidate = forest_stem_offset(hash, stem, map->cell);
+                    if (!forest_surface_clear(j*map->cell + candidate.x, i*map->cell - candidate.y)) continue;
+                    if (!stems) offset = candidate;
+                    stems |= 1u << stem;
+                }
+                if (!stems) continue;
+                float height = fmaxf(6.0f, 2.0f * (surface >> 4));
+                forest_trees[next++] = (ForestTree){
+                    { center.x + offset.x, center.y + offset.y },
+                    height * (.7f + .35f * ((hash >> 16) & 255) / 255.0f),
+                    center, hash, stems
+                };
+            }
+        chunk->count = next - chunk->start;
+    }
+
+    const char* vs =
+        "#version 330\n"
+        "in vec3 vertexPosition, vertexNormal; in mat4 instanceTransform; uniform mat4 mvp;"
+        "uniform vec3 uCamera; uniform int uDetail; out vec3 world; out float light,trunk;"
+        "void main(){ vec3 root=instanceTransform[3].xyz;"
+        "float fade=1.-smoothstep(10500.,14500.,distance(uCamera,root));"
+        "vec3 shape=vertexPosition,n=vertexNormal; trunk=0.;"
+        "if(uDetail!=0){"
+        " int r=int(shape.y); bool broad=instanceTransform[3].w>1.5;"
+        " const vec2 pine[7]=vec2[7](vec2(.032,0),vec2(.025,.16),vec2(.23,.22),"
+        " vec2(.13,.49),vec2(.16,.51),vec2(.075,.76),vec2(0,1));"
+        " const vec2 leaf[7]=vec2[7](vec2(.04,0),vec2(.035,.28),vec2(.21,.35),"
+        " vec2(.34,.57),vec2(.31,.78),vec2(.19,.94),vec2(0,1));"
+        " vec2 profile=broad?leaf[r]:pine[r];"
+        " n=normalize(vec3(shape.x,.24,shape.z));"
+        " shape=vec3(shape.x*profile.x,profile.y,shape.z*profile.x);"
+        " trunk=r<2?1.:0.;"
+        "}"
+        "world=(instanceTransform*vec4(shape*fade,1.)).xyz;"
+        "light=.55+.45*max(0.,dot(n,normalize(vec3(-.45,.8,.35))));"
+        "gl_Position=mvp*vec4(world,1.); }";
+    const char* fs =
+        "#version 330\n"
+        "in vec3 world; in float light,trunk; uniform vec3 uCamera,uFog; out vec4 finalColor;"
+        "void main(){ float haze=1.-exp(-distance(uCamera,world)*.000022);"
+        "vec3 green=vec3(.12,.23,.11)+.025*sin(dot(floor(world.xz*.1),vec2(.54,.75)));"
+        "finalColor=vec4(mix(mix(green,vec3(.17,.13,.085),smoothstep(.55,.9,trunk))*light,uFog,haze),1.); }";
+    Shader shader = LoadShaderFromMemory(vs, fs);
+    if (!IsShaderValid(shader) || shader.id == rlGetShaderIdDefault()) return;
+    shader.locs[SHADER_LOC_VERTEX_INSTANCETRANSFORM] = GetShaderLocationAttrib(shader, "instanceTransform");
+    forest_camera_loc = GetShaderLocation(shader, "uCamera");
+    forest_fog_loc = GetShaderLocation(shader, "uFog");
+    forest_detail_loc = GetShaderLocation(shader, "uDetail");
+    forest_material = LoadMaterialDefault();
+    forest_material.shader = shader;
+    forest_mesh = GenMeshCone(0.27f, 1.0f, 5);
+    forest_detail_mesh = forest_profile_mesh();
+}
+
+static float rendered_ground(float x, float z, float gx, float gy, float cell,
+                             float hgt[TERRAIN_STRIDE][TERRAIN_STRIDE]) {
+    float u = (-z - gx) / cell, v = (x - gy) / cell;
+    int i = (int)floorf(u), j = (int)floorf(v);
+    if (i < 0 || j < 0 || i >= TERRAIN_CELLS || j >= TERRAIN_CELLS) return -1.0f;
+    u -= i; v -= j;
+    /* Match the diagonal and interpolation of the rendered ground mesh. */
+    float h00 = hgt[i][j], h11 = hgt[i + 1][j + 1];
+    return u < v ? h00 * (1 - v) + hgt[i][j + 1] * (v - u) + h11 * u
+                 : h00 * (1 - u) + hgt[i + 1][j] * (u - v) + h11 * v;
+}
+
+typedef struct {
+    Vector3 origin, inward[5];
+    float pixels_per_radian;
+} SceneryFrustum;
+
+static SceneryFrustum scenery_frustum(Camera3D camera) {
+    Vector3 forward = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    Vector3 right = Vector3Normalize(Vector3CrossProduct(forward, camera.up));
+    Vector3 up = Vector3CrossProduct(right, forward);
+    float vertical = tanf(camera.fovy * DEG2RAD * .5f);
+    float horizontal = vertical * (float)GetScreenWidth() / (float)GetScreenHeight();
+    SceneryFrustum frustum = { camera.position, {
+        forward,
+        Vector3Normalize(Vector3Add(Vector3Scale(forward, horizontal), right)),
+        Vector3Normalize(Vector3Subtract(Vector3Scale(forward, horizontal), right)),
+        Vector3Normalize(Vector3Add(Vector3Scale(forward, vertical), up)),
+        Vector3Normalize(Vector3Subtract(Vector3Scale(forward, vertical), up))
+    }, .5f * (float)GetScreenHeight() / fmaxf(vertical, .01f) };
+    return frustum;
+}
+
+static int scenery_visible(const SceneryFrustum* frustum, Vector3 center, float radius) {
+    Vector3 offset = Vector3Subtract(center, frustum->origin);
+    for (int i = 0; i < 5; i++)
+        if (Vector3DotProduct(offset, frustum->inward[i]) < -radius) return 0;
+    return 1;
+}
+
+static void draw_forest(const ViperVmap* map, const SceneryFrustum* frustum, float gx, float gy,
+                        float cell, float hgt[TERRAIN_STRIDE][TERRAIN_STRIDE]) {
+    forest_init(map);
+    if (!forest_mesh.vaoId) return;
+    Vector3 camera = frustum->origin;
+    size_t visible = 0, detailed = 0;
+    size_t capacity = 0;
+    if (forest_chunk_side) {
+        ForestChunk last = forest_chunks[forest_chunk_side * forest_chunk_side - 1];
+        capacity = last.start + last.count + FOREST_EXTRA_BUDGET;
+    }
+    float span = FOREST_CHUNK * map->cell;
+    float height_delta = fmaxf(0.0f, camera.y - map->top);
+    float max_distance_sq = 14500.0f * 14500.0f - height_delta * height_delta;
+    if (max_distance_sq <= 0.0f) return;
+    float half_span = span * .5f, half_height = (map->top + 30.0f) * .5f;
+    float chunk_radius = sqrtf(2.0f * half_span * half_span + half_height * half_height) + 10.0f;
+    for (int a = 0; a < forest_chunk_side; a++) for (int b = 0; b < forest_chunk_side; b++) {
+        ForestChunk chunk = forest_chunks[a * forest_chunk_side + b];
+        if (!chunk.count) continue;
+        float east = map->y0 + b * span - 0.5f * map->cell;
+        float north = map->x0 + a * span - 0.5f * map->cell;
+        float de = camera.x - Clamp(camera.x, east, east + span);
+        float dn = -camera.z - Clamp(-camera.z, north, north + span);
+        if (de * de + dn * dn >= max_distance_sq) continue;
+        Vector3 center = { east + half_span, half_height, -(north + half_span) };
+        if (!scenery_visible(frustum, center, chunk_radius)) continue;
+        for (size_t k = chunk.start; k < chunk.start + chunk.count; k++) {
+            ForestTree t = forest_trees[k];
+            float h = rendered_ground(t.position.x, t.position.y, gx, gy, cell, hgt);
+            if (h <= 1.0f) continue;
+            float x = camera.x - t.position.x, y = camera.y - h, z = camera.z - t.position.y;
+            float distance_sq = x*x + y*y + z*z;
+            if (distance_sq >= 14500.0f * 14500.0f) continue;
+            if (distance_sq < 2600.0f * 2600.0f) {
+                Vector3 center = { t.cell_center.x, h + t.height*.5f, t.cell_center.y };
+                if (!scenery_visible(frustum, center, map->cell + t.height)) continue;
+                float distance = sqrtf(distance_sq);
+                float transition = Clamp((distance-330.0f)/1870.0f, 0.0f, 1.0f);
+                float allowance = 1.0f + 24.0f*(1.0f-transition*transition*(3.0f-2.0f*transition));
+                int rank = 0;
+                for (int stem = 0; stem < FOREST_STEMS && (float)rank < allowance; stem++) {
+                    if (!(t.stems & (1u << stem))) continue;
+                    if (visible + detailed >= capacity) break;
+                    float fade = fminf(1.0f, allowance - (float)rank++);
+                    Vector2 offset = forest_stem_offset(t.seed, stem, map->cell);
+                    Vector2 point = Vector2Add(t.cell_center, offset);
+                    float ground = rendered_ground(point.x, point.y, gx, gy, cell, hgt);
+                    if (ground <= 1.0f) continue;
+                    uint32_t variant = forest_hash(t.seed + (uint32_t)stem);
+                    float height = t.height * (.82f + .32f*(variant & 255u)/255.0f);
+                    Vector3 crown = { point.x, ground + .5f*height, point.y };
+                    if (!scenery_visible(frustum, crown, height)) continue;
+                    Matrix tree = MatrixScale(height * fade, height * fade, height * fade);
+                    tree.m12 = point.x; tree.m13 = ground - .20f; tree.m14 = point.y;
+                    if (forest_detail_mesh.vaoId && distance < 480.0f) {
+                        tree.m15 = variant & 256u ? 2.0f : 1.0f;
+                        forest_visible[capacity - ++detailed] = tree;
+                    } else {
+                        forest_visible[visible++] = tree;
+                    }
+                }
+                continue;
+            }
+            float detail_distance = t.height * frustum->pixels_per_radian * .64f;
+            int cluster = distance_sq > 3500.0f * 3500.0f && (forest_hash((uint32_t)k) & 7u) == 0;
+            if (!cluster && distance_sq >= detail_distance * detail_distance) continue;
+            Vector3 tree_center = { t.position.x, h + t.height * .5f, t.position.y };
+            if (!scenery_visible(frustum, tree_center, t.height)) continue;
+            Matrix transform = MatrixScale(t.height, t.height, t.height);
+            float crown = cluster ? 3.2f : 1.25f;
+            transform.m0 *= crown; transform.m10 *= crown;
+            if (cluster) transform.m5 *= 1.25f;
+            transform.m12 = t.position.x; transform.m13 = h - .4f; transform.m14 = t.position.y;
+            if (visible + detailed < capacity)
+                forest_visible[visible++] = transform;
+        }
+    }
+    if (!visible && !detailed) return;
+    forest_visible_count = visible + detailed;
+    forest_detail_count = detailed;
+    SetShaderValue(forest_material.shader, forest_camera_loc, &camera, SHADER_UNIFORM_VEC3);
+    SetShaderValue(forest_material.shader, forest_fog_loc, g_fog, SHADER_UNIFORM_VEC3);
+    int detail = 0;
+    if (visible) {
+        SetShaderValue(forest_material.shader, forest_detail_loc, &detail, SHADER_UNIFORM_INT);
+        DrawMeshInstanced(forest_mesh, forest_material, forest_visible, (int)visible);
+    }
+    if (detailed) {
+        detail = 1;
+        SetShaderValue(forest_material.shader, forest_detail_loc, &detail, SHADER_UNIFORM_INT);
+        DrawMeshInstanced(forest_detail_mesh, forest_material, forest_visible + capacity - detailed, (int)detailed);
+    }
+}
+
+static Mesh building_mesh;
+static Material building_material;
+static Matrix* building_visible;
+static size_t building_visible_count;
+static int building_camera_loc, building_fog_loc, building_sun_loc;
+static Vector2 building_heading[256];
+
+static void buildings_unload(void) {
+    free(building_visible);
+    if (building_mesh.vaoId) UnloadMesh(building_mesh);
+    if (building_material.maps) UnloadMaterial(building_material);
+}
+
+static Mesh building_gable_mesh(void) {
+    static const Vector3 points[] = {
+        {-.5f,-.5f,-.5f}, {.5f,-.5f,-.5f}, {.5f,-.5f,.5f}, {-.5f,-.5f,.5f},
+        {-.5f,.5f,-.5f}, {.5f,.5f,-.5f}, {.5f,.5f,.5f}, {-.5f,.5f,.5f},
+        {0,.82f,-.5f}, {0,.82f,.5f}
+    };
+    static const uint8_t faces[][3] = {
+        {0,4,5}, {0,5,1}, {1,5,6}, {1,6,2}, {2,6,7}, {2,7,3}, {3,7,4}, {3,4,0},
+        {4,7,9}, {4,9,8}, {8,9,6}, {8,6,5}, {4,8,5}, {6,9,7}
+    };
+    Mesh mesh = { 0 };
+    mesh.triangleCount = (int)(sizeof faces / sizeof faces[0]);
+    mesh.vertexCount = mesh.triangleCount * 3;
+    mesh.vertices = MemAlloc((unsigned)(mesh.vertexCount * 3 * sizeof(float)));
+    mesh.normals = MemAlloc((unsigned)(mesh.vertexCount * 3 * sizeof(float)));
+    if (!mesh.vertices || !mesh.normals) {
+        MemFree(mesh.vertices);
+        MemFree(mesh.normals);
+        return (Mesh){ 0 };
+    }
+    for (int face = 0; face < mesh.triangleCount; face++) {
+        Vector3 a = points[faces[face][0]], b = points[faces[face][1]], c = points[faces[face][2]];
+        Vector3 n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b,a), Vector3Subtract(c,a)));
+        for (int j = 0; j < 3; j++) {
+            Vector3 p = points[faces[face][j]];
+            int k = (face * 3 + j) * 3;
+            mesh.vertices[k] = p.x; mesh.vertices[k + 1] = p.y; mesh.vertices[k + 2] = p.z;
+            mesh.normals[k] = n.x; mesh.normals[k + 1] = n.y; mesh.normals[k + 2] = n.z;
+        }
+    }
+    UploadMesh(&mesh, false);
+    return mesh;
+}
+
+static void buildings_init(const ViperVmap* map) {
+    static int attempted;
+    if (attempted) return;
+    attempted = 1;
+    building_visible = malloc(map->building_count * sizeof(*building_visible));
+    if (!building_visible) return;
+    for (int i = 0; i < 256; i++) {
+        float yaw = (float)i * (2.0f * PI / 256.0f);
+        building_heading[i] = (Vector2){ cosf(yaw), sinf(yaw) };
+    }
+    const char* vs =
+        "#version 330\n"
+        "in vec3 vertexPosition,vertexNormal; in mat4 instanceTransform; uniform mat4 mvp;"
+        "uniform vec3 uCamera; out vec3 world,normal; out vec2 facade; out float foundationY;"
+        "flat out int style,roofFace; flat out float tint;"
+        "void main(){ vec3 root=instanceTransform[3].xyz;"
+        "float fade=1.-smoothstep(12000.,15000.,distance(uCamera,root));"
+        "style=int(instanceTransform[3].w);"
+        "vec3 p=vertexPosition; p.y=(style==1?p.y:min(p.y,.5))+.5; p*=fade;"
+        "world=(instanceTransform*vec4(p,1.)).xyz;"
+        "if(vertexPosition.y<-.49)world.y-=instanceTransform[1].w;"
+        "foundationY=world.y-root.y;"
+        "mat3 M=mat3(instanceTransform);"
+        "vec3 n=style!=1&&vertexNormal.y>.5?vec3(0.,1.,0.):vertexNormal;"
+        "normal=normalize(M[0]*n.x/dot(M[0],M[0])+M[1]*n.y/dot(M[1],M[1])+M[2]*n.z/dot(M[2],M[2]));"
+        "roofFace=int(vertexNormal.y>.5);"
+        "facade=vec2(abs(n.x)>.5?p.z*length(M[2]):p.x*length(M[0]),p.y*length(M[1]));"
+        "tint=fract(sin(dot(root.xz,vec2(.119,.173)))*1234.56);"
+        "gl_Position=mvp*vec4(world,1.); }";
+    const char* fs =
+        "#version 330\n"
+        "in vec3 world,normal; in vec2 facade; in float foundationY; flat in int style,roofFace;"
+        "flat in float tint; uniform vec3 uCamera,uFog,uScenerySun;"
+        "out vec4 finalColor;"
+        "void main(){ vec3 stone=mix(vec3(.41,.37,.32),vec3(.78,.73,.65),tint);"
+        "vec3 wall=style==0?vec3(.48,.34,.27):style==1?stone:style==2?vec3(.35,.36,.32):vec3(.53,.55,.59);"
+        "vec3 roof=mix(vec3(.15,.18,.22),vec3(.30,.31,.34),tint);"
+        "vec3 base=roofFace!=0?roof:wall;"
+        "float d=distance(uCamera,world);"
+        "if(roofFace==0&&style<2){"
+        " vec2 tile=facade/vec2(style==1?2.8:3.4,2.9)+vec2(tint*.2,-.18);"
+        " vec2 q=abs(fract(tile)-.5), aa=clamp(fwidth(tile),vec2(.01),vec2(.2));"
+        " vec2 pane=1.-smoothstep(vec2(.16,.23)-aa,vec2(.16,.23)+aa,q);"
+        " base=mix(base,vec3(.11,.15,.165),pane.x*pane.y*(1.-smoothstep(260.,1100.,d))*smoothstep(0.,.5,foundationY));"
+        "}"
+        "base=mix(base,vec3(.225,.216,.20),1.-smoothstep(-.65,-.05,foundationY));"
+        "if(roofFace==0)base*=mix(.67,1.,smoothstep(-.15,2.8,foundationY));"
+        "float light=.52+.20*max(normal.y,0.)+.55*max(0.,dot(normal,uScenerySun));"
+        "float haze=1.-exp(-d*.000022);"
+        "finalColor=vec4(mix(base*light,uFog,haze),1.); }";
+    Shader shader = LoadShaderFromMemory(vs, fs);
+    if (!IsShaderValid(shader) || shader.id == rlGetShaderIdDefault()) return;
+    shader.locs[SHADER_LOC_VERTEX_INSTANCETRANSFORM] = GetShaderLocationAttrib(shader, "instanceTransform");
+    building_camera_loc = GetShaderLocation(shader, "uCamera");
+    building_fog_loc = GetShaderLocation(shader, "uFog");
+    building_sun_loc = GetShaderLocation(shader, "uScenerySun");
+    building_material = LoadMaterialDefault();
+    building_material.shader = shader;
+    building_mesh = building_gable_mesh();
+}
+
+static void draw_buildings(const ViperVmap* map, const SceneryFrustum* frustum, float gx, float gy,
+                           float cell, float hgt[TERRAIN_STRIDE][TERRAIN_STRIDE]) {
+    if (!map->building_count) return;
+    buildings_init(map);
+    if (!building_mesh.vaoId) return;
+    Vector3 camera = frustum->origin;
+    for (size_t k = 0; k < map->building_count; k++) {
+        VMapBuilding b = map->buildings[k];
+        float x = map->y0 + b.cy, z = -(map->x0 + b.cx);
+        float dx = x - camera.x, dz = z - camera.z;
+        float span = fmaxf(2.0f*fmaxf(b.half_x,b.half_y), b.height);
+        float detail_distance = fminf(15000.0f, span * (frustum->pixels_per_radian / 1.6f));
+        float horizontal_sq = dx*dx + dz*dz;
+        if (horizontal_sq >= detail_distance * detail_distance) continue;
+        float h = rendered_ground(x, z, gx, gy, cell, hgt);
+        float dy = h - camera.y;
+        if (h < 0 || horizontal_sq + dy*dy >= detail_distance * detail_distance) continue;
+        float radius = (float)b.half_x + b.half_y + b.height + 1.0f;
+        Vector3 center = { x, h, z };
+        if (!scenery_visible(frustum, center, radius)) continue;
+        float c = building_heading[b.yaw].x, s = building_heading[b.yaw].y;
+        Matrix transform = { 0 };
+        float width = 2.0f * fmaxf(b.half_x, 1.0f), length = 2.0f * fmaxf(b.half_y, 1.0f);
+        float low = h, high = h;
+        if (horizontal_sq < 900.0f * 900.0f) {
+            for (int a = -1; a <= 1; a += 2) for (int d = -1; d <= 1; d += 2) {
+                float u = .5f * a * width, v = .5f * d * length;
+                float sample = rendered_ground(x + u*s + v*c, z - u*c + v*s, gx, gy, cell, hgt);
+                if (sample >= 0) { low = fminf(low, sample); high = fmaxf(high, sample); }
+            }
+        }
+        transform.m0 = width * s;
+        transform.m2 = -width * c;
+        transform.m5 = (fmaxf(b.height, 1.0f) + 1.0f) / (b.style == 1 ? 1.32f : 1.0f);
+        transform.m7 = fminf(high - low, 18.0f);
+        transform.m8 = length * c;
+        transform.m10 = length * s;
+        transform.m12 = x; transform.m13 = h + fminf(high-h, 6.0f) - 1.0f; transform.m14 = z;
+        transform.m15 = b.style;
+        building_visible[building_visible_count++] = transform;
+    }
+    if (!building_visible_count) return;
+    SetShaderValue(building_material.shader, building_camera_loc, &camera, SHADER_UNIFORM_VEC3);
+    SetShaderValue(building_material.shader, building_fog_loc, g_fog, SHADER_UNIFORM_VEC3);
+    Vector3 sun = viewer_sun_dir();
+    SetShaderValue(building_material.shader, building_sun_loc, &sun, SHADER_UNIFORM_VEC3);
+    DrawMeshInstanced(building_mesh, building_material, building_visible, (int)building_visible_count);
+}
+
+static int bridge_visible_count;
+
+static void draw_bridges(const ViperVmap* map, const SceneryFrustum* frustum,
+                         float gx, float gy, float cell,
+                         float hgt[TERRAIN_STRIDE][TERRAIN_STRIDE]) {
+    for (size_t i = 0; i < map->road_count; i++) {
+        const VMapRoadSeg* road = &map->roads[i];
+        if (!(road->flags & VMAP_ROAD_BRIDGE) || !road->width) continue;
+        float x0 = map->y0 + road->y0, z0 = -(map->x0 + road->x0);
+        float x1 = map->y0 + road->y1, z1 = -(map->x0 + road->x1);
+        float dx = x1 - x0, dz = z1 - z0, length = hypotf(dx, dz);
+        if (length < 1.0f) continue;
+        float h0 = rendered_ground(x0, z0, gx, gy, cell, hgt);
+        float h1 = rendered_ground(x1, z1, gx, gy, cell, hgt);
+        if (h0 < 0 || h1 < 0) continue;
+        Vector3 center = { (x0+x1)*.5f, (h0+h1)*.5f, (z0+z1)*.5f };
+        float reach = (length + fabsf(h1-h0) + road->width) * .5f + 2.0f;
+        if (Vector3DistanceSqr(center, frustum->origin) > 7000.0f*7000.0f ||
+            !scenery_visible(frustum, center, reach)) continue;
+
+        float half_width = road->width * .5f;
+        float ox = dz / length * half_width, oz = -dx / length * half_width;
+        float rise = 0;
+        for (int sample = 0; sample <= 4; sample++) {
+            float t = sample * .25f, x = x0+t*dx, z = z0+t*dz;
+            float bank_a = rendered_ground(x+ox, z+oz, gx, gy, cell, hgt);
+            float bank_b = rendered_ground(x-ox, z-oz, gx, gy, cell, hgt);
+            rise = fmaxf(rise, fmaxf(bank_a, bank_b) - (h0+t*(h1-h0)));
+        }
+        float lift = rise + .65f;
+        Vector3 a = { x0+ox, h0+lift, z0+oz }, b = { x0-ox, h0+lift, z0-oz };
+        Vector3 c = { x1+ox, h1+lift, z1+oz }, d = { x1-ox, h1+lift, z1-oz };
+        Color asphalt = { 56, 59, 61, 255 }, fascia = { 128, 124, 111, 255 };
+        DrawTriangle3D(a, b, c, asphalt);
+        DrawTriangle3D(b, d, c, asphalt);
+        Vector3 al = a, bl = b, cl = c, dl = d;
+        al.y -= lift+.25f; bl.y -= lift+.25f; cl.y -= lift+.25f; dl.y -= lift+.25f;
+        DrawTriangle3D(a, c, al, fascia);
+        DrawTriangle3D(cl, al, c, fascia);
+        DrawTriangle3D(b, bl, d, fascia);
+        DrawTriangle3D(dl, d, bl, fascia);
+        bridge_visible_count++;
+    }
+}
+
+static void draw_terrain(Vec3 focus, Camera3D view) {
+    Vector3 camera = view.position;
+    forest_visible_count = 0;
+    forest_detail_count = 0;
+    building_visible_count = 0;
+    bridge_visible_count = 0;
     const float cell=200.0f;
     float gx=floorf(focus.x/(8*cell)+.5f)*(8*cell)-(TERRAIN_CELLS/2)*cell;
     float gy=floorf(focus.y/(8*cell)+.5f)*(8*cell)-(TERRAIN_CELLS/2)*cell;
@@ -656,6 +1363,32 @@ static void draw_terrain(Vec3 focus, Vector3 camera) {
     SetShaderValue(terrain_shader,terrain_sky_loc,sky,SHADER_UNIFORM_VEC3);
     SetShaderValue(terrain_shader,terrain_time_loc,&time,SHADER_UNIFORM_FLOAT);
     int island = world_is_island();
+    const ViperVmap* map = island ? viper_vmap() : NULL;
+#ifdef VIPER_DEBUG
+    if (dbg_base_terrain) map = NULL;
+#endif
+    if (map && map->surface && !terrain_surface_tex.id) {
+        Image surface = { (void*)map->surface, map->n, map->n, 1, PIXELFORMAT_UNCOMPRESSED_GRAYSCALE };
+        terrain_surface_tex = LoadTextureFromImage(surface);
+        terrain_material.maps[MATERIAL_MAP_SPECULAR].texture = terrain_surface_tex;
+        Image dem = { (void*)map->h, map->n, map->n, 1, PIXELFORMAT_UNCOMPRESSED_R32 };
+        terrain_island_dem_tex = LoadTextureFromImage(dem);
+        if (terrain_island_dem_tex.id) {
+            SetTextureFilter(terrain_island_dem_tex, TEXTURE_FILTER_BILINEAR);
+            SetTextureWrap(terrain_island_dem_tex, TEXTURE_WRAP_CLAMP);
+            terrain_material.maps[MATERIAL_MAP_OCCLUSION].texture = terrain_island_dem_tex;
+        }
+    }
+    float surface_grid[3] = { 0 };
+    if (map && map->surface && terrain_surface_tex.id && terrain_island_dem_tex.id) {
+        surface_grid[0] = map->y0; surface_grid[1] = map->x0;
+        surface_grid[2] = 1.0f / map->cell;
+    }
+    SetShaderValue(terrain_shader,terrain_surface_grid_loc,surface_grid,SHADER_UNIFORM_VEC3);
+    SetShaderValue(terrain_shader,terrain_horizon_loc,&g_terrain_horizon,SHADER_UNIFORM_VEC3);
+    if (map && map->surface) terrain_pavement_init(map);
+    int pavement_enabled = map && terrain_pavement_tex.id && surface_grid[2] > 0.0f;
+    SetShaderValue(terrain_shader,terrain_pavement_loc,&pavement_enabled,SHADER_UNIFORM_INT);
     int water_enabled = env.world.hm_n > 0 && (top > 1000.0f || island) && terrain_water_loc >= 0;
     water = !water_enabled ? 0.0f : island ? 1.0f : 330.0f;       /* the island's sea is 0 m, its land above 0.5 m */
     g_water_level = water;
@@ -664,6 +1397,15 @@ static void draw_terrain(Vec3 focus, Vector3 camera) {
     SetShaderValue(terrain_shader,terrain_water_pass_loc,&water_pass,SHADER_UNIFORM_INT);
     DrawMesh(terrain_mesh,terrain_material,MatrixIdentity());
     if (island) DrawMesh(sea_skirt,terrain_material,MatrixIdentity());
+    if (map && map->surface) {
+        SceneryFrustum frustum = scenery_frustum(view);
+        draw_forest(map, &frustum, gx, gy, cell, hgt);
+        draw_buildings(map, &frustum, gx, gy, cell, hgt);
+        draw_bridges(map, &frustum, gx, gy, cell, hgt);
+        free(terrain_pavement);
+        terrain_pavement = NULL;
+        terrain_pavement_side = 0;
+    }
     if (water_enabled) {
         water_pass = 1;
         SetShaderValue(terrain_shader,terrain_water_pass_loc,&water_pass,SHADER_UNIFORM_INT);

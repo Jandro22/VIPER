@@ -8,6 +8,25 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+typedef enum {
+    VMAP_WATER, VMAP_BEACH_CLIFF, VMAP_MOOR_HEATH, VMAP_GRASS_FARM,
+    VMAP_FOREST, VMAP_URBAN, VMAP_ROAD_PRIMARY, VMAP_ROAD_SECONDARY,
+    VMAP_RUNWAY, VMAP_INLAND_WATER
+} VMapSurfaceClass;
+
+/* Unsigned coordinates use metres relative to (x0, y0) in NED. */
+typedef struct {
+    uint16_t cx, cy, half_x, half_y, base_z;
+    uint8_t yaw, height, style;
+} VMapBuilding;
+
+typedef struct {
+    uint16_t x0, y0, x1, y1;
+    uint8_t width, road_class, flags;
+} VMapRoadSeg;
+
+enum { VMAP_ROAD_BRIDGE = 1, VMAP_ROAD_APRON = 2 };
+
 typedef struct {
     int n;                  /* n x n cells */
     float cell;             /* m */
@@ -16,6 +35,10 @@ typedef struct {
     float top;              /* highest point, m */
     char name[64], source[128];
     const float* h;         /* n * n heights, m, row = x (north) */
+    const uint8_t* surface; /* NULL for v1; class in low nibble */
+    size_t building_count, road_count;
+    const VMapBuilding* buildings;
+    const VMapRoadSeg* roads;
 } ViperVmap;
 
 int  viper_vmap_load(const char* path);                    /* 1 on success; replaces any terrain loaded before */

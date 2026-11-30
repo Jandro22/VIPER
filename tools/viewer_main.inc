@@ -202,6 +202,7 @@ static void render_world(Camera3D cam, Vec3 focus, int hidden_jet) {
     const Preset* P = &PRESETS[preset_i];
     g_sun = P->sun; g_fog[0] = P->fog.x; g_fog[1] = P->fog.y; g_fog[2] = P->fog.z;
     g_terrain_sun_color = P->sun_col; g_terrain_sky = P->zenith;
+    g_terrain_horizon = P->horizon;
     fx_active = fx_ready;
     g_view_pos = cam.position;
     if (fx_ready) { fx_targets(); BeginTextureMode(scene_rt); } else BeginDrawing();
@@ -210,7 +211,7 @@ static void render_world(Camera3D cam, Vec3 focus, int hidden_jet) {
     rlSetClipPlanes(2.0, 120000.0);
     BeginMode3D(cam);
     rlDisableBackfaceCulling();
-    draw_terrain(focus, cam.position);
+    draw_terrain(focus, cam);
     Vector3 sun = viewer_sun_dir(); float cpos[3] = { cam.position.x, cam.position.y, cam.position.z }, sdir[3] = { sun.x, sun.y, sun.z };
     SetShaderValue(unit_shader, unit_camera_loc, cpos, SHADER_UNIFORM_VEC3);
     SetShaderValue(unit_shader, unit_sun_loc, sdir, SHADER_UNIFORM_VEC3);

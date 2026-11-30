@@ -175,6 +175,8 @@ Missile cam, held with Space, following an AIM-9X:
 
 Every fight takes place over the **Isle of Man**. The terrain is real elevation data from the open Copernicus GLO-30 model, resampled to a 40 m grid covering 54 km × 54 km, with Snaefell (617 m) as its highest point and open sea beyond the coast. `--procedural` brings back the generated mountains. The cumulus deck sits at 6,000–7,800 m, above the altitude where fights begin, so the island stays in view. `--cloud-base` and `--cloud-thick` move it (a base of 0 turns it off). To build a `.vmap` for another area from a GLO-30 tile, use `tools/build_vmap.py`. In Python, `env.use_island()` puts the training scenarios on the island, on the CPU simulator and on the GPU (`GpuVecEnv.use_island()`, which copies the terrain into device memory). SAM sites and CAS targets are placed on land.
 
+The viewer also draws the island's land cover, forests, buildings, roads, bridges and runways. These are scenery only: the simulator reads the heights, and trees and buildings neither block sight nor collide. The map file (version 2) adds them from three open datasets: land cover from ESA WorldCover, building footprints from Overture Maps, and roads and runways from OpenStreetMap. Version 1 files still load. To build the extra layers, pass `--worldcover`, `--osm` and `--overture` to `tools/build_vmap.py` (needs `osmium`, `shapely` and `geopandas`). Features tagged as military are left out.
+
 Over the island, terrain line of sight is exact:
 
 - **Accuracy:** the ray is checked at the grid's own 40 m resolution, with a pyramid of block maxima so it costs about 2 µs on the CPU. The original check took 32 samples along the ray, which stepped over Snaefell on 68% of the summit-grazing rays in `tests/test_terrain_los.c`.
@@ -318,4 +320,4 @@ The same commands are available to coding agents as an MCP server, `tools\viper_
 
 ## License
 
-The project's code, sounds and pilot weights are released under the [MIT License](LICENSE). The Michroma and Aldrich fonts keep their SIL Open Font License, and raylib keeps its zlib/libpng license; see [CREDITS.txt](CREDITS.txt).
+The project's code, sounds and pilot weights are released under the [MIT License](LICENSE). The Michroma and Aldrich fonts keep their SIL Open Font License, and raylib keeps its zlib/libpng license. The map data in `core/data/isle_of_man.vmap` has its own terms: its road and building tables are under the Open Database License (© OpenStreetMap contributors, Overture Maps Foundation), and its land cover is CC BY 4.0 (© ESA WorldCover project). See [CREDITS.txt](CREDITS.txt).

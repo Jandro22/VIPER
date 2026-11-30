@@ -12,9 +12,22 @@
 static ViperVmap g_vmap;
 static float* g_heights;
 static float* g_hmax;
+static uint8_t* g_surface;
+static VMapBuilding* g_buildings;
+static VMapRoadSeg* g_roads;
 static int g_loaded;
 
 #define VMAP_HEADER (4 + 4 + 4 + 4 + 4 + 4 + 8 + 8 + 4 + 64 + 128)
+#define VMAP_BUILDING_BYTES 13u
+#define VMAP_ROAD_BYTES 11u
+
+static uint16_t read_u16(const unsigned char* p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_u32(const unsigned char* p) {
+    return read_u16(p) | ((uint32_t)read_u16(p + 2) << 16);
+}
 
 int viper_vmap_load_memory(const void* data, size_t size) {
     const unsigned char* p = (const unsigned char*)data;
@@ -22,12 +35,52 @@ int viper_vmap_load_memory(const void* data, size_t size) {
     uint32_t version, n; float cell, x0, y0, unit; double lat0, lon0;
     memcpy(&version, p + 4, 4); memcpy(&n, p + 8, 4); memcpy(&cell, p + 12, 4); memcpy(&x0, p + 16, 4); memcpy(&y0, p + 20, 4);
     memcpy(&lat0, p + 24, 8); memcpy(&lon0, p + 32, 8); memcpy(&unit, p + 40, 4);
-    if (version != 1 || n < 2 || n > 8192 || cell <= 0.0f || unit <= 0.0f) { fprintf(stderr, "viper_vmap: unsupported header\n"); return 0; }
-    if (size != VMAP_HEADER + 2u * (size_t)n * n) { fprintf(stderr, "viper_vmap: wrong size\n"); return 0; }
+    if ((version != 1 && version != 2) || n < 2 || n > 8192 || !(cell > 0.0f) || !(unit > 0.0f)) {
+        fprintf(stderr, "viper_vmap: unsupported header\n"); return 0;
+    }
+    const size_t cells = (size_t)n * n;
+    const size_t dem_end = VMAP_HEADER + 2u * cells;
+    size_t building_count = 0, road_count = 0;
+    uint8_t* surface = NULL;
+    VMapBuilding* buildings = NULL;
+    VMapRoadSeg* roads = NULL;
+    if (version == 1 && size != dem_end) return 0;
+    if (version == 2) {
+        const size_t table_start = dem_end + cells + 8u;
+        if (size < table_start) return 0;
+        building_count = read_u32(p + table_start - 8u);
+        road_count = read_u32(p + table_start - 4u);
+        size_t remaining = size - table_start;
+        if (building_count > remaining / VMAP_BUILDING_BYTES ||
+            building_count > SIZE_MAX / sizeof(*buildings)) return 0;
+        remaining -= building_count * VMAP_BUILDING_BYTES;
+        if (road_count != remaining / VMAP_ROAD_BYTES || remaining % VMAP_ROAD_BYTES ||
+            road_count > SIZE_MAX / sizeof(*roads)) return 0;
+        surface = (uint8_t*)malloc(cells);
+        if (building_count) buildings = (VMapBuilding*)malloc(building_count * sizeof(*buildings));
+        if (road_count) roads = (VMapRoadSeg*)malloc(road_count * sizeof(*roads));
+        if (!surface || (building_count && !buildings) || (road_count && !roads)) {
+            free(surface); free(buildings); free(roads); return 0;
+        }
+        memcpy(surface, p + dem_end, cells);
+        const unsigned char* record = p + table_start;
+        for (size_t i = 0; i < building_count; i++, record += VMAP_BUILDING_BYTES) {
+            VMapBuilding b = { read_u16(record), read_u16(record + 2), read_u16(record + 4),
+                read_u16(record + 6), read_u16(record + 8), record[10], record[11], record[12] };
+            buildings[i] = b;
+        }
+        for (size_t i = 0; i < road_count; i++, record += VMAP_ROAD_BYTES) {
+            VMapRoadSeg road = { read_u16(record), read_u16(record + 2), read_u16(record + 4),
+                read_u16(record + 6), record[8], record[9], record[10] };
+            roads[i] = road;
+        }
+    }
     const int mb = VMAP_BLOCK, mn = ((int)n - 2) / mb + 1;
     float* h = (float*)malloc(sizeof(float) * (size_t)n * n);
     float* hmax = (float*)malloc(sizeof(float) * (size_t)mn * mn);
-    if (!h || !hmax) { free(h); free(hmax); return 0; }
+    if (!h || !hmax) {
+        free(h); free(hmax); free(surface); free(buildings); free(roads); return 0;
+    }
     float top = 0.0f;
     for (size_t i = 0; i < (size_t)n * n; i++) {
         uint16_t q; memcpy(&q, p + VMAP_HEADER + 2 * i, 2);
@@ -41,11 +94,16 @@ int viper_vmap_load_memory(const void* data, size_t size) {
         hmax[bi * mn + bj] = m;
     }
     free(g_heights); free(g_hmax);
+    free(g_surface); free(g_buildings); free(g_roads);
     g_heights = h; g_hmax = hmax;
+    g_surface = surface; g_buildings = buildings; g_roads = roads;
     memset(&g_vmap, 0, sizeof g_vmap);
     g_vmap.n = (int)n; g_vmap.cell = cell; g_vmap.x0 = x0; g_vmap.y0 = y0; g_vmap.lat0 = lat0; g_vmap.lon0 = lon0; g_vmap.top = top;
     memcpy(g_vmap.name, p + 44, 63); memcpy(g_vmap.source, p + 108, 127);
     g_vmap.h = g_heights;
+    g_vmap.surface = g_surface;
+    g_vmap.building_count = building_count; g_vmap.buildings = g_buildings;
+    g_vmap.road_count = road_count; g_vmap.roads = g_roads;
     ViperRealTerrain* R = &viper_real_terrain_host;
     R->h = g_heights; R->hmax = g_hmax; R->n = (int)n; R->mb = mb; R->mn = mn;
     R->cell = cell; R->x0 = x0; R->y0 = y0; R->top = top;

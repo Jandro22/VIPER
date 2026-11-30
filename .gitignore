@@ -19,6 +19,9 @@ train/checkpoints/final/*
 !train/checkpoints/final/viper_pilot.pt
 train/acmi/
 train/runs/
+train/logs/
+# local recordings and downloaded map source data (the latter lives under build/)
+*.mp4
 tmp/
 live_harness.acmi
 sanity.acmi
