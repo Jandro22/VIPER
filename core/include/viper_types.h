@@ -420,6 +420,7 @@ typedef struct ViperEnv {
     uint64_t kc_seen[VIPER_MAX_JETS];               /* entity codes each jet has already detected this episode */
     uint16_t kc_n, last_kc_n;
     ViperKcEvent kc[VIPER_KC_MAX], last_kc[VIPER_KC_MAX];   /* this episode / the last finished one */
+    uint8_t  use_vmap;                             /* 1: episodes fly over the loaded real-world terrain (viper_vmap.h; CPU only) */
 } ViperEnv;
 
 #endif /* VIPER_TYPES_H */

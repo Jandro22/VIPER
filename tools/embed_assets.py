@@ -3,6 +3,7 @@
   tools/viper_pilot_data.h   the neural pilot weights (viper_pilot.bin)
   tools/viper_dlz_data.h     the launch-zone table (core/data/dlz_lut.bin)
   tools/viper_sfx_data.h     every sound in assets/sfx (written by tools/gen_sfx.py)
+  tools/viper_vmap_data.h    the Isle of Man terrain (core/data/isle_of_man.vmap, written by tools/build_vmap.py)
 
 Both build scripts run this; the headers are generated files (not committed) and are only rewritten when their source
 changes.  Fonts have their own generator, tools/embed_font.py.
@@ -49,6 +50,10 @@ def main():
     dlz = (ROOT / "core" / "data" / "dlz_lut.bin").read_bytes()
     write("viper_dlz_data.h", array("g_viper_dlz", dlz) + f"\n#define VIPER_DLZ_SIZE_BYTES {len(dlz)}")
     print(f"dlz    core/data/dlz_lut.bin  {len(dlz):,} bytes")
+
+    vmap = (ROOT / "core" / "data" / "isle_of_man.vmap").read_bytes()
+    write("viper_vmap_data.h", array("g_viper_vmap", vmap) + f"\n#define VIPER_VMAP_SIZE_BYTES {len(vmap)}")
+    print(f"vmap   core/data/isle_of_man.vmap  {len(vmap):,} bytes")
 
     chunks, table, total = [], [], 0
     for name in SOUNDS:

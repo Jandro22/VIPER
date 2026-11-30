@@ -245,6 +245,7 @@ static void duel_start(int mode, int diff, int spectate) {
     }
     float sep = mode == MODE_BVR ? 32000.0f : 13000.0f;
     float x0 = env.jets[0].rb.pos.x, y0 = env.jets[0].rb.pos.y, hdg = (float)(seed % 360) * DEG2RAD;
+    if (world_is_island()) { x0 = -0.5f * cosf(hdg) * sep; y0 = -0.5f * sinf(hdg) * sep; }   /* the merge is over the middle of the island */
     float top = 0.0f;                                                  /* clear the highest ground on the way */
     for (float t = -0.4f; t <= 1.4f; t += 0.02f) top = fmaxf(top, viper_ground_height(&env.world, x0 + cosf(hdg) * sep * t, y0 + sinf(hdg) * sep * t));
     float alt = fmaxf(4500.0f + (float)(seed % 1000), top + 1800.0f);

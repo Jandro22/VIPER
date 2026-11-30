@@ -31,7 +31,7 @@ if os.name != "nt":                                   # Linux (ARC): the same li
 bat = os.path.join(tmp, "b.bat")
 with open(bat, "w") as f:
     f.write(f'@echo off\ncall "{os.path.join(ROOT, "tools", "vcvars.bat")}" || exit /b 1\n')
-    srcs = " ".join(f"core\\src\\viper_{n}.c" for n in "acmi aero autopilot campaign dlz env fcc flcs fpec gear live mouseaim nn physics scenarios sensors terrain traffic weapons".split())
+    srcs = " ".join(f"core\\src\\{n}" for n in sorted(os.listdir(os.path.join(ROOT, "core", "src"))) if n.endswith(".c"))
     f.write(f'cl /nologo /LD /std:c11 /O2 /fp:precise /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /Icore\\include {srcs} /Fobuild\\o_nn\\ /Fe:build\\viper_nn.dll '
             '/link /EXPORT:viper_nn_load /EXPORT:viper_nn_step /EXPORT:viper_nn_free /EXPORT:viper_nn_hidden\n')
 r = subprocess.run(["cmd", "/c", bat], cwd=ROOT, capture_output=True, text=True) if os.name == "nt" else subprocess.CompletedProcess([], 0)

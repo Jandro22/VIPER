@@ -13,6 +13,7 @@
 #include "viper_dlz_lut.h"
 #include "viper_acmi.h"
 #include "viper_sim.h"
+#include "viper_vmap.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -572,6 +573,23 @@ static PyObject* py_kill_chain(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+/* load_vmap(path) -> (name, n, cell, top) or None: load a real-world terrain (core/data/isle_of_man.vmap) for set_vmap */
+static PyObject* py_load_vmap(PyObject* self, PyObject* args) {
+    const char* path; if (!PyArg_ParseTuple(args, "s", &path)) return 0;
+    if (!viper_vmap_load(path)) Py_RETURN_NONE;
+    const ViperVmap* m = viper_vmap();
+    return Py_BuildValue("(sidd)", m->name, m->n, (double)m->cell, (double)m->top);
+}
+
+/* set_vmap(handle, on): episodes from the next reset fly over the loaded terrain (traffic ops excepted) */
+static PyObject* py_set_vmap(PyObject* self, PyObject* args) {
+    PyObject* cap; int on; if (!PyArg_ParseTuple(args, "Op", &cap, &on)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    if (on && !viper_vmap()) { PyErr_SetString(PyExc_RuntimeError, "load_vmap first"); return 0; }
+    for (int i = 0; i < v->n_envs; i++) v->envs[i].use_vmap = (uint8_t)on;
+    Py_RETURN_NONE;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -609,6 +627,8 @@ static PyMethodDef methods[] = {
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "set_uq", py_set_uq, METH_VARARGS, "set_uq(handle, params float32[n_envs, 11])" },
     { "kill_chain", py_kill_chain, METH_VARARGS, "kill_chain(handle, out float32[n_envs, KC_MAX, 5], counts int32[n_envs])" },
+    { "load_vmap", py_load_vmap, METH_VARARGS, "load_vmap(path) -> (name, n, cell, top) or None" },
+    { "set_vmap", py_set_vmap, METH_VARARGS, "set_vmap(handle, on)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }
 };

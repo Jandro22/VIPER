@@ -46,6 +46,7 @@ static int run_selftest(const char* report) {
     fprintf(f, "VIPER self-test\nexecutable folder: %s\n", GetApplicationDirectory());
     ST(nn != NULL && !strcmp(g_pilot_source, "embedded"), "pilot weights loaded from %s", g_pilot_source);
     ST(!strcmp(g_dlz_source, "embedded"), "launch-zone table loaded from %s", g_dlz_source);
+    ST(g_island && !strcmp(g_vmap_source, "embedded"), "Isle of Man terrain loaded from %s", g_vmap_source[0] ? g_vmap_source : "nowhere");
     ST(g_fonts_embedded == 2, "fonts from memory: %d of 2", g_fonts_embedded);
     ST(fx_ready, "all shaders compiled and linked");
     ST(au_ready, "audio device open");
@@ -97,7 +98,7 @@ static int run_shot(const char* path, const char* state, int mode, int diff, flo
         float nearest = 1e30f;
         for (int a = -28; a <= 28; ++a) for (int b = -28; b <= 28; ++b) {
             float x = a * 500.0f, y = b * 500.0f, dist = x*x + y*y;
-            if (dist < nearest && viper_ground_height(&env.world,x,y) < -40.0f) { nearest = dist; low_camera = ned2r(v3(x,y,-850.0f)); }
+            if (dist < nearest && viper_ground_height(&env.world,x,y) < (world_is_island() ? 0.5f : -40.0f)) { nearest = dist; low_camera = ned2r(v3(x,y,-850.0f)); }
         }
     }
     int player_state = IS("duel") || IS("pause") || IS("debrief") || IS("mslcam") || IS("wave") || IS("livery");

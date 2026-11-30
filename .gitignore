@@ -30,6 +30,7 @@ third_party/raylib/
 tools/viper_pilot_data.h
 tools/viper_dlz_data.h
 tools/viper_sfx_data.h
+tools/viper_vmap_data.h
 
 # Release packaging output (zip goes to GitHub Releases, not git)
 dist/

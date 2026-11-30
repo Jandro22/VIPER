@@ -120,6 +120,15 @@ class ViperVecEnv:
     def scenario_of(self):
         return np.array(vb.scenario_of(self._h))
 
+    # ---- real-world terrain ----
+    def use_island(self, on=True, path=None):
+        """fly combat episodes over the Isle of Man (core/data/isle_of_man.vmap, or another .vmap) from the next reset."""
+        if on:
+            p = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "core", "data", "isle_of_man.vmap")
+            if vb.load_vmap(os.path.normpath(p)) is None:
+                raise FileNotFoundError(p)
+        vb.set_vmap(self._h, bool(on))
+
     # ---- uncertainty sweeps (train/uq_sweep.py) ----
     UQ_PARAMS = ("jet_pk_mult", "sam_pk_mult", "radar_range_mult", "ir_range_mult", "datalink_drop",
                  "wind_err", "mass_err", "pos_per_km", "vel_noise", "gimbal_drop", "latency")

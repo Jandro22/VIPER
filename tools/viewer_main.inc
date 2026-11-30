@@ -381,9 +381,10 @@ int main(int argc, char** argv) {
     const char* weights = NULL; const char* selftest = NULL; int smoke = 0;
     const char* shot = NULL; const char* shot_state = "menu"; float shot_s = 8.0f;
     int mode = MODE_WVR, diff = DIFF_ACE, test_tr = 0, shot_view = RV_DIRECTOR, shot_w = 0, shot_h = 0; float stress_s = 0;
-    int ctl = 0, ctl_visible = 0; const char* ctl_script = NULL;
+    int ctl = 0, ctl_visible = 0, procedural = 0; const char* ctl_script = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
+        else if (!strcmp(argv[i], "--procedural")) procedural = 1;        /* the generated mountains instead of the Isle of Man */
         else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
         else if (!strcmp(argv[i], "--test-transitions")) test_tr = 1;
@@ -407,6 +408,8 @@ int main(int argc, char** argv) {
         }
     }
     if (!viewer_load_dlz()) { fprintf(stderr, "launch-zone table could not be loaded\n"); return 2; }
+    g_island = !procedural && viewer_load_island();
+    if (!procedural && !g_island) fprintf(stderr, "Isle of Man terrain could not be loaded: procedural terrain\n");
     nn = viewer_load_pilot(weights);
     if (nn && !smoke) viper_nn_trace_weights(nn, &graph_weights);
     if (!nn) fprintf(stderr, "no brain weights at '%s': every pilot is the scripted tactician\n", g_pilot_source);

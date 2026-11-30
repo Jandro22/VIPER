@@ -5,6 +5,26 @@
 #include "viper_math.h"
 #include "viper_sim.h"
 
+/* real-world terrain (viper_vmap.h, host only): SAM sites, convoys and targets are moved onto land */
+#if !defined(__CUDACC__)
+#include "viper_vmap.h"
+#define VMAP_ON(e) ((e)->use_vmap && viper_vmap() && (e)->world.heightmap == viper_vmap()->h)
+#define VMAP_LAND(e, x, y) viper_vmap_is_land(&(e)->world, (x), (y))
+#else
+#define VMAP_ON(e) 0
+#define VMAP_LAND(e, x, y) 1
+#endif
+
+/* a random land point within `half` metres of (cx, cy) on the loaded terrain (falls back to the last draw) */
+static Vec3 land_point(ViperEnv* e, float cx, float cy, float half) {
+    float x = cx, y = cy;
+    for (int k = 0; k < 64; k++) {
+        x = cx + viper_rndf(e, -half, half); y = cy + viper_rndf(e, -half, half);
+        if (VMAP_LAND(e, x, y)) break;
+    }
+    return v3(x, y, 0.0f);
+}
+
 static void arm(JetState* j, int team, int amraam, int aim9, int harm, int bomb) {
     j->team = (uint8_t)team; j->health = 1.0f; j->radar_on = 1; j->target = ENT_NONE;
     j->n_amraam = (int16_t)amraam; j->n_aim9 = (int16_t)aim9; j->n_harm = (int16_t)harm; j->n_bomb = (int16_t)bomb;
@@ -221,10 +241,12 @@ static void gen_sead(ViperEnv* e) {
     int ns = 1 + (int)(viper_rnd(e) % (uint32_t)max_sams);
     float c_y = viper_rndf(e, -14000, 14000), c_x = viper_rndf(e, 26000.0f, 48000.0f);
     Vec3 c = v3(c_x, c_y, 0);
+    if (VMAP_ON(e)) c = land_point(e, 0.0f, 0.0f, 9000.0f);          /* the defended area is the island; the package comes in from the sea */
     for (int s = 0; s < ns; s++) {
         SamState* sm = &e->sams[s];
         memset(sm, 0, sizeof(*sm));
         float x = c.x + viper_rndf(e, -12000, 12000), y = c.y + viper_rndf(e, -14000, 14000);
+        if (VMAP_ON(e)) { Vec3 p = land_point(e, c.x, c.y, 12000.0f); x = p.x; y = p.y; }
         sm->pos = v3(x, y, -(ground_msl(e, x, y) + 5.0f));
         sm->alive = 1; sm->missiles = (uint8_t)(2 + viper_rnd(e) % 7u);
         sm->state = (viper_rnd(e) & 1u) ? SAM_SEARCH : SAM_RADAR_OFF; sm->timer = viper_rndf(e, 0, 12);
@@ -258,6 +280,7 @@ static void gen_cas(ViperEnv* e) {
     int n = e->n_agents;
     e->n_jets = (uint8_t)n;
     float cx = viper_rndf(e, 12000.0f, 36000.0f), cy = viper_rndf(e, -14000.0f, 14000.0f);
+    if (VMAP_ON(e)) { Vec3 p = land_point(e, 0.0f, 0.0f, 12000.0f); cx = p.x; cy = p.y; }   /* the convoy is on the island */
     Vec3 c = v3(cx, cy, -ground_msl(e, cx, cy));
     /* curriculum: start close to the target run-in so the first bombs (immediate kill signal) come quickly */
     float ingress = e->curriculum_level == 0 ? 8500.0f : e->curriculum_level == 1 ? 11000.0f : e->curriculum_level == 2 ? 16000.0f : 25000.0f;
@@ -400,9 +423,21 @@ void viper_scenario_generate(ViperEnv* e) {
     if (e->dr_scale >= 1.0f) e->dr_eff = 1.0f;
     else if (e->dr_scale > 0.0f && viper_rndf(e, 0.0f, 1.0f) < e->dr_scale) e->dr_eff = e->dr_scale;
     e->world.terrain_id = 0; e->world.hm_scale = 1.0f;
+    int island = 0;
+#if !defined(__CUDACC__)
+    island = e->use_vmap && viper_vmap() && s != SCEN_TRAFFIC_OPS && !e->external_heightmap;
+#endif
     if (e->external_heightmap) {
         e->heightmap = e->external_heightmap;
         e->world.heightmap = e->external_heightmap;
+    } else if (island) {   /* the loaded real-world terrain (the Isle of Man): same weather draws as the procedural branch */
+#if !defined(__CUDACC__)
+        viper_world_use_vmap(&e->world);
+        e->heightmap = 0;
+#endif
+        e->world.preset.density_mult = 1.0f;
+        randomize_weather(e);
+        if (s == SCEN_CAS) { e->world.wind_ned = v3scale(e->world.wind_ned, 0.1f); e->world.wind_shear_ned = v3scale(e->world.wind_shear_ned, 0.1f); }
     } else if (s != SCEN_TRAFFIC_OPS && e->dr_eff > 0.0f) {
         select_terrain(e);
         randomize_weather(e);
@@ -415,7 +450,7 @@ void viper_scenario_generate(ViperEnv* e) {
         e->world.preset.density_mult = 1.0f;
     }
     if (e->terrain_mult > 0.0f && e->world.hm_n > 0) e->world.hm_scale *= e->terrain_mult;
-    int new_geom = e->dr_eff > 0.0f;
+    int new_geom = e->dr_eff > 0.0f || island;   /* the legacy layouts are fixed points, not placed on the island */
     switch (s) {
     case SCEN_TRAFFIC_OPS: gen_traffic_ops(e); break;
     case SCEN_BVR: if (!new_geom) gen_air_combat_legacy(e, 0); else gen_air_combat(e, 0); break;

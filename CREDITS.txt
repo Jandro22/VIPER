@@ -3,6 +3,12 @@ raylib 6.2
   Created by Ramon Santamaria. Distributed under the zlib/libpng license.
   Used for the viewer, window, rendering and audio.
 
+Isle of Man terrain (core/data/isle_of_man.vmap)
+  Copernicus DEM GLO-30, tile Copernicus_DSM_COG_10_N54_00_W005_00_DEM
+  https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM
+  © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA;
+  all rights reserved.  Resampled to a 40 m local grid by tools/build_vmap.py.
+
 Viewer fonts
 Sources: https://github.com/google/fonts/tree/main/ofl/michroma
          https://github.com/google/fonts/tree/main/ofl/aldrich

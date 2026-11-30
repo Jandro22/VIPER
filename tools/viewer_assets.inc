@@ -2,6 +2,7 @@
  * (tools/embed_assets.py), each replaceable by a file on disk.  Fonts and sounds are handled in ui_init and audio_init. */
 #include "viper_pilot_data.h"
 #include "viper_dlz_data.h"
+#include "viper_vmap_data.h"
 
 static char g_pilot_source[1200], g_dlz_source[1200];
 
@@ -17,6 +18,14 @@ static ViperNN* viewer_load_pilot(const char* forced) {
     }
     snprintf(g_pilot_source, sizeof g_pilot_source, "embedded");
     return viper_nn_load_memory(g_viper_pilot, VIPER_PILOT_SIZE);
+}
+
+/* the Isle of Man: core/data/isle_of_man.vmap if present, else the built-in copy */
+static char g_vmap_source[1200];
+static int viewer_load_island(void) {
+    if (FileExists("core/data/isle_of_man.vmap") && viper_vmap_load("core/data/isle_of_man.vmap")) { snprintf(g_vmap_source, sizeof g_vmap_source, "core/data/isle_of_man.vmap"); return 1; }
+    snprintf(g_vmap_source, sizeof g_vmap_source, "embedded");
+    return viper_vmap_load_memory(g_viper_vmap, VIPER_VMAP_SIZE_BYTES);
 }
 
 static int viewer_load_dlz(void) {

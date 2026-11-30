@@ -1,0 +1,31 @@
+/* viper_vmap.h - real-world terrain from a .vmap file (tools/build_vmap.py): a square local metric grid, x north and y east
+ * in metres from the area's centre, which is the simulator's NED frame.  Beyond the grid the world is the grid's edge
+ * value, so an island file gives an island in open sea.  One terrain is loaded per process and shared read-only. */
+#ifndef VIPER_VMAP_H
+#define VIPER_VMAP_H
+#include <stddef.h>
+#include "viper_types.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct {
+    int n;                  /* n x n cells */
+    float cell;             /* m */
+    float x0, y0;           /* NED of cell [0][0] */
+    double lat0, lon0;      /* the centre, degrees */
+    float top;              /* highest point, m */
+    char name[64], source[128];
+    const float* h;         /* n * n heights, m, row = x (north) */
+} ViperVmap;
+
+int  viper_vmap_load(const char* path);                    /* 1 on success; replaces any terrain loaded before */
+int  viper_vmap_load_memory(const void* data, size_t size);
+const ViperVmap* viper_vmap(void);                         /* NULL until a terrain is loaded */
+/* put the loaded terrain into a world (no-op without one): heightmap, grid size and placement, sea level elsewhere */
+void viper_world_use_vmap(ViperWorld* w);
+/* 1 if (x, y) NED is land on the loaded terrain */
+int  viper_vmap_is_land(const ViperWorld* w, float x, float y);
+#ifdef __cplusplus
+}
+#endif
+#endif

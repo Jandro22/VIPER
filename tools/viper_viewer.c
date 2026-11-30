@@ -18,6 +18,7 @@
 #include "raymath.h"
 #include "rlgl.h"
 #include "viper_env.h"
+#include "viper_vmap.h"
 #include "viper_math.h"
 #include "viper_nn.h"
 #include "viper_live.h"
@@ -332,7 +333,18 @@ static float showcase_ridge(float x, float y, unsigned s) {
     float r = 1.0f - fabsf(2.0f * showcase_noise(x, y, s) - 1.0f);
     return r * r;
 }
+/* the real-world terrain (the Isle of Man, core/data/isle_of_man.vmap) when it is loaded and not switched off */
+static int g_island;
+static int world_is_island(void) { return g_island && viper_vmap() && env.world.heightmap == viper_vmap()->h; }
 static void showcase_terrain_apply(void) {
+    if (g_island && viper_vmap()) {
+        viper_world_use_vmap(&env.world); env.heightmap = env.world.heightmap;
+        for (int i = 0; i < VIPER_MAX_SAMS; i++) if (env.sams[i].alive)
+            env.sams[i].pos.z = -viper_ground_height(&env.world, env.sams[i].pos.x, env.sams[i].pos.y);
+        for (int i = 0; i < VIPER_MAX_GROUND; i++) if (env.ground[i].alive)
+            env.ground[i].pos.z = -viper_ground_height(&env.world, env.ground[i].pos.x, env.ground[i].pos.y);
+        return;
+    }
     const float half = 0.5f * (SHOWCASE_HM_N - 1) * SHOWCASE_HM_CELL;
     float cx = env.jets[0].rb.pos.x, cy = env.jets[0].rb.pos.y;
     float x0 = floorf((cx - half) / SHOWCASE_HM_CELL) * SHOWCASE_HM_CELL;
@@ -387,6 +399,7 @@ static void sim_reset(void) {
     env.observations = obs_buf; env.final_observations = fobs_buf; env.final_privileged = fpriv_buf; env.actions = act_buf;
     env.rewards = rew_buf; env.terminals = term_buf; env.truncations = trunc_buf; env.heightmap = NULL; env.masks = mask_buf;
     viper_env_init(&env, seed * 2654435761u + 7u, g_sim_agents, scen_idx, level);
+    env.use_vmap = (uint8_t)(g_island && viper_vmap() != NULL);   /* scenario episodes over the island too */
     viper_env_reset(&env);                     /* clean episode start (init staggers the tick for vectorised training) */
     env.tick = 0;
     viper_env_write_obs(&env);
@@ -622,8 +635,9 @@ static void draw_terrain(Vec3 focus, Vector3 camera) {
     SetShaderValue(terrain_shader,terrain_light_loc,light,SHADER_UNIFORM_VEC3);
     SetShaderValue(terrain_shader,terrain_sky_loc,sky,SHADER_UNIFORM_VEC3);
     SetShaderValue(terrain_shader,terrain_time_loc,&time,SHADER_UNIFORM_FLOAT);
-    int water_enabled = env.world.hm_n > 0 && top > 1000.0f && terrain_water_loc >= 0;
-    water = water_enabled ? 330.0f : 0.0f;
+    int island = world_is_island();
+    int water_enabled = env.world.hm_n > 0 && (top > 1000.0f || island) && terrain_water_loc >= 0;
+    water = !water_enabled ? 0.0f : island ? 1.0f : 330.0f;       /* the island's sea is 0 m, its land above 0.5 m */
     g_water_level = water;
     int water_pass = 0;
     SetShaderValue(terrain_shader,terrain_water_loc,&water,SHADER_UNIFORM_FLOAT);

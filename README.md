@@ -111,6 +111,8 @@ Missile cam, held with Space, following an AIM-9X:
 - **Missile cam:** hold Space to follow a launched missile.
 - **Replay theater:** hologram view, 3D director, chase cameras for each side, and free orbit, with play, pause and 1×/2×/4× speed.
 
+Every fight takes place over the **Isle of Man**. The terrain is real elevation data from the open Copernicus GLO-30 model, resampled to a 40 m grid covering 54 km × 54 km, with Snaefell (617 m) as its highest point and open sea beyond the coast. `--procedural` brings back the generated mountains. To build a `.vmap` for another area from a GLO-30 tile, use `tools/build_vmap.py`. In Python, `env.use_island()` puts the CPU training scenarios on the island: SAM sites and CAS targets are placed on land. The CUDA simulator keeps its procedural terrain.
+
 ## Controls
 
 | Key | Action |
