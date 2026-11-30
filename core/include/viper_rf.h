@@ -46,6 +46,7 @@ extern "C" {
 #define VIPER_RF_GAIN_DBI     34.0f     /* victim main-lobe gain (about a 3 degree beam) */
 #define VIPER_RF_BEAM_HALF    0.02618f  /* rad: half of that beam */
 #define VIPER_RF_SIDELOBE_DB  30.0f
+#define VIPER_RF_ECCM_DB      20.0f     /* calibrated so fire control burns through 1 kW at 12-22 km (PHYSICS_SOURCES.md) */
 
 #define VIPER_RF_CLOUD_BASE   6000.0f
 #define VIPER_RF_CLOUD_TOP    7800.0f

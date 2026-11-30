@@ -233,9 +233,10 @@ class GpuVecEnv:
         self._chk(_lib().viper_cuda_env_set_sam_doctrine(self._ptr(), self.n, int(d), float(coast_s), self.stream))
 
     def set_rf(self, flags=15, notch_ms=0.0, clutter_db=0.0, jam_blue_w=0.0, jam_red_w=0.0, sidelobe_db=0.0,
-               cloud_base_m=0.0, cloud_top_m=0.0, cloud_beta=0.0):
+               cloud_base_m=0.0, cloud_top_m=0.0, cloud_beta=0.0, eccm_db=0.0):
         """optional sensor physics, as in ViperVecEnv.set_rf"""
-        p = (ctypes.c_float * 8)(notch_ms, clutter_db, jam_blue_w, jam_red_w, sidelobe_db, cloud_base_m, cloud_top_m, cloud_beta)
+        p = (ctypes.c_float * 9)(notch_ms, clutter_db, jam_blue_w, jam_red_w, sidelobe_db, cloud_base_m, cloud_top_m, cloud_beta,
+                                 eccm_db)
         self._chk(_lib().viper_cuda_env_set_rf(self._ptr(), self.n, int(flags), p, self.stream))
 
     def set_separation(self, min_m=0.0, max_m=0.0):

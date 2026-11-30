@@ -826,7 +826,7 @@ void viper_env_tick_end(ViperEnv* e) {
             if (e->fpec[0].gcas_active && !a->gcas_prev) e->m_gcas++;
             if (!j->wow && j->gear_pos < 0.5f && j->agl < e->m_min_agl) e->m_min_agl = j->agl;
             for (int s = 0; s < VIPER_MAX_SAMS; s++)
-                if (e->sams[s].alive && v3len(v3sub(e->sams[s].pos, j->rb.pos)) < 35000.0f) { e->m_sam_time += VIPER_AI_DT; break; }
+                if (e->sams[s].alive && v3len(v3sub(e->sams[s].pos, j->rb.pos)) < viper_sam_launch_range(e)) { e->m_sam_time += VIPER_AI_DT; break; }
             uint32_t in = 0u;
             for (int m = 0; m < VIPER_MAX_MISSILES; m++)
                 if (e->missiles[m].active && e->missiles[m].team != j->team && e->missiles[m].target == 0) in |= 1u << m;

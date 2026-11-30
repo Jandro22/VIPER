@@ -37,14 +37,23 @@ static int showcase_launch_ok(const ViperEnv* e, int jet, int weapon) {
 #endif
 
 typedef struct { float burn, boost_t, a_boost, a_sus, maxg, N, fov, fuse, pk, life; } MslParams;
-static const MslParams MP[6] = {
+#define MP_SAM_REACH 6
+static const MslParams MP[7] = {
     {0},
     /* AMRAAM */ { 8.0f, 2.0f, 95.0f, 55.0f, 35.0f, 4.0f, 0.70f, 15.0f, 0.85f, 70.0f },
     /* AIM-9X */ { 4.0f, 1.0f, 160.0f, 110.0f, 60.0f, 4.0f, 0.90f, 10.0f, 0.80f, 25.0f },
     /* HARM   */ { 20.0f, 2.0f, 60.0f, 32.0f, 20.0f, 4.0f, 0.80f, 40.0f, 0.90f, 120.0f },
     /* SAM    */ { 12.0f, 3.0f, 90.0f, 60.0f, 35.0f, 4.0f, 0.80f, 45.0f, 0.80f, 45.0f },
     /* bomb   */ { 0 },
+    /* SAM, longer reach (VIPER_SAM_REACH) */ { 12.0f, 5.0f, 130.0f, 65.0f, 35.0f, 4.0f, 0.80f, 45.0f, 0.80f, 65.0f },
 };
+
+/* parameter row of a missile type under this env's ground-defence bits */
+static int msl_row(const ViperEnv* e, int type) { return type == MSL_SAM && (e->sam_doctrine & VIPER_SAM_REACH) ? MP_SAM_REACH : type; }
+
+void viper_sam_launch_setup(const ViperEnv* e, MissileState* m) {
+    m->burn_t = MP[msl_row(e, MSL_SAM)].burn; m->fov = MP[msl_row(e, MSL_SAM)].fov;
+}
 
 #define BOMB_RADIUS 35.0f
 
@@ -271,7 +280,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             if (-m->pos.z <= viper_ground_height(&e->world, m->pos.x, m->pos.y)) { detonate_bomb(e, m); m->active = 0; fuzed |= 1u << mi; }
             continue;
         }
-        const MslParams* P = &MP[m->type];
+        const MslParams* P = &MP[msl_row(e, m->type)];
         float perf = m->performance_mult > 0.0f ? m->performance_mult : 1.0f;
         float life = m->life_mult > 0.0f ? P->life * m->life_mult : P->life;
         if (m->age > life) { m->active = 0; continue; }
@@ -438,13 +447,18 @@ void viper_weapons_step(ViperEnv* e, float dt) {
  * taken at the bin's end, so on the short side.  Later the missile is below about 480 m/s.  Head on at 250 m/s closing the
  * gate reaches about 27 km, against a still target 19 km, against a jet opening at 250 m/s 10 km. */
 static const float SAM_PATH_KM[8] = { 0.0f, 0.5f, 2.6f, 6.0f, 9.6f, 12.9f, 16.0f, 18.9f };
+/* the longer-reach interceptor, measured the same way (0, 5, ..., 60 s; still above about 530 m/s at the end).  Still
+ * target: about 40 km. */
+static const float SAM_REACH_PATH_KM[13] = { 0.0f, 0.6f, 3.4f, 7.5f, 11.8f, 15.7f, 19.2f, 22.6f, 25.9f, 29.1f, 32.1f, 35.7f, 39.7f };
 static int sam_in_envelope(const ViperEnv* e, const SamState* sm, const JetState* j, float r) {
-    (void)e;
+    const int reach = (e->sam_doctrine & VIPER_SAM_REACH) != 0;
     float perf = sm->range_mult > 0.0f ? sm->range_mult : 1.0f;
     Vec3 rel = v3sub(j->rb.pos, sm->pos);
     float closing = -v3dot(j->rb.vel, rel) / fmaxf(r, 1.0f);           /* + : the jet comes towards the site */
-    for (int k = 1; k < 8; k++)
-        if (1000.0f * SAM_PATH_KM[k] * perf + closing * 5.0f * (float)k >= r) return 1;
+    for (int k = 1; k < (reach ? 13 : 8); k++) {
+        const float path = reach ? SAM_REACH_PATH_KM[k] : SAM_PATH_KM[k];
+        if (1000.0f * path * perf + closing * 5.0f * (float)k >= r) return 1;
+    }
     return 0;
 }
 
@@ -505,13 +519,13 @@ void viper_defenses_step(ViperEnv* e, float dt) {
         sm->target = (int8_t)tgt; sm->dwell += dt;
         if (sm->state == SAM_SEARCH && sm->dwell > 2.0f && fire_control) { sm->state = SAM_TRACK; sm->dwell = 0; }
         else if (sm->state == SAM_TRACK && sm->dwell > 2.0f) { sm->state = SAM_LAUNCH; sm->dwell = 0; }
-        else if (sm->state == SAM_LAUNCH && sm->missiles > 0 && sm->cool <= 0.0f && br < 35000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) &&
+        else if (sm->state == SAM_LAUNCH && sm->missiles > 0 && sm->cool <= 0.0f && br < viper_sam_launch_range(e) * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) &&
                  (!(e->sam_doctrine & VIPER_SAM_DISCIPLINE) || sam_in_envelope(e, sm, &e->jets[tgt], br))) {
             MissileState* m = alloc_missile(e);
             if (m) {
                 memset(m, 0, sizeof(*m));
                 m->pos = v3add(sm->pos, v3(0, 0, -5.0f)); m->vel = v3(0, 0, -150.0f);
-                m->burn_t = MP[MSL_SAM].burn; m->fov = MP[MSL_SAM].fov;
+                viper_sam_launch_setup(e, m);
                 m->owner = (int8_t)(-s - 1); /* negative owner identifies the command-guidance battery */
                 m->target = (int8_t)tgt;
                 m->mem = e->jets[tgt].rb.pos; m->mem_vel = e->jets[tgt].rb.vel;

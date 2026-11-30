@@ -112,29 +112,42 @@ static void test_notch(void) {
 }
 
 /* ------------------------------------------------------------------ 3. jamming */
-static float burn_through_km(float erp) {
-    e.rf.jam_erp_w[1] = erp;
-    float lo = 200.0f, hi = 150000.0f;
+/* the longest slant range at which a radar still detects jet 1, nose on and jamming with erp watts: a fighter's radar at
+ * 9000 m (jet 0), or a site's fire-control radar on the ground with the jet low enough (500 m) to stay nearly nose on */
+static float burn_through_km(float erp, int site) {
+    e.rf.jam_erp_w[site ? 0 : 1] = erp; e.rf.jam_erp_w[site ? 1 : 0] = 0.0f;
+    e.jets[1].team = site ? 0 : 1;
+    const Vec3 radar = site ? v3(0, 0, -17.0f) : v3(0, 0, -9000.0f);
+    const float alt = site ? 500.0f : 9000.0f;
+    float lo = 100.0f, hi = 150000.0f, slant = 0.0f;
     for (int it = 0; it < 40; it++) {
         const float mid = 0.5f * (lo + hi);
-        place(1, mid, 0, 9000.0f, 180.0f);
-        const float m = viper_rf_radar_margin_db(&e, 0, e.jets[0].rb.pos, VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, e.jets[1].rb.pos,
-                                                 e.jets[1].rb.vel, viper_rf_jet_rcs(&e.jets[1], e.jets[0].rb.pos));
-        if (m >= 0.0f) lo = mid; else hi = mid;
+        place(1, mid, 0, alt, 180.0f);
+        const float m = viper_rf_radar_margin_db(&e, site ? 1 : 0, radar, site ? VIPER_RF_R0_SAM_FC : VIPER_RF_R0_JET,
+                                                 VIPER_RF_LAMBDA_X, e.jets[1].rb.pos, e.jets[1].rb.vel,
+                                                 viper_rf_jet_rcs(&e.jets[1], radar));
+        if (m >= 0.0f) { lo = mid; slant = v3len(v3sub(e.jets[1].rb.pos, radar)); } else hi = mid;
     }
-    return lo / 1000.0f;
+    e.jets[1].team = 1;
+    return slant / 1000.0f;
 }
 
 static void test_jamming(void) {
     printf("[noise jamming]\n");
     fresh(); e.rf.flags = VIPER_RF_JAMMING;                      /* switches the radar equation on by itself */
     place(0, 0, 0, 9000.0f, 0);
-    const float r0 = burn_through_km(0.0f), r1 = burn_through_km(1000.0f), r4 = burn_through_km(4000.0f), r16 = burn_through_km(16000.0f);
-    CHECK(fabsf(r0 - 45.0f * powf(3.0f, 0.25f)) < 0.3f, "no jamming, nose on: detected at %.1f km", r0);
-    CHECK(r1 < 0.2f * r0, "self-protection jammer 1 kW: burn-through at %.2f km", r1);
-    CHECK(fabsf(r4 / r1 - 0.5f) < 0.03f && fabsf(r16 / r4 - 0.5f) < 0.03f,
-          "4x the power halves it each time: %.2f -> %.2f -> %.2f km", r1, r4, r16);
-    e.rf.jam_erp_w[1] = 1000.0f; place(1, 40000.0f, 0, 9000.0f, 180.0f);
+    const float r0 = burn_through_km(0.0f, 1), r1 = burn_through_km(1000.0f, 1), r4 = burn_through_km(4000.0f, 1),
+                r16 = burn_through_km(16000.0f, 1);
+    CHECK(fabsf(r0 - VIPER_RF_R0_SAM_FC / 1000.0f * powf(3.0f, 0.25f)) < 0.6f, "fire control, no jamming, nose on: detected at %.1f km", r0);
+    CHECK(r1 > 12.0f && r1 < 22.0f, "fire control against a 1 kW self-protection jammer: burns through at %.1f km", r1);
+    CHECK(r16 > 1.0f && fabsf(r4 / r1 - 0.5f) < 0.04f && fabsf(r16 / r4 - 0.5f) < 0.04f,
+          "4x the power halves it each time, never to zero: %.1f -> %.1f -> %.1f km", r1, r4, r16);
+    const float f0 = burn_through_km(0.0f, 0), f1 = burn_through_km(1000.0f, 0);
+    CHECK(fabsf(f0 - 45.0f * powf(3.0f, 0.25f)) < 0.3f && f1 > r1 && f1 < f0, "fighter radar: %.1f km clean, %.1f km against 1 kW", f0, f1);
+    e.rf.eccm_db = 40.0f;
+    CHECK(burn_through_km(1000.0f, 1) > 1.8f * r1, "the anti-jam margin is a parameter: 40 dB burns through at %.1f km", burn_through_km(1000.0f, 1));
+    e.rf.eccm_db = 0.0f; e.rf.jam_erp_w[0] = 0.0f;
+    e.rf.jam_erp_w[1] = 1000.0f; place(0, 0, 0, 9000.0f, 0); place(1, 40000.0f, 0, 9000.0f, 180.0f);
     const float main_jn = viper_rf_jam_to_noise(&e, 0, e.jets[0].rb.pos, e.jets[1].rb.pos);
     const float side_jn = viper_rf_jam_to_noise(&e, 0, e.jets[0].rb.pos, v3(0, 40000.0f, -9000.0f));
     CHECK(fabsf(10.0f * log10f(main_jn / side_jn) - 30.0f) < 0.1f, "jammer to noise at 40 km: %.1f dB in the beam, %.1f dB in the sidelobes",
@@ -218,6 +231,30 @@ static float coast_seconds(void) {                    /* how long the missile ke
     return -1.0f;
 }
 
+/* one missile launched at a still jet `range` metres away at 5000 m, the site tracking throughout: s to the fuze or -1 */
+static float engage(int bits, float range) {
+    sam_world(); e.sam_doctrine = (uint8_t)bits; e.sams[1].alive = 0;
+    place(0, range, 0, 5000.0f, 180.0f); e.jets[0].rb.vel = v3(0, 0, 0); e.jets[0].health = 1.0f;
+    MissileState* m = &e.missiles[0];
+    m->type = MSL_SAM; m->active = 1; m->team = 1; m->owner = -1; m->target = 0; m->pos = v3(0, 0, -10.0f); m->vel = v3(0, 0, -150.0f);
+    m->performance_mult = m->life_mult = m->pk_mult = 1.0f; m->mem = e.jets[0].rb.pos;
+    viper_sam_launch_setup(&e, m);
+    for (int k = 0; k < 12000 && m->active; k++) {
+        viper_weapons_step(&e, VIPER_PHYS_DT);
+        if (e.jets[0].health < 1.0f) return k * VIPER_PHYS_DT;
+    }
+    return -1.0f;
+}
+
+/* missiles a site fires in 10 s at a still jet `range` metres away */
+static int launches(int bits, float range) {
+    sam_world(); e.sam_doctrine = (uint8_t)bits; e.sams[1].alive = 0;
+    battery(0, 0, 0, SAM_SEARCH, -1);
+    place(0, range, 0, 5000.0f, 180.0f); e.jets[0].rb.vel = v3(0, 0, 0);
+    for (int k = 0; k < 100; k++) viper_defenses_step(&e, VIPER_AI_DT);
+    return 6 - e.sams[0].missiles;
+}
+
 static void test_defences(void) {
     printf("[coast and reacquire]\n");
     sam_world(); up_missile(0);
@@ -260,6 +297,25 @@ static void test_defences(void) {
     CHECK(e.sams[0].state == SAM_TRACK, "closing to 30 km: fire control takes the cued jet at once");
     for (int k = 0; k < 60; k++) viper_defenses_step(&e, VIPER_AI_DT);
     CHECK(e.sams[0].missiles < 6, "and launches (%d missiles left)", e.sams[0].missiles);
+
+    printf("[a site against a jamming jet]\n");
+    sam_world(); e.rf.flags = VIPER_RF_JAMMING; e.rf.jam_erp_w[0] = 1000.0f;
+    battery(0, 0, 0, SAM_SEARCH, -1); e.sams[1].alive = 0;
+    place(0, 30000.0f, 0, 3000.0f, 180.0f);
+    for (int k = 0; k < 80; k++) viper_defenses_step(&e, VIPER_AI_DT);
+    CHECK(e.sams[0].state == SAM_SEARCH && e.sams[0].missiles == 6, "30 km, 1 kW: no fire-control track, no launch");
+    place(0, 11000.0f, 0, 3000.0f, 180.0f);
+    for (int k = 0; k < 80; k++) viper_defenses_step(&e, VIPER_AI_DT);
+    CHECK(e.sams[0].missiles < 6, "11 km, 1 kW: burnt through, launches (%d missiles left)", e.sams[0].missiles);
+
+    printf("[longer-reach interceptor]\n");
+    float t0 = engage(0, 36000.0f), t8 = engage(VIPER_SAM_REACH, 36000.0f);
+    CHECK(t0 < 0.0f && t8 > 0.0f, "still jet at 36 km and 5000 m: the original misses, the longer-reach one reaches the fuze after %.0f s", t8);
+    CHECK(launches(0, 38000.0f) == 0 && launches(VIPER_SAM_REACH, 38000.0f) > 0, "launches at 38 km only with the longer reach");
+    CHECK(launches(VIPER_SAM_REACH | VIPER_SAM_DISCIPLINE, 38000.0f) > 0 && launches(VIPER_SAM_DISCIPLINE, 30000.0f) == 0,
+          "the launch gate follows the missile: still jet, discipline allows 38 km with it and refuses 30 km without");
+    CHECK(viper_sam_launch_range(&e) == 35000.0f && (e.sam_doctrine = VIPER_SAM_REACH, viper_sam_launch_range(&e) == 40000.0f),
+          "site range the pilots are told: 35 km, 40 km with the longer reach");
 }
 
 int main(void) {

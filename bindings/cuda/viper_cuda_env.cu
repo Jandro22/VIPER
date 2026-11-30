@@ -111,9 +111,9 @@ __global__ void k_rf(ViperEnv* envs, int n, ViperRF rf) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) envs[i].rf = rf;
 }
-VEXPORT int viper_cuda_env_set_rf(void* envs, int n, unsigned flags, const float* p, void* stream) {   // p: the 8 values
+VEXPORT int viper_cuda_env_set_rf(void* envs, int n, unsigned flags, const float* p, void* stream) {   // p: the 9 values
     ViperRF r; r.flags = flags; r.notch_ms = p[0]; r.clutter_db = p[1]; r.jam_erp_w[0] = p[2]; r.jam_erp_w[1] = p[3];
-    r.sidelobe_db = p[4]; r.cloud_base_m = p[5]; r.cloud_top_m = p[6]; r.cloud_beta = p[7];
+    r.sidelobe_db = p[4]; r.cloud_base_m = p[5]; r.cloud_top_m = p[6]; r.cloud_beta = p[7]; r.eccm_db = p[8];
     k_rf<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, r); return (int)cudaGetLastError();
 }
 __global__ void k_sep(ViperEnv* envs, int n, float lo, float hi) {

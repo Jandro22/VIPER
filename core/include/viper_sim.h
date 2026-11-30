@@ -76,6 +76,10 @@ int viper_harm_in_flight(const ViperEnv* e, int team, int s);
 void viper_weapons_step(ViperEnv* e, float dt);      /* missiles, bombs */
 void viper_defenses_step(ViperEnv* e, float dt);      /* SAM state machines, AAA (10 Hz) */
 void viper_jet_damage(ViperEnv* e, int jet, float dmg, int shooter);
+/* ground-to-air missile: the sites' longest launch range (also what the fire control tells the pilots), times a site's
+ * own range multiplier; and the motor / seeker figures of a missile just launched */
+static inline float viper_sam_launch_range(const ViperEnv* e) { return (e->sam_doctrine & VIPER_SAM_REACH) ? 40000.0f : 35000.0f; }
+void viper_sam_launch_setup(const ViperEnv* e, MissileState* m);
 
 /* scenarios */
 void viper_scenario_generate(ViperEnv* e);

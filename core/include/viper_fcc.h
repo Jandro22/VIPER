@@ -10,7 +10,6 @@
 #define FCC_ARM_TIMEOUT  20.0f     /* s a bomb stays armed */
 #define FCC_RIPPLE_M     50.0f     /* ground spacing of a bomb ripple */
 #define FCC_CROSS_TOL    20.0f     /* cross-track miss that still releases the first bomb */
-#define FCC_SAM_RANGE    35000.0f  /* nominal SAM lethal radius */
 #define FCC_HARM_RANGE   60000.0f
 #define FCC_BOMB_RANGE   15000.0f
 #define FCC_IR_RANGE     12000.0f

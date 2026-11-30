@@ -92,7 +92,9 @@ notched target.
 Adamy, *EW 101* and *EW 102*; Schleher, *Electronic Warfare in the Information Age*. A jammer's power adds to the victim
 receiver's noise, one way:
 
-`J/N (dB) = 10 log10(ERP / B_j) + G_r + 20 log10(lambda / (4 pi R)) - L_terrain - 10 log10(N0)`
+`J/N (dB) = 10 log10(ERP / B_j) + G_r + 20 log10(lambda / (4 pi R)) - L_terrain - 10 log10(N0) - M_eccm`
+
+Both jamming and thermal noise are taken as spectral densities, so the receiver bandwidth cancels: it does not appear.
 
 | Number | Default | Assumed range |
 |---|---|---|
@@ -101,11 +103,24 @@ receiver's noise, one way:
 | Noise density `N0` | -199 dBW/Hz (kT0 with a 5 dB noise figure) | fixed |
 | Victim main-lobe gain `G_r` | 34 dBi, beam half-width 1.5 degrees | fixed |
 | Sidelobes (`sidelobe_db`) | 30 dB below the main lobe | 25 to 35 |
+| Anti-jamming margin `M_eccm` (`eccm_db`) | 20 dB | 10 to 30 |
+
+**`M_eccm` is a calibration, not a derivation.** It stands for what a radar gains against noise jamming that this model
+does not resolve (frequency agility that forces the jammer to spread its power, longer dwell on a jammed bearing). The
+default was chosen so that a site's fire-control radar burns through a 1 kW self-protection jammer between 12 and 22 km.
+Without it (`J/N` of 28.5 dB at 40 km against these short-ranged radars) that distance is under 2 km, and sites never
+launch.
 
 The antenna has two zones: main lobe if the jammer is within 1.5 degrees of the line to the target, sidelobes
-otherwise. A self-protection jammer's burn-through range falls as `1 / sqrt(ERP)`; with the defaults and 1 kW, a nose-on
-fighter that is detected at 59 km clean is detected at 3.3 km. That figure follows from the assumptions above. Jammers
-cover X band only, affect only the other side, and every living jet of a jamming side jams.
+otherwise. A self-protection jammer's burn-through range falls as about `1 / sqrt(ERP)`. With the defaults and a nose-on
+fighter:
+
+| Radar | Clean | 1 kW | 4 kW | 16 kW |
+|---|---|---|---|---|
+| Ground fire control (target at 500 m) | 41.9 km | 16.3 km | 8.3 km | 4.2 km |
+| Fighter (both at 9000 m) | 59.2 km | 31.5 km | not tabulated | not tabulated |
+
+Jammers cover X band only, affect only the other side, and every living jet of a jamming side jams.
 
 **Warning receivers** hear a transmitter one way (`1 / R^2`), out to twice the transmitter's range against a jet (the
 assumed factor; 1.5 to 3). A fighter must be inside the emitter's scan. A jamming jet gives away its bearing even with
@@ -136,6 +151,15 @@ a model of any real system.
 | 1 | No scheduled emission blink while a missile of the site is flying; launch only inside the kinematic envelope |
 | 2 | Coast: with neither command track nor seeker, the missile steers at the predicted target (last position plus velocity) for up to `coast_s` (default 8 s; assumed 6 to 12) and resumes if either returns |
 | 4 | Handoff: another site tracking the same jet, with line of sight to the missile, can send the commands |
+| 8 | Longer-reach interceptor: a generic medium-range missile in place of the original one; sites launch to 40 km instead of 35, and the pilots' site-range cues follow |
+
+| Interceptor | Boost and sustain | Flight time | Peak Mach | Longest launch reaching a still / closing / opening jet at 5 km |
+|---|---|---|---|---|
+| Original | 90 m/s^2 for 3 s, then 60 to 12 s | 45 s | 2.3 | 26 / 37 / 15 km |
+| Longer reach | 130 m/s^2 for 5 s, then 65 to 12 s | 65 s | 3.0 | 46 / 62 / 30 km |
+
+Both are this simulator's own point-mass figures, measured with the site tracking throughout (closing and opening at
+250 m/s); neither describes a real missile. The pilots' scripted tactics were not changed for the longer reach.
 
 ## Not modelled
 

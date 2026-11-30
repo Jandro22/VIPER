@@ -104,6 +104,7 @@ float viper_rf_jam_to_noise(const ViperEnv* e, int team, Vec3 radar, Vec3 target
     const float bl = v3len(beam);
     if (bl < 1.0f) return 0.0f;
     const float side = e->rf.sidelobe_db > 0.0f ? e->rf.sidelobe_db : VIPER_RF_SIDELOBE_DB;
+    const float eccm = e->rf.eccm_db > 0.0f ? e->rf.eccm_db : VIPER_RF_ECCM_DB;
     float sum = 0.0f;
     for (int k = 0; k < e->n_jets; k++) {
         const JetState* j = &e->jets[k];
@@ -117,7 +118,7 @@ float viper_rf_jam_to_noise(const ViperEnv* e, int team, Vec3 radar, Vec3 target
         if (loss >= VIPER_RF_BLOCKED_DB) continue;
         const float gain = VIPER_RF_GAIN_DBI - (v3dot(beam, d) >= cosf(VIPER_RF_BEAM_HALF) * bl * r ? 0.0f : side);
         const float db = 10.0f * log10f(erp / VIPER_RF_JAM_BW_HZ) + gain + 20.0f * log10f(VIPER_RF_LAMBDA_X / (RF_4PI * r))
-                         - loss - VIPER_RF_NOISE_DBW_HZ;
+                         - loss - VIPER_RF_NOISE_DBW_HZ - eccm;
         sum += powf(10.0f, 0.1f * db);
     }
     return sum;

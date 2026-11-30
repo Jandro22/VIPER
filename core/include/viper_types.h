@@ -335,6 +335,7 @@ typedef struct {
     float sidelobe_db;                 /* victim antenna sidelobes, dB below the main lobe (30) */
     float cloud_base_m, cloud_top_m;   /* cloud deck, m above sea level (6000, 7800) */
     float cloud_beta;                  /* optical extinction inside the deck, 1/m (0.01) */
+    float eccm_db;                     /* radars' margin against noise jamming, dB off the jammer-to-noise ratio (20) */
 } ViperRF;
 
 /* Kill-chain events of one episode: when each step of find -> launch -> outcome happened. */
@@ -466,5 +467,6 @@ typedef struct ViperEnv {
                                     aspect / closure envelope */
 #define VIPER_SAM_COAST      2u  /* a missile that loses both tracks coasts toward the predicted point and can reacquire */
 #define VIPER_SAM_HANDOFF    4u  /* another battery tracking the same jet can take over command guidance */
+#define VIPER_SAM_REACH      8u  /* a longer-reach interceptor: launches to 40 km, about 70 s of flight */
 
 #endif /* VIPER_TYPES_H */

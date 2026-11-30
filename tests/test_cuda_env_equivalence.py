@@ -110,7 +110,8 @@ def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0):
 cases = [(s, False, 0, 0) for s in ("traffic", "bvr", "wvr", "sead", "cas")] + [(s, True, 0, 0) for s in ("bvr", "sead", "cas")]
 cases.append(("sead", False, 1, 0))                    # SAM discipline
 cases.append(("sead", False, 7, 0))                    # discipline + coast + handoff
-cases += [(s, True, 7, 15) for s in ("bvr", "sead", "cas")] + [("wvr", False, 0, 15)]      # optional sensor physics
+cases.append(("sead", False, 15, 0))                   # ... with the longer-reach interceptor
+cases += [(s, True, 15, 15) for s in ("bvr", "sead", "cas")] + [("wvr", False, 0, 15)]     # optional sensor physics
 for scn, island, doctrine, rf in cases:
     ws, wo, wr, mb, nc, fo = run(scn, island=island, doctrine=doctrine, rf=rf)
     frac = nc[1] / max(1, nc[0])

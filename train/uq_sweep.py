@@ -430,9 +430,9 @@ def main():
         p.add_argument("--island", action="store_true", help="over the Isle of Man (exact, curved-Earth terrain line of sight)")
         p.add_argument("--sep-km", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
                        help="BVR / WVR start separation range, km (default: the scenario's own, 8-31 km for BVR)")
-        p.add_argument("--sam-doctrine", type=int, default=0, choices=range(8),
+        p.add_argument("--sam-doctrine", type=int, default=0, choices=range(16),
                        help="ground-defence bits: 1 keep emitting while guiding and launch only inside the kinematic envelope, "
-                            "2 missiles coast and reacquire, 4 another battery can take over guidance")
+                            "2 missiles coast and reacquire, 4 another battery can take over guidance, 8 longer-reach interceptor")
         p.add_argument("--rf", type=int, default=0, choices=range(16),
                        help="sensor physics bits: 1 terrain diffraction, 2 radar equation and clutter notch, 4 jamming, 8 cloud")
         p.add_argument("--jam-w", type=float, nargs=2, default=None, metavar=("BLUE", "RED"),

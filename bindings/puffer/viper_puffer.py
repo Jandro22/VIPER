@@ -154,18 +154,19 @@ class ViperVecEnv:
     def set_sam_doctrine(self, d=1, coast_s=0.0):
         """ground-defence bits (0 the original batteries): 1 no emission blink while guiding a missile and launches only
         inside the kinematic envelope, 2 missiles coast and reacquire for up to coast_s (0 = 8) s, 4 another battery
-        tracking the same jet can take over guidance"""
+        tracking the same jet can take over guidance, 8 a longer-reach interceptor (about 70 s of flight, launches to
+        40 km; the pilots' site-range cues follow it)"""
         vb.set_sam_doctrine(self._h, int(d), float(coast_s))
 
     # optional sensor physics (core/include/viper_rf.h, docs/PHYSICS_SOURCES.md)
     RF_DIFFRACTION, RF_RADAR, RF_JAMMING, RF_CLOUD, RF_ALL = 1, 2, 4, 8, 15
 
     def set_rf(self, flags=15, notch_ms=0.0, clutter_db=0.0, jam_blue_w=0.0, jam_red_w=0.0, sidelobe_db=0.0,
-               cloud_base_m=0.0, cloud_top_m=0.0, cloud_beta=0.0):
-        """flags: RF_* bits (0 the original sensors); jam_*_w: each side's noise-jammer power, W (0 silent); every other
-        zero means the default"""
+               cloud_base_m=0.0, cloud_top_m=0.0, cloud_beta=0.0, eccm_db=0.0):
+        """flags: RF_* bits (0 the original sensors); jam_*_w: each side's noise-jammer power, W (0 silent); eccm_db: the
+        radars' anti-jamming margin; every other zero means the default"""
         vb.set_rf(self._h, int(flags), float(notch_ms), float(clutter_db), float(jam_blue_w), float(jam_red_w),
-                  float(sidelobe_db), float(cloud_base_m), float(cloud_top_m), float(cloud_beta))
+                  float(sidelobe_db), float(cloud_base_m), float(cloud_top_m), float(cloud_beta), float(eccm_db))
 
     def set_terrain_los(self, on=True):
         """exact, curved-Earth terrain line of sight on every terrain from the next reset (the island always has it)"""

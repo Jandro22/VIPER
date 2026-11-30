@@ -353,9 +353,10 @@ static void entity_cues(ViperEnv* e, int i, FccTrack* t) {
     }
     if (t->type == ETYPE_SAM) {
         int s = t->code - ENT_SAM0;
-        t->sam_ratio = vclampf(r / FCC_SAM_RANGE, 0.0f, 2.0f);
-        t->sam_inside = (uint8_t)(r < FCC_SAM_RANGE);
-        float gap = r - FCC_SAM_RANGE;
+        const float lethal = viper_sam_launch_range(e);
+        t->sam_ratio = vclampf(r / lethal, 0.0f, 2.0f);
+        t->sam_inside = (uint8_t)(r < lethal);
+        float gap = r - lethal;
         float tt = (closure * gap > 0.0f) ? fabsf(gap) / fmaxf(fabsf(closure), 10.0f) : 120.0f;
         t->sam_time = vclampf(tt / 120.0f, 0.0f, 1.0f);
         if (s >= 0 && s < VIPER_MAX_SAMS && r < FCC_HARM_RANGE && viper_harm_eligible(e, i, s)) t->pk_harm = t->terrain_masked ? 0.55f : 0.9f;
@@ -530,11 +531,14 @@ void viper_fcc_masks(const ViperEnv* e, int i, int legacy, unsigned char* m) {
 /* ---------------------------------------------------------------- references */
 /* navigation-type references are flown as level turns: while more than VIPER_NAV_LEAD_LIMIT_DEG off, lead the aircraft around horizontally
  * (an exact reversal handed to the turn law would be pulled through the lift plane, i.e. a half loop) */
+#define FCC_LEVEL_ROLL 1.0e-4f   /* rad: well above round-off, far below any real bank */
 static float level_turn(const JetState* j, float want) {
     float trk = ctrack(j), d = cwrap(want - trk);
     float lim = (float)VIPER_NAV_LEAD_LIMIT_DEG * CD2R;
     if (fabsf(d) <= lim) return want;
-    float side = fabsf(d) > 170.0f * CD2R ? (j->roll >= 0.0f ? 1.0f : -1.0f) : (d >= 0.0f ? 1.0f : -1.0f);
+    /* nearly straight back: keep turning the way the jet is banked.  Wings level counts as banked right: the threshold sits
+     * just below zero so that round-off in the roll angle cannot pick the side (it differed between Linux and Windows) */
+    float side = fabsf(d) > 170.0f * CD2R ? (j->roll > -FCC_LEVEL_ROLL ? 1.0f : -1.0f) : (d >= 0.0f ? 1.0f : -1.0f);
     return trk + side * lim;
 }
 

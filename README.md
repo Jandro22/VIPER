@@ -176,29 +176,46 @@ These describe this simulator under these priors. They are not predictions about
 
 Two more bits of `set_sam_doctrine`: **2**, a missile that loses both command track and seeker steers at the predicted target for up to 8 s and resumes if either returns; **4**, another site tracking the same jet can take over its guidance. `1` is doctrine 1 above, and the bits add (`7` is all three).
 
-128 SEAD episodes per row on the same seeds, scripted blue pilot, up to two sites. The last two rows are a diagnostic with interceptor thrust and flight time raised 1.6 times, which is not an option in the simulator:
+128 SEAD episodes per row on the same seeds, scripted blue pilot, up to two sites:
 
-| Setting | SAM missiles | Reached the fuze | Blue jet lost | Win rate |
+| Setting, original interceptor | SAM missiles | Reached the fuze | Blue jet lost | Win rate |
 |---|---|---|---|---|
 | Original | 134 | 2 | 1.6% | 95.3% |
 | Coast | 137 | 1 | 0.8% | 96.1% |
 | Handoff | 133 | 2 | 1.6% | 95.3% |
 | All three bits | 52 | 0 | 0.0% | 96.9% |
-| Original, stronger interceptor | 116 | 15 | 8.6% | 89.8% |
-| Coast, stronger interceptor | 130 | 20 | 10.2% | 88.3% |
 
-- **Coast and handoff do not get missiles to the target.** Coast works as intended (targets dropped because a site switched off fell from 64 to 8), but those missiles then run out of energy or flight time, or hit the ground. The mean closest approach stays about 12 km. Differences of a few missiles between rows are noise.
-- **Reach is the limit.** Missiles are launched at about 27 km on average and cover only about 23 to 25 km in their first 45 s of flight. Only the stronger interceptor makes ground defences show up in the results. SAM kill probability has no visible effect with the original one.
+**Coast and handoff do not get the original missile to its target.** It is launched at about 27 km on average and covers only about 23 to 25 km in its first 45 s. Coast works as intended (targets dropped because a site switched off fell from 64 to 8), but those missiles then run out of energy or flight time, or hit the ground. Differences of a few missiles between rows are noise.
+
+### Longer-reach interceptor (optional)
+
+Bit **8** replaces the interceptor with a generic medium-range one: about 65 s of flight, peak Mach 3, and a still target at 5 km reached out to 46 km (original 26 km; head-on at 250 m/s, 62 against 37 km). Sites launch to 40 km instead of 35, the discipline gate of bit 1 uses this missile's own flight path, and the pilots' site-range cues follow. The figures are in [docs/PHYSICS_SOURCES.md](docs/PHYSICS_SOURCES.md).
+
+128 SEAD episodes per row on seeds not used while building it:
+
+| Sites | Interceptor | SAM missiles | Reached the fuze | Blue jet lost | Win rate |
+|---|---|---|---|---|---|
+| Up to 2 | Original | 149 | 0 | 0.0% | 96.1% |
+| Up to 2 | Longer reach (8) | 186 | 16 | 8.6% | 88.3% |
+| Up to 2 | Longer reach, discipline and coast (11) | 171 | 13 | 9.4% | 87.5% |
+| Up to 4 | Original | 224 | 1 | 0.8% | 92.2% |
+| Up to 4 | Longer reach (8) | 307 | 19 | 10.9% | 82.0% |
+| Up to 4 | Longer reach, discipline and coast (11) | 314 | 17 | 10.9% | 81.2% |
+
+- **Ground defences now show up in the results.** Blue losses go from under 1% to about 10%.
+- **Most missiles still miss** (about 92 to 95%), mostly while still holding their target: they run out of energy or flight time, or fly into the ground.
+- **SAM kill probability is still not resolved.** In `uq_sweep.py screen` (128 seeds, bits 11), raising it from 0.5 to 1.3 times changed the win rate by -0.8 ± 1.5 points. With so few missiles reaching the fuze, it needs far more episodes.
+- **The launch gate is open to change.** It looks 60 s ahead, the missile's full flight. A 35 s limit fired about half as many missiles for a similar number of hits with up to two sites, and fewer hits with up to four. The sample is too small to choose on.
 
 ### Sensor physics (optional)
 
 `env.set_rf(flags)` replaces parts of the sensor model: knife-edge diffraction over terrain, radar-equation detection with aspect-dependent cross-section and a look-down clutter notch, VHF search and X-band fire-control radars at the sites, noise jamming with burn-through, one-way warning receivers, and a cloud deck that blocks infrared and visual sensors. All of it is off by default. The equations, their sources, which numbers are this simulator's own assumptions and what is left out are in [docs/PHYSICS_SOURCES.md](docs/PHYSICS_SOURCES.md).
 
 ```powershell
-python train\uq_sweep.py screen --scenario sead --pilot scripted --seeds 128 --island --rf 15 --jam-w 1000 0 --sam-doctrine 7
+python train\uq_sweep.py screen --scenario sead --pilot scripted --seeds 128 --island --rf 15 --jam-w 1000 0 --sam-doctrine 11
 ```
 
-With the default jammer figures, a 1 kW self-protection jammer on the blue jet stops ground sites from launching at all in this SEAD setup (0 missiles in 128 episodes), so treat the jammer power as the assumption to vary first. `tests/test_rf.c` checks each effect.
+Against a 1 kW self-protection jammer, a site's fire-control radar burns through at about 16 km (42 km without jamming). That comes from an anti-jamming margin of 20 dB that was set to give this distance, so vary it along with the jammer power. Over the island with all the physics on and the longer-reach interceptor, the jammer cuts site launches from 281 to 45 in 128 episodes. `tests/test_rf.c` checks each effect.
 
 ## Showcase
 
@@ -331,7 +348,7 @@ VIPER_CONTINUE=/scratch/$USER/viper/runs/<run folder> scripts/arc/submit.sh l40s
 
 By hand, add `--resume <out>_resume.pt` to the original `train_gpu_ppo.py` command. The resume file holds the policy, critic, optimiser, iteration and decision counters, training time, curricula, replay buffer, league and random generators. It does not hold the simulator, so a resumed run starts new episodes and is not bit-for-bit the same as an uninterrupted one. `--minutes` and `--total-steps` count across all sessions. `tests/test_resume.py` checks this on a CUDA GPU.
 
-The CPU build is tested on Debian and Kali under WSL. The GPU build and the Slurm jobs have not yet been run on Linux.
+The CPU build is tested on Debian and Kali under WSL. The GPU build and the `build_test` job run on ARC's Falcon cluster (L40S and A30); the training and launch-zone jobs have not been run there yet.
 
 ## Driving the game from code
 
