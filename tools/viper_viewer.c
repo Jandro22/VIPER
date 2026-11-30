@@ -56,9 +56,12 @@ static int ui_valid(Font f) {
 
 static int ui_try_face(Font* fonts, const char* path, const unsigned char* bytes, int length) {
     const int sizes[] = {14,18,44};
+    int glyphs[96];                                   /* printable ASCII and the copyright sign of the map credit */
+    for (int c = 0; c < 95; ++c) glyphs[c] = 32 + c;
+    glyphs[95] = 0xA9;
     for (int i = 0; i < 3; ++i) {
-        fonts[i] = path ? LoadFontEx(path,sizes[i],NULL,0)
-            : LoadFontFromMemory(".ttf",bytes,length,sizes[i],NULL,0);
+        fonts[i] = path ? LoadFontEx(path,sizes[i],glyphs,96)
+            : LoadFontFromMemory(".ttf",bytes,length,sizes[i],glyphs,96);
         if (!ui_valid(fonts[i])) {
             for (int k = 0; k < i; ++k) UnloadFont(fonts[k]);
             return 0;

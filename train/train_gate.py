@@ -2,6 +2,10 @@
 
 The experts retain independent recurrent state. Their action logits are mixed
 by the learned gate before the MultiDiscrete policy is sampled.
+
+RETIRED: this is a v1 tool (289 observations, seven action branches). The v1 network and its sampling helpers (ViperNet,
+sample_actions, evaluate_actions) were removed when the v2 interface replaced them (commit 845a668), so only --help works
+here; check out an earlier commit to run it.
 """
 import argparse
 import os
@@ -12,9 +16,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from common import ViperNet, load_config, device, ROOT
+from common import load_config, device, ROOT
 from gpu_env import GpuVecEnv
-from models.entity_attention import sample_actions, evaluate_actions
 from plr import PrioritizedLevelReplay
 from dr_curriculum import DrCurriculum, add_args as add_dr_args
 from telemetry import JsonlLogger, gate_summary, inject_config_defaults
@@ -33,13 +36,12 @@ class GateNet(nn.Module):
         return self.gate(z), self.value(z).squeeze(-1)
 
 
+RETIRED = ("train_gate.py needs the v1 network (ViperNet), which was removed with the v1 interface in commit 845a668. "
+           "Check out an earlier commit to run it.")
+
+
 def load_expert(path, dev):
-    ck = torch.load(path, map_location=dev, weights_only=False)
-    sd = ck["model"] if "model" in ck else ck
-    net = ViperNet.from_state_dict(sd).to(dev)
-    net.load_state_dict(sd); net.eval()
-    for p in net.parameters(): p.requires_grad_(False)
-    return net
+    raise SystemExit(RETIRED)
 
 
 def main():
@@ -67,6 +69,7 @@ def main():
     ap.add_argument("--log-jsonl", default=None, help="append one JSON line per log interval (gate specialist weights / entropy included)")
     inject_config_defaults(ap)
     a = ap.parse_args()
+    raise SystemExit(RETIRED)                      # what follows is the v1 trainer as it was, kept for reference
     cfg = load_config(a.config); dev = device()
     for n in ("traffic", "bvr", "wvr", "sead", "cas"):
         if getattr(a, n) is None: setattr(a, n, cfg.get(f"specialist_{n}"))

@@ -1308,6 +1308,23 @@ static void rank_badge(int x, int y, int mode, int selected) {
     DrawText(TextFormat("STREAK %d", r->streak), x + 36, y + 15, 11, ink);
 }
 
+/* OpenStreetMap's licence asks for a visible credit where its map is shown, and the other island datasets ask for theirs.
+ * Drawn in the bottom-right corner of the main menu (the first screen, with the island behind it) and of the pause menu;
+ * the full terms are in CREDITS.txt. */
+static void map_credit(void) {
+    if (!world_is_island()) return;
+    static const char* lines[] = {
+        "Map data \xC2\xA9 OpenStreetMap contributors, Overture Maps (ODbL)  /  openstreetmap.org/copyright",
+        "Land cover \xC2\xA9 ESA WorldCover (CC BY 4.0)  /  Terrain \xC2\xA9 Copernicus DEM, DLR and Airbus" };
+    int W = GetScreenWidth(), H = GetScreenHeight(), size = 11, wide = 0, face = g_display_face;
+    g_display_face = 0;                                  /* the plainer face: the menu's display face is thin at this size */
+    for (int k = 0; k < 2; ++k) { int w = MeasureText(lines[k], size); if (w > wide) wide = w; }
+    DrawRectangle(W - wide - 24, H - 42, wide + 16, 34, (Color){ 4, 8, 14, 170 });    /* readable over bright sky */
+    for (int k = 0; k < 2; ++k)
+        DrawText(lines[k], W - 16 - MeasureText(lines[k], size), H - 38 + 15 * k, size, (Color){ 214, 224, 232, 225 });
+    g_display_face = face;
+}
+
 static Rectangle g_launch_rect;
 static void menu_screen(void) {
     int W = GetScreenWidth(), H = GetScreenHeight();
@@ -1343,6 +1360,7 @@ static void menu_screen(void) {
                 break;
             }
         }
+        map_credit();
     } else if (g_menu_page == 1 || g_menu_page == 3) {
         int spectate = g_menu_page == 3;
         int width = W - 2*x;
@@ -1439,6 +1457,7 @@ static void pause_screen(void) {
     if (button((Rectangle){ (float)x, (float)(y + 174), 320, 48 }, "MAIN MENU", NULL, 0)) viewer_reset_match(g_mode, DIFF_ACE, 1, ST_MENU);
     if (button((Rectangle){ (float)x, (float)(y + 232), 320, 48 }, "CONTROLS  [F1]", NULL, 0)) controls_open(CONTROLS_REFERENCE);
     if (button((Rectangle){ (float)x, (float)(y + 290), 320, 48 }, "QUIT", NULL, 0)) g_quit = 1;
+    map_credit();
 }
 
 static void debrief_screen(void) {
