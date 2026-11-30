@@ -14,6 +14,7 @@
 
 __device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * VIPER_TERRAIN_N];
 __device__ float viper_dlz_table_dev[DLZ_SIZE];
+__device__ ViperRealTerrain viper_real_terrain_dev;      // named by gen/viper_terrain.c; flyouts use the flat pool only
 #include "gen/viper_aero.c"
 #include "gen/viper_gear.c"
 #include "gen/viper_flcs.c"

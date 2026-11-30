@@ -9,6 +9,7 @@
 #include <omp.h>
 #endif
 #include "viper_env.h"
+#include "viper_alloc.h"
 #include "viper_dlz_lut.h"
 #ifdef _WIN32
 #define popen _popen
@@ -17,7 +18,7 @@
 
 int main(int argc, char** argv) {
     int cells = argc > 1 ? atoi(argv[1]) : 200, samples = argc > 2 ? atoi(argv[2]) : 128;
-    if (!viper_dlz_load("core/data/dlz_lut.bin") && !viper_dlz_load("../core/data/dlz_lut.bin")) { printf("DLZ drift: table missing (run tools/build_dlz.ps1)  FAIL\n"); return 1; }
+    if (!viper_dlz_load("core/data/dlz_lut.bin") && !viper_dlz_load("../core/data/dlz_lut.bin")) { printf("DLZ drift: table missing (run tools/build_dlz.ps1, Linux: scripts/build_dlz.sh)  FAIL\n"); return 1; }
     const ViperDlzHeader* h = viper_dlz_header();
     char hash[64] = { 0 };
     FILE* p = popen("git hash-object core/src/viper_weapons.c", "r");
@@ -33,7 +34,7 @@ int main(int argc, char** argv) {
 #pragma omp parallel
 #endif
     {
-        ViperEnv* e = (ViperEnv*)calloc(1, sizeof(ViperEnv));
+        ViperEnv* e = (ViperEnv*)viper_calloc64(1, sizeof(ViperEnv));
         int c;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
@@ -53,14 +54,14 @@ int main(int argc, char** argv) {
             float pk = viper_dlz_missile_pk(wpn) * (float)hits / (float)samples;
             diff[c] = fabsf(pk - viper_dlz_table[knot[c]]);
         }
-        free(e);
+        viper_free64(e);
     }
     float mean = 0, mx = 0; int over = 0;
     for (int c = 0; c < cells; c++) { mean += diff[c]; if (diff[c] > mx) mx = diff[c]; over += diff[c] > 0.15f; }
     mean /= cells;
     printf("  cells %d x %d flyouts: mean |dPk| = %.4f (limit 0.05), max = %.4f (limit 0.15), cells over 0.15: %d\n", cells, samples, mean, mx, over);
     int ok = hash_ok && mean <= 0.05f && mx <= 0.15f;
-    if (!hash_ok) printf("  weapons.c hash differs from the table: rebuild with tools/build_dlz.ps1\n");
+    if (!hash_ok) printf("  weapons.c hash differs from the table: rebuild with tools/build_dlz.ps1 (Linux: scripts/build_dlz.sh)\n");
     printf("DLZ drift: %s\n", ok ? "PASS" : "FAIL");
     free(knot); free(diff);
     return ok ? 0 : 1;

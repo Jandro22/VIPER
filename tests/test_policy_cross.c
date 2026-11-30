@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
 #ifdef _OPENMP
     workers = omp_get_max_threads();
 #endif
-    Host* hosts = calloc(workers, sizeof(*hosts));
+    Host* hosts = viper_calloc64((size_t)workers, sizeof(*hosts));
     if (!hosts) return 2;
     viper_env_init(&hosts[0].env, 1, 1, SCEN_BVR, 2);
     int ok = 1;
@@ -20,6 +20,6 @@ int main(int argc, char** argv) {
     ok &= run(hosts, 200, "bvr", "frozen blue / sp red", candidate, base, SCEN_BVR, 2);
     ok &= run(hosts, 200, "wvr", "sp blue / frozen red", base, candidate, SCEN_WVR, 2);
     ok &= run(hosts, 200, "wvr", "frozen blue / sp red", candidate, base, SCEN_WVR, 2);
-    free(hosts); viper_nn_free(base); viper_nn_free(candidate);
+    viper_free64(hosts); viper_nn_free(base); viper_nn_free(candidate);
     return ok ? 0 : 1;
 }

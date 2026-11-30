@@ -219,7 +219,7 @@ Over the island, terrain line of sight is exact:
 
 ## Build from source
 
-You need Windows, Visual Studio or the Build Tools with the C++ x64 tools, and Python 3 on your `PATH` (used to pack the weights and sounds into the executable). The scripts find Visual Studio with `vswhere`; to use a specific install, set `VIPER_VCVARS` to its `vcvars64.bat`.
+To build the game you need Windows, Visual Studio or the Build Tools with the C++ x64 tools, and Python 3 on your `PATH` (used to pack the weights and sounds into the executable). The scripts find Visual Studio with `vswhere`; to use a specific install, set `VIPER_VCVARS` to its `vcvars64.bat`.
 
 A clone has everything the build needs, including the pilot weights in `train/checkpoints/final/`.
 
@@ -243,7 +243,39 @@ C tests:
 
 This writes the test programs to `build\`. CI runs on pushes to `master` and on pull requests: it runs the C tests (the slow flight controller gates in their own job), builds both executables, and checks the C99 pilot against PyTorch.
 
-One test is known to fail and CI leaves it out: `test_dlz_drift` rejects the committed launch-zone table because `viper_weapons.c` has changed since the table was built. Its numerical comparison is within limits (mean difference in kill probability 0.014 against a limit of 0.05, largest 0.093 against 0.15). Rebuilding the table needs a CUDA GPU (`tools\build_dlz.ps1`).
+`test_dlz_drift` fails after any change to `viper_weapons.c` until the launch-zone table is rebuilt on a CUDA GPU (`tools\build_dlz.ps1`, or `scripts/build_dlz.sh` on Linux; under 2 minutes on the development laptop). If the weapon flight changed, the new table also changes the launch probabilities the pilots see.
+
+### Linux and ARC
+
+The simulator, the Python extension and the GPU simulator have Linux build scripts. The viewer is Windows only. You need GCC, CMake, Python 3 with NumPy and setuptools, and the CUDA toolkit for the GPU parts.
+
+```bash
+scripts/build_linux.sh              # libviper and the C tests, the Python extension, the GPU simulator
+scripts/build_linux.sh core test    # CPU only, then the C tests
+scripts/build_dlz.sh                # rebuild the launch-zone table on a GPU and check it
+```
+
+Builds target the CPU they run on (`VIPER_MARCH=native`), so build on the same kind of node that will run the code. Fused multiply-adds are switched off, which keeps the physics matching the Windows build.
+
+`scripts/arc/` holds Slurm jobs for the ARC clusters: queues `l40s` and `a30` on Falcon, `a100` and `h200` on TinkerCliffs. Create the Python environment once per partition, inside an interactive job:
+
+```bash
+interact --partition=l40s_normal_q --nodes=1 --ntasks-per-node=8 --gres=gpu:1 --account=<account>
+scripts/arc/setup_env.sh
+```
+
+Then submit from a login node:
+
+```bash
+export VIPER_ACCOUNT=<account>
+scripts/arc/submit.sh l40s build_test    # build everything and run the checks
+scripts/arc/submit.sh l40s dlz           # a new launch-zone table
+scripts/arc/submit.sh l40s train         # one array task per seed, 0 to 4
+```
+
+Each job snapshots the tracked files at submission, builds them on the node's local disk, and writes logs and checkpoints under `/scratch/$USER/viper/runs/`. Scratch is purged after 90 days, so copy out what you keep. Training cannot resume, so a run has to finish within its time limit. The modules loaded are `Miniforge3` and `CUDA`; set `VIPER_MODULES` if `module spider cuda` shows another name.
+
+The CPU build is tested on Debian and Kali under WSL. The GPU build and the Slurm jobs have not yet been run on Linux.
 
 ## Driving the game from code
 

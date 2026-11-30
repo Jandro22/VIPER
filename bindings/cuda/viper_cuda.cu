@@ -9,6 +9,7 @@
 #include "viper_dynamics.h"
 
 __device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * VIPER_TERRAIN_N];   // referenced by viper_terrain.c; this physics-only library flies flat or caller-supplied terrain
+__device__ ViperRealTerrain viper_real_terrain_dev;      // referenced by viper_terrain.c too; no real terrain in this library
 
 // generated, annotated copies of the physics sources (single translation unit)
 #include "gen/viper_aero.c"

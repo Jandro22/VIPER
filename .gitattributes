@@ -2,5 +2,6 @@
 *.bat text eol=crlf
 # bash rejects CR in scripts that run on Linux
 *.sh text eol=lf
+*.sbatch text eol=lf
 *.bin binary
 *.pt binary

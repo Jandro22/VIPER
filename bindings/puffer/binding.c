@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "viper_env.h"
+#include "viper_alloc.h"
 #include "viper_math.h"
 #include "viper_dlz_lut.h"
 #include "viper_acmi.h"
@@ -184,7 +185,7 @@ static void vec_free(Vec* v) {
     if (!v) return;
     viper_acmi_close(&v->acmi);
     pool_destroy(v->pool);
-    free(v->envs); free(v->blue_pilot); free(v->red_pilot);
+    viper_free64(v->envs); free(v->blue_pilot); free(v->red_pilot);
     if (v->b_obs.obj) PyBuffer_Release(&v->b_obs);
     if (v->b_act.obj) PyBuffer_Release(&v->b_act);
     if (v->b_rew.obj) PyBuffer_Release(&v->b_rew);
@@ -229,7 +230,7 @@ static PyObject* py_create(PyObject* self, PyObject* args) {
         if (PyObject_GetBuffer(o[k], bufs[k], PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) { vec_free(v); return 0; }
         if (!check_buf(bufs[k], names[k], (Py_ssize_t)bytes[k], 1)) { vec_free(v); return 0; }
     }
-    v->envs = (ViperEnv*)calloc((size_t)n_envs, sizeof(ViperEnv));
+    v->envs = (ViperEnv*)viper_calloc64((size_t)n_envs, sizeof(ViperEnv));
     if (!v->envs) { vec_free(v); return PyErr_NoMemory(); }
     for (int i = 0; i < n_envs; i++) {
         ViperEnv* e = &v->envs[i];

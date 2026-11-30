@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "viper_env.h"
+#include "viper_alloc.h"
 #include "viper_math.h"
 #include "viper_sim.h"
 #include "viper_fcc.h"
@@ -81,11 +82,11 @@ int main(int argc, char** argv) {
     for (int sc = SCEN_BVR; sc <= SCEN_WVR; sc++) {
         #pragma omp parallel
         {
-            ViperEnv* e = (ViperEnv*)malloc(sizeof(ViperEnv));
+            ViperEnv* e = (ViperEnv*)viper_calloc64(1, sizeof(ViperEnv));
             int k;
             #pragma omp for schedule(dynamic, 1)
             for (k = 0; k < n; k++) run(e, sc, k, seed0, &res[k]);
-            free(e);
+            viper_free64(e);
         }
         Res t; memset(&t, 0, sizeof(t));
         for (int k = 0; k < n; k++) {

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <math.h>
 #include "viper_env.h"
+#include "viper_alloc.h"
 #include "viper_sim.h"
 #include "viper_dlz_lut.h"
 #ifdef _WIN32
@@ -41,7 +42,7 @@ static void* worker(void* p)
 {
     Work* w = (Work*)p;
     int na = w->n_agents;
-    ViperEnv* envs = (ViperEnv*)calloc((size_t)w->n_envs, sizeof(ViperEnv));
+    ViperEnv* envs = (ViperEnv*)viper_calloc64((size_t)w->n_envs, sizeof(ViperEnv));
     float* obs = (float*)calloc((size_t)w->n_envs * na * VIPER_OBS_DIM, sizeof(float));
     int32_t* act = (int32_t*)calloc((size_t)w->n_envs * na * VIPER_ACT_BRANCHES, sizeof(int32_t));
     float* rew = (float*)calloc((size_t)w->n_envs * na, sizeof(float));
@@ -84,7 +85,7 @@ static void* worker(void* p)
     }
     for (int i = 0; i < w->n_envs; i++) w->episodes += envs[i].log.n_episodes;
     w->secs = now_s() - t0;
-    free(envs); free(obs); free(act); free(rew); free(term); free(trunc);
+    viper_free64(envs); free(obs); free(act); free(rew); free(term); free(trunc);
 #ifdef _WIN32
     return 0;
 #else

@@ -10,7 +10,9 @@ if sys.platform == "win32":
     cargs = ["/O2", "/GL", "/arch:AVX2", "/fp:precise", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS"]   # /GL: cross-module inlining
     largs = ["/LTCG"]
 else:
-    cargs = ["-O3", "-march=native", "-funroll-loops", "-fno-math-errno", "-std=c11"]
+    # VIPER_MARCH: target CPU (default: this machine's).  -ffp-contract=off keeps the physics matching the MSVC and GPU builds.
+    cargs = ["-O3", "-march=" + os.environ.get("VIPER_MARCH", "native"), "-ffp-contract=off", "-funroll-loops", "-fno-math-errno",
+             "-std=c11"]
     largs = ["-lm", "-lpthread"]
 
 setup(

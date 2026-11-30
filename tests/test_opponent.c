@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "viper_env.h"
+#include "viper_alloc.h"
 #include "viper_live.h"
 #include "viper_dlz_lut.h"
 #ifdef _OPENMP
@@ -90,7 +91,7 @@ int main(int argc, char** argv) {
 #ifdef _OPENMP
     workers = omp_get_max_threads();
 #endif
-    Host* hosts = calloc((size_t)workers, sizeof(*hosts));
+    Host* hosts = viper_calloc64((size_t)workers, sizeof(*hosts));
     if (!hosts) {
         viper_nn_free(nn);
         return 2;
@@ -111,7 +112,7 @@ int main(int argc, char** argv) {
             ok &= run(hosts, (int)count, name[s], "brain vs brain", nn, nn, scen[s], level[s]);
         }
     }
-    free(hosts);
+    viper_free64(hosts);
     viper_nn_free(nn);
     return ok ? 0 : 1;
 }

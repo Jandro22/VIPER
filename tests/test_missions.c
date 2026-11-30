@@ -11,6 +11,7 @@
 #include <omp.h>
 #endif
 #include "viper_env.h"
+#include "viper_alloc.h"
 #include "viper_math.h"
 #include "viper_sim.h"
 #include "viper_fpec.h"
@@ -142,13 +143,13 @@ int main(int argc, char** argv) {
 #pragma omp parallel
 #endif
             {
-                ViperEnv* e = (ViperEnv*)malloc(sizeof(ViperEnv));
+                ViperEnv* e = (ViperEnv*)viper_calloc64(1, sizeof(ViperEnv));
                 int k;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
                 for (k = 0; k < n; k++) run_episode(e, sc, drs[d], seed0 + (uint32_t)k * 7919u, &o, &res[k]);
-                free(e);
+                viper_free64(e);
             }
             int ok = 0, terr = 0, shot = 0, other = 0, alive = 0, to = 0, ccn = 0;
             double g = 0, sh = 0, wa = 0, du = 0, mi = 0, md = 0, st = 0, cc = 0;

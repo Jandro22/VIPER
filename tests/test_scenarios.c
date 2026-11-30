@@ -9,6 +9,7 @@
 #include <omp.h>
 #endif
 #include "viper_env.h"
+#include "viper_alloc.h"
 #include "viper_sim.h"
 #include "viper_dlz_lut.h"
 #include "viper_vmap.h"
@@ -73,13 +74,13 @@ int main(int argc, char** argv) {
 #pragma omp parallel
 #endif
         {
-            ViperEnv* e = (ViperEnv*)malloc(sizeof(ViperEnv));
+            ViperEnv* e = (ViperEnv*)viper_calloc64(1, sizeof(ViperEnv));
             int k;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
             for (k = n - 1; k >= 0; k--) { int s = 0; a[n + k] = episode(e, sc, (k & 1) ? 1.0f : 0.0f, 4242u + 977u * k, &s); }
-            free(e);
+            viper_free64(e);
         }
         for (int k = 0; k < n; k++) bad += a[k] != a[n + k];
         printf("%-12s%s episodes=%d success=%d  traces identical (serial vs threaded replay): %d/%d  %s\n", NAMES[sc], pass ? " (island)" : "", n, wins, n - bad, n, bad ? "FAIL" : "ok");

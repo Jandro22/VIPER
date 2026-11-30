@@ -32,10 +32,11 @@ jobs:
       - name: Run C tests
         shell: pwsh
         run: |
-          # test_fpec has its own job below. test_dlz_drift is left out: it fails until core/data/dlz_lut.bin is
-          # rebuilt on a CUDA machine (tools/build_dlz.ps1) from the current viper_weapons.c.
+          # test_fpec has its own job below. test_dlz_drift fails after any change to viper_weapons.c until
+          # core/data/dlz_lut.bin is rebuilt on a CUDA machine (tools/build_dlz.ps1 or scripts/build_dlz.sh).
           $tests = "test_physics_sanity", "test_weapons", "test_mouseaim", "test_acas", "test_campaign", "test_scenarios",
-                   "test_live_harness", "test_fcc", "test_l0_golden", "test_express", "test_missions", "test_a2a_smoke", "test_terrain_los"
+                   "test_live_harness", "test_fcc", "test_l0_golden", "test_express", "test_missions", "test_a2a_smoke", "test_terrain_los",
+                   "test_dlz_drift"
           $failed = @()
           foreach ($t in $tests) {
             Write-Host "::group::$t"

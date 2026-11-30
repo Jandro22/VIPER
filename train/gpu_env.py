@@ -50,6 +50,13 @@ def _lib():
     return _dll
 
 
+def aligned_envs(n, size):
+    """a zeroed [n, size] byte array starting on a 64-byte boundary, for host-side ViperEnv structs (see viper_alloc.h)"""
+    raw = np.zeros(n * size + 64, dtype=np.uint8)
+    at = -raw.ctypes.data % 64
+    return raw[at:at + n * size].reshape(n, size)
+
+
 class GpuVecEnv:
     def __init__(self, num_envs=4096, scenario="traffic", curriculum=0, seed=1, obs_mode="v2", hz=5, frame=1, mixed_frac=0.0, mix=None):
         """mixed_frac > 0: that share of the envs runs the mixed-threat arena instead of `scenario`.
@@ -61,7 +68,7 @@ class GpuVecEnv:
         self.obs_mode = obs_mode
         self.obs_dim = LEGACY_OBS_DIM if obs_mode == "legacy" else OBS_DIM
         sz = d.viper_cuda_env_sizeof()
-        host = np.zeros((num_envs, sz), dtype=np.uint8)
+        host = aligned_envs(num_envs, sz)
         n_mix = int(round(mixed_frac * num_envs))
         if mix is None:
             parts = [(scenario, curriculum, num_envs - n_mix)] + ([("mixed", curriculum, n_mix)] if n_mix else [])

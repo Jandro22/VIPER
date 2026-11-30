@@ -17,7 +17,7 @@ import torch
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "bindings", "puffer"))
 sys.path.insert(0, os.path.join(ROOT, "train"))
-from gpu_env import GpuVecEnv, _lib, DBG_DIM  # noqa: E402
+from gpu_env import GpuVecEnv, _lib, aligned_envs, DBG_DIM  # noqa: E402
 from iface import OBS_DIM, MASK_DIM, NB, PRIV_DIM, SCENARIOS  # noqa: E402
 from viper_puffer import ViperVecEnv  # noqa: E402
 
@@ -45,7 +45,7 @@ def run(scn, level=2, seed=11, island=False, doctrine=0):
         cpu.set_dr_scale(1.0, reset=True)
         torch.cuda.synchronize()
     sz = dll.viper_cuda_env_sizeof()
-    host = np.zeros((N, sz), dtype=np.uint8)
+    host = aligned_envs(N, sz)
     dll.viper_cuda_env_init_host(host.ctypes.data, N, seed, SCENARIOS[scn], level)
     hb = dict(obs=np.zeros((N, OBS_DIM), np.float32), mask=np.zeros((N, MASK_DIM), np.uint8), act=np.zeros((N, NB), np.int32),
               rew=np.zeros(N, np.float32), term=np.zeros(N, np.uint8), trunc=np.zeros(N, np.uint8),
