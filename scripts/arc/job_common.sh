@@ -5,6 +5,7 @@ cd "$WORK"
 . scripts/arc/env.sh
 viper_activate "$SLURM_JOB_PARTITION"
 export VIPER_MARCH="${VIPER_MARCH:-native}"
+. "$VIPER_RUN/train.env"                                     # the run's training config and options, fixed at submission
 if [ -f "$VIPER_RUN/dlz_input.bin" ]; then                   # submitted with VIPER_DLZ=<table>
     cp "$VIPER_RUN/dlz_input.bin" core/data/dlz_lut.bin
 fi

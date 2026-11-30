@@ -9,6 +9,8 @@
   legal when student and script share the v2 observation (Ablation 1b onwards);
 * Monte-Carlo critic pre-training (--critic-pretrain-iters, initialisation only), PLR with a regret proxy, DR curriculum,
   mixed-threat arenas (--mixed-frac), PFSP league with scripted archetypes (--league) and exploiter training (--opponent).
+* --resume <out>_resume.pt continues a stopped run (learner, optimiser, counters, curricula, league; see resume.py).  The
+  file is written every --save-every-minutes, on SIGTERM / SIGUSR1, after --session-iters iterations and at the end;
 * amendment 6 (all off by default): --hidden-size / --blocks (larger GRU, residual pre-norm blocks before the heads),
   --sysid-coef (the GRU state predicts the hidden domain-randomisation values), --mission-values (one critic value head per
   --mix block), --dr-per-mission (each block's dr_scale climbs on its own success), --imitate-student-end (the student's share
@@ -34,6 +36,7 @@ from dr_curriculum import DrCurriculum, MissionDrCurriculum, add_args as add_dr_
 from fresh_eval import FreshEval
 from telemetry import JsonlLogger
 from fast import Recorded, no_cache_autocast
+import resume
 
 
 def parse_args(argv=None):
@@ -107,6 +110,9 @@ def parse_args(argv=None):
     ap.add_argument("--min-gain", type=float, default=0.01)
     ap.add_argument("--graphs", type=int, default=1, help="record the per-decision network work as a CUDA graph (fast.py)")
     ap.add_argument("--log-jsonl", default=None)
+    ap.add_argument("--resume", default=None, help="continue the run saved in this <out>_resume.pt (same options)")
+    ap.add_argument("--save-every-minutes", type=float, default=10.0, help="how often the resume file is rewritten (0: only on stop and at the end)")
+    ap.add_argument("--session-iters", type=int, default=0, help="> 0: save and stop after this many iterations of this session")
     add_dr_args(ap)
     pre, _ = ap.parse_known_args(argv)
     if pre.config:
@@ -133,7 +139,17 @@ def main(argv=None):
     mix = [(s, float(w), LEVELS[s]) for s, w in (part.split(":") for part in a.mix.split(","))] if a.mix else None
     if mix and (a.plr or a.mixed_frac > 0 or (a.league and mix[0][0] != "a2a")):
         raise SystemExit("--mix: set plr 0 and mixed_frac 0, and with --league put the a2a block first")
-    env = GpuVecEnv(N, a.scenario, a.level, seed=a.seed * 7 + 3, obs_mode=a.obs_mode, hz=a.hz, frame=a.frame, mixed_frac=a.mixed_frac, mix=mix)
+    saved = None
+    if a.resume:
+        if a.init:
+            raise SystemExit("--resume continues a run, --init starts a new one from a policy: give one of them")
+        saved = resume.load(a.resume, SCHEMA_HASH)
+        for line in resume.check_args(saved["args"], vars(a)):
+            print(f"  --resume: changed since the saved run: {line}", flush=True)
+    stop_request = resume.StopRequest()
+    # a resumed session flies new episode seeds, not the ones the first session started on
+    env_seed = a.seed * 7 + 3 + (saved["it"] * 104729 if saved else 0)
+    env = GpuVecEnv(N, a.scenario, a.level, seed=env_seed, obs_mode=a.obs_mode, hz=a.hz, frame=a.frame, mixed_frac=a.mixed_frac, mix=mix)
     env.configure(frame=a.frame, obs_mode=a.obs_mode, commit=bool(a.commit_head), smooth_tau=a.smooth_tau, reward_tau=a.tau_h)
     if a.noise > 0:
         env.set_noise(wind=3.0 * a.noise, mass=0.05 * a.noise, pos_per_km=8.0 * a.noise, vel=6.0 * a.noise, gimbal_drop=0.05 * a.noise,
@@ -142,6 +158,11 @@ def main(argv=None):
         raise SystemExit("--dr-per-mission needs --mix")
     mdr = MissionDrCurriculum.from_args(a, env.blocks) if mix else None
     drc = None if mdr is not None else DrCurriculum.from_args(a)
+    if saved:
+        if mdr is not None:
+            mdr.load_state_dict(saved["mission_curricula"])
+        if drc is not None:
+            drc.load_state_dict(saved["curriculum"])
     dr = drc.scale if drc is not None else a.dr_scale
     env.set_dr_scale(dr, reset=True)
     env.set_dr_scale_slice(0, int(a.dr0_frac * N), 0.0, reset=True)
@@ -154,7 +175,13 @@ def main(argv=None):
         mission_env[lo:hi] = k
     heads = len(env.blocks) if (mix and a.mission_values) else 1
 
-    if a.init:
+    if saved:
+        net = ViperPolicy.from_config(saved["config"]).to(dev)
+        net.load_state_dict(saved["model"])
+        net.radar_head = saved["radar_head"]
+        critic = Critic(net.own_dim, heads=heads).to(dev)
+        critic.load_state_dict(saved["critic"])
+    elif a.init:
         net, ck = load_policy(a.init, dev)
         if (a.blocks and not net.blocks) or (a.sysid_coef > 0 and not net.sysid):
             if a.hidden_size and a.hidden_size != net.hidden:
@@ -177,7 +204,13 @@ def main(argv=None):
     graph_update = bool(a.graphs) and net.arch == "brain" and N % a.minibatches == 0
     opt = torch.optim.Adam([{"params": net.parameters(), "lr": a.lr}, {"params": critic.parameters(), "lr": a.critic_lr}], eps=1e-5, fused=True,
                            capturable=graph_update)
+    if saved:
+        opt.load_state_dict(saved["optimiser"])
+        for group in opt.param_groups:                              # how this session runs the step, not the saved one
+            group["fused"], group["capturable"] = True, graph_update
     plr = PrioritizedLevelReplay(8192, 0.5, a.seed + 17, 0.1) if a.plr else None
+    if saved and plr is not None:
+        plr.load_state_dict(saved["replay"]); plr.rng.bit_generator.state = saved["replay_rng"]
     seen = env.episode_info()[0][:, 0].copy() if plr is not None else None
     eval_mix = a.eval_scenarios.split(",") if mix and a.eval_scenarios else None
     if mix and a.eval_every > 0 and not eval_mix:
@@ -209,6 +242,10 @@ def main(argv=None):
         env.configure_red(ext, prof)
         h_red_self = net.initial_state(max(1, n_self * 4), dev); h_red_hist = opp.initial_state(max(1, n_hist * 4), dev)
         archive, arch_wins, arch_games, cur_opp = [], [], [], -1
+        if saved:
+            lg = saved["league"]
+            opp.load_state_dict(lg["opponent"])
+            archive, arch_wins, arch_games, cur_opp = list(lg["archive"]), list(lg["wins"]), list(lg["games"]), lg["current"]
 
     # ---- buffers ---------------------------------------------------------------------------------------------------------
     D = env.obs_dim
@@ -393,6 +430,32 @@ def main(argv=None):
             step()
         net.occupied = None
 
+    resume_path = os.path.splitext(out)[0] + "_resume.pt"
+    if saved:                                                       # counters, schedules and generators as they were
+        steps, it = saved["steps"], saved["it"]
+        t0 = time.time() - saved["elapsed_s"]                       # --minutes and the schedules count training time over all sessions
+        best, succ_hist, plateau, flat = saved["best"], list(saved["succ_hist"]), saved["plateau"], saved["flat"]
+        lr_mult, rl_on = saved["lr_mult"], saved["rl_on"]
+        if rl_on:
+            reinforce.fill_(1.0)
+        resume.set_rng_state(saved["rng"])
+        print(f"resumed {a.resume}: iteration {it}, {steps:,} decisions, {saved['elapsed_s'] / 60:.1f} min of training so far", flush=True)
+        saved = None
+
+    def save_resume():
+        resume.save(resume_path, {
+            "schema": SCHEMA_HASH, "args": vars(a), "config": net.config(), "model": net.state_dict(), "critic": critic.state_dict(),
+            "radar_head": net.radar_head, "optimiser": opt.state_dict(), "it": it, "steps": steps, "elapsed_s": time.time() - t0,
+            "best": best, "succ_hist": succ_hist, "plateau": plateau, "flat": flat, "lr_mult": lr_mult, "rl_on": rl_on,
+            "curriculum": drc.state_dict() if drc is not None else None,
+            "mission_curricula": mdr.state_dict() if mdr is not None else None,
+            "replay": plr.state_dict() if plr is not None else None,
+            "replay_rng": plr.rng.bit_generator.state if plr is not None else None,
+            "league": {"opponent": opp.state_dict(), "archive": archive, "wins": arch_wins, "games": arch_games, "current": cur_opp}
+            if use_red else None,
+            "rng": resume.rng_state()})
+
+    session_start, session_it, last_save, stopped = time.time(), it, time.time(), None
     while (time.time() - t0) / 60.0 < a.minutes and (a.total_steps <= 0 or steps < a.total_steps):
         bc_phase = it < a.bc_iters or bool(a.bc_only)
         value_only = not bc_phase and it < a.bc_iters + a.critic_pretrain_iters
@@ -581,7 +644,19 @@ def main(argv=None):
         if a.patience > 0 and flat >= a.patience:
             print(f"early stop at iteration {it} ({steps / 1e6:.2f}M decisions): {flat} evaluations without a gain of {a.min_gain:.0%}", flush=True)
             break
+        if stop_request.reason or (a.session_iters > 0 and it - session_it >= a.session_iters):
+            stopped = stop_request.reason or f"--session-iters {a.session_iters}"
+            break
+        if a.save_every_minutes > 0 and time.time() - last_save >= 60.0 * a.save_every_minutes:
+            save_resume(); last_save = time.time()
 
+    save_resume()
+    stop_request.restore()
+    if stopped:                                                     # not the end of the run: no _final.pt
+        tel.close()
+        print(f"stopped ({stopped}) at iteration {it}, {steps:,} decisions, after {(time.time() - session_start) / 60:.1f} min this session."
+              f"\nto continue: the same options plus --resume {resume_path}", flush=True)
+        return resume_path
     final = os.path.splitext(out)[0] + "_final.pt"
     save_policy(final, net, critic, schema=SCHEMA_HASH, steps=steps, it=it, args=vars(a))
     if best < 0:

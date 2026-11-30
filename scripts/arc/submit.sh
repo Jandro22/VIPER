@@ -6,12 +6,14 @@
 #   VIPER_ACCOUNT  required: your Slurm account
 #   VIPER_TIME, VIPER_CPUS, VIPER_QOS   job limits (defaults below; the partition's base QoS allows 7 days)
 #   VIPER_SEEDS    train: array of seeds (default 0-4)
+#   VIPER_CONFIG, VIPER_TRAIN_ARGS   train: config and further options, kept with the run
+#   VIPER_CONTINUE train: an earlier run folder to continue (its code snapshot, options and resume files are used)
 #   VIPER_DLZ      launch-zone table to use instead of the committed one
 #   DRY_RUN=1      print the sbatch command without submitting
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$ROOT/scripts/arc/env.sh"
-usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 [ $# -ge 2 ] || usage
 QUEUE="$1"; JOB="$2"; shift 2
 
@@ -35,15 +37,26 @@ esac
 : "${VIPER_ACCOUNT:?set VIPER_ACCOUNT to your Slurm account}"
 [ -z "${VIPER_QOS:-}" ] || FLAGS+=(--qos="$VIPER_QOS")
 
-export VIPER_RUN="$VIPER_SCRATCH/runs/$(date +%Y%m%d-%H%M%S)-$JOB-$PARTITION-$$"
-mkdir -p "$VIPER_RUN/logs"
-# the tracked files as they are now, so later edits don't change a queued job (untracked files are left out)
-( cd "$ROOT" && git ls-files -z | tar --null -T - -czf "$VIPER_RUN/code.tar.gz" )
-{
-    echo "commit $(git -C "$ROOT" rev-parse HEAD)"
-    git -C "$ROOT" status --porcelain
-} > "$VIPER_RUN/commit.txt"
-[ -z "${VIPER_DLZ:-}" ] || cp "$VIPER_DLZ" "$VIPER_RUN/dlz_input.bin"
+if [ -n "${VIPER_CONTINUE:-}" ]; then
+    [ "$JOB" = train ] || { echo "VIPER_CONTINUE applies to train jobs" >&2; exit 2; }
+    [ -f "$VIPER_CONTINUE/code.tar.gz" ] || { echo "not a run folder: $VIPER_CONTINUE" >&2; exit 2; }
+    export VIPER_RUN="$(cd "$VIPER_CONTINUE" && pwd)"
+    if [ -n "${VIPER_CONFIG:-}${VIPER_TRAIN_ARGS:-}${VIPER_DLZ:-}" ]; then
+        echo "a continued run keeps its config, options and table: unset VIPER_CONFIG, VIPER_TRAIN_ARGS and VIPER_DLZ" >&2
+        exit 2
+    fi
+else
+    export VIPER_RUN="$VIPER_SCRATCH/runs/$(date +%Y%m%d-%H%M%S)-$JOB-$PARTITION-$$"
+    mkdir -p "$VIPER_RUN/logs"
+    # the tracked files as they are now, so later edits don't change a queued job (untracked files are left out)
+    ( cd "$ROOT" && git ls-files -z | tar --null -T - -czf "$VIPER_RUN/code.tar.gz" )
+    {
+        echo "commit $(git -C "$ROOT" rev-parse HEAD)"
+        git -C "$ROOT" status --porcelain
+    } > "$VIPER_RUN/commit.txt"
+    [ -z "${VIPER_DLZ:-}" ] || cp "$VIPER_DLZ" "$VIPER_RUN/dlz_input.bin"
+    printf 'export VIPER_CONFIG=%q\nexport VIPER_TRAIN_ARGS=%q\n' "${VIPER_CONFIG:-}" "${VIPER_TRAIN_ARGS:-}" > "$VIPER_RUN/train.env"
+fi
 
 LOG="%x-%j.out"
 [ "$JOB" != train ] || LOG="%x-%A_%a.out"

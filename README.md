@@ -275,7 +275,15 @@ scripts/arc/submit.sh l40s dlz           # a new launch-zone table
 scripts/arc/submit.sh l40s train         # one array task per seed, 0 to 4
 ```
 
-Each job snapshots the tracked files at submission, builds them on the node's local disk, and writes logs and checkpoints under `/scratch/$USER/viper/runs/`. Scratch is purged after 90 days, so copy out what you keep. Training cannot resume, so a run has to finish within its time limit. The modules loaded are `Miniforge3` and `CUDA`; set `VIPER_MODULES` if `module spider cuda` shows another name.
+Each job snapshots the tracked files at submission, builds them on the node's local disk, and writes logs and checkpoints under `/scratch/$USER/viper/runs/`. Scratch is purged after 90 days, so copy out what you keep. The modules loaded are `Miniforge3` and `CUDA`; set `VIPER_MODULES` if `module spider cuda` shows another name.
+
+A training run can span several jobs. Ten minutes before the time limit Slurm warns the job, and the trainer saves and stops. Continue it with the same code and options:
+
+```bash
+VIPER_CONTINUE=/scratch/$USER/viper/runs/<run folder> scripts/arc/submit.sh l40s train
+```
+
+By hand, add `--resume <out>_resume.pt` to the original `train_gpu_ppo.py` command. The resume file holds the policy, critic, optimiser, iteration and decision counters, training time, curricula, replay buffer, league and random generators. It does not hold the simulator, so a resumed run starts new episodes and is not bit-for-bit the same as an uninterrupted one. `--minutes` and `--total-steps` count across all sessions. `tests/test_resume.py` checks this on a CUDA GPU.
 
 The CPU build is tested on Debian and Kali under WSL. The GPU build and the Slurm jobs have not yet been run on Linux.
 

@@ -67,10 +67,14 @@ class DrCurriculum:
         return self.scale
 
     def state_dict(self):
-        return {"scale": self.scale, "last_adv_it": self._last_adv_it, "history": list(self.history)}
+        return {"scale": self.scale, "last_adv_it": self._last_adv_it, "history": list(self.history),
+                "window": [tuple(x) for x in self._buf]}
 
     def load_state_dict(self, st):
         self.scale = float(st["scale"]); self._last_adv_it = int(st["last_adv_it"]); self.history = [tuple(h) for h in st["history"]]
+        self._buf = deque((int(e), int(s)) for e, s in st.get("window", ()))
+        self._eps = sum(e for e, _ in self._buf); self._succ = sum(s for _, s in self._buf)
+        self._prev_cum = None                                       # a new simulator counts from zero again
 
 
 class MissionDrCurriculum:
@@ -92,6 +96,17 @@ class MissionDrCurriculum:
 
     def scales(self):
         return {b[0]: c.scale for b, c in zip(self.blocks, self.cur)}
+
+    def state_dict(self):
+        return {b[0]: c.state_dict() for b, c in zip(self.blocks, self.cur)}
+
+    def load_state_dict(self, st):
+        names = [b[0] for b in self.blocks]
+        if sorted(st) != sorted(names):
+            raise ValueError(f"curriculum state is for the blocks {sorted(st)}, this run has {sorted(names)}")
+        for name, c in zip(names, self.cur):
+            c.load_state_dict(st[name])
+        self._seen = None                                           # episode counts start again in a new simulator
 
     def observe(self, episode_info):
         """episode_info: [N, >=4] array, column 0 = finished episodes, column 3 = whether the latest one was won"""

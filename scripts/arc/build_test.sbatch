@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# build everything on the node and run the checks: C tests, interface pin, C99 pilot parity, CPU / GPU equivalence.
+# build everything on the node and run the checks: C tests, interface pin, C99 pilot parity, CPU / GPU equivalence, training
+# resume.
 # Submit with:  VIPER_ACCOUNT=<account> scripts/arc/submit.sh <queue> build_test
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -15,4 +16,5 @@ python tests/test_iface_pin.py
 python tests/test_nn_c99.py train/checkpoints/final/viper_pilot.pt | tee "$VIPER_RUN/logs/parity.txt"
 grep -q "C99 PARITY: PASS" "$VIPER_RUN/logs/parity.txt"
 python tests/test_cuda_env_equivalence.py 64 100
+python tests/test_resume.py
 echo "BUILD AND TESTS: PASS"
