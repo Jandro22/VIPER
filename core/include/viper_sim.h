@@ -17,6 +17,14 @@ static inline float viper_rndf(ViperEnv* e, float lo, float hi) {
     return lo + (hi - lo) * ((viper_rnd(e) >> 8) * (1.0f / 16777216.0f));
 }
 
+/* kill-chain telemetry: append one event to this episode's log (silently full at VIPER_KC_MAX) */
+static inline void viper_kc_log(ViperEnv* e, int kind, int actor, int subject, int weapon) {
+    if (e->kc_n >= VIPER_KC_MAX) return;
+    ViperKcEvent* k = &e->kc[e->kc_n++];
+    k->t = e->time_s; k->kind = (uint8_t)kind;
+    k->actor = (uint8_t)(actor < 0 ? 255 : actor); k->subject = (uint8_t)(subject < 0 ? 255 : subject); k->weapon = (uint8_t)(weapon < 0 ? 255 : weapon);
+}
+
 /* entity view (jets, SAMs, ground, traffic, missiles) */
 enum { EK_NONE = 0, EK_ALLY_JET = 1, EK_ENEMY_JET = 2, EK_TRAFFIC = 3, EK_MISSILE = 4, EK_SAM = 5,
        EK_HOSTILE_GND = 6, EK_FRIENDLY_GND = 7 };

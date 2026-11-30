@@ -533,6 +533,45 @@ static PyObject* py_set_episodes(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+/* set_uq(handle, params float32[n_envs, 11]): per-env epistemic parameters for uncertainty sweeps, in this order:
+ * jet_pk_mult, sam_pk_mult, radar_range_mult, ir_range_mult, datalink_drop, wind_err, mass_err, pos_per_km, vel_noise,
+ * gimbal_drop, latency.  Multipliers of 0 mean 1; they apply from the next reset (set_episodes restarts the envs). */
+static PyObject* py_set_uq(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b; if (!PyArg_ParseTuple(args, "Oy*", &cap, &b)) return 0;
+    Vec* v = get_vec(cap);
+    if (!v || (size_t)b.len != (size_t)v->n_envs * 11 * sizeof(float)) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "bad uq buffer size"); return 0; }
+    for (int i = 0; i < v->n_envs; i++) {
+        const float* p = (const float*)b.buf + (size_t)i * 11;
+        ViperEnv* e = &v->envs[i];
+        e->uq.jet_pk_mult = p[0]; e->uq.sam_pk_mult = p[1]; e->uq.radar_range_mult = p[2]; e->uq.ir_range_mult = p[3]; e->uq.datalink_drop = p[4];
+        e->noise.wind_err = p[5]; e->noise.mass_err = p[6]; e->noise.pos_per_km = p[7]; e->noise.vel_noise = p[8]; e->noise.gimbal_drop = p[9];
+        e->noise.latency = (uint8_t)(p[10] < 0 ? 0 : p[10] > 2 ? 2 : (int)(p[10] + 0.5f));
+    }
+    PyBuffer_Release(&b);
+    Py_RETURN_NONE;
+}
+
+/* kill_chain(handle, out float32[n_envs, VIPER_KC_MAX, 5], counts int32[n_envs]): the last finished episode's events per env
+ * as (t, kind, actor, subject, weapon) */
+static PyObject* py_kill_chain(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b, c; if (!PyArg_ParseTuple(args, "Ow*w*", &cap, &b, &c)) return 0;
+    Vec* v = get_vec(cap);
+    if (!v || (size_t)b.len != (size_t)v->n_envs * VIPER_KC_MAX * 5 * sizeof(float) || (size_t)c.len != (size_t)v->n_envs * sizeof(int32_t)) {
+        PyBuffer_Release(&b); PyBuffer_Release(&c); PyErr_SetString(PyExc_ValueError, "bad kill-chain buffer size"); return 0;
+    }
+    for (int i = 0; i < v->n_envs; i++) {
+        const ViperEnv* e = &v->envs[i];
+        float* o = (float*)b.buf + (size_t)i * VIPER_KC_MAX * 5;
+        ((int32_t*)c.buf)[i] = e->last_kc_n;
+        for (int k = 0; k < e->last_kc_n; k++) {
+            const ViperKcEvent* ev = &e->last_kc[k];
+            o[5 * k] = ev->t; o[5 * k + 1] = ev->kind; o[5 * k + 2] = ev->actor; o[5 * k + 3] = ev->subject; o[5 * k + 4] = ev->weapon;
+        }
+    }
+    PyBuffer_Release(&b); PyBuffer_Release(&c);
+    Py_RETURN_NONE;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -568,6 +607,8 @@ static PyMethodDef methods[] = {
     { "set_dr_scale", py_set_dr_scale, METH_VARARGS, "set_dr_scale(handle, x, reset=0)" },
     { "terrain_query", py_terrain_query, METH_VARARGS, "terrain_query(slot, x0, y0, scale, q, out)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
+    { "set_uq", py_set_uq, METH_VARARGS, "set_uq(handle, params float32[n_envs, 11])" },
+    { "kill_chain", py_kill_chain, METH_VARARGS, "kill_chain(handle, out float32[n_envs, KC_MAX, 5], counts int32[n_envs])" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }
 };
@@ -588,6 +629,7 @@ PyMODINIT_FUNC PyInit_viper_binding(void) {
     PyModule_AddIntConstant(m, "METRICS", VIPER_METRICS);
     PyModule_AddIntConstant(m, "ACT_BRANCHES", VIPER_ACT_BRANCHES);
     PyModule_AddIntConstant(m, "E_TYPE", E_TYPE);
+    PyModule_AddIntConstant(m, "KC_MAX", VIPER_KC_MAX);
     PyModule_AddObject(m, "SCHEMA_HASH", PyLong_FromUnsignedLong(viper_schema_hash()));
     {
         static const int BINS[VIPER_ACT_BRANCHES] = { VIPER_N_TGT, VIPER_N_WPN, VIPER_N_REF, VIPER_N_DAZ, VIPER_N_DEL, VIPER_N_GFRAC, VIPER_N_SPEED,

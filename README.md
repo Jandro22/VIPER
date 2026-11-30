@@ -68,6 +68,29 @@ Amendment 6 in [`train/prereg.yaml`](train/prereg.yaml) registers a v3 pilot to 
 
 The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wide, optional float16 weights) and still loads every earlier file unchanged. `tests/test_nn_c99.py` checks both formats against PyTorch.
 
+### Uncertainty sweeps
+
+[`train/uq_sweep.py`](train/uq_sweep.py) asks how outcomes change when real-world parameters are uncertain, and which ones matter. It works by varying the simulator's own parameters: missile kill probability (jet-launched and SAM), radar and IR range, datalink loss, track position and velocity error, and sensor latency. All of them are off by default, so normal runs are unchanged. The core also logs each kill chain (detection, launch, hit or miss, kill) with timestamps.
+
+```powershell
+python train\uq_sweep.py screen --scenario sead --seeds 512
+python train\uq_sweep.py sweep --scenario bvr --n 64 --seeds 32 --out build\uq\uq_bvr.json
+python train\uq_sweep.py recover --sweep build\uq\uq_bvr.json --truths 12 --episodes 128
+```
+
+- **`screen`** moves one parameter from its low to its high end on the same seeds and gives each effect with a 95% interval.
+- **`sweep`** runs a Sobol sensitivity analysis. It includes a dummy parameter that changes nothing, so only effects above the noise floor count as drivers.
+- **`recover`** checks whether hidden parameters can be inferred back from observed outcomes (rejection ABC).
+
+First results, with scripted pilots on both sides, flown on the laptop:
+
+- **SEAD:** jet-launched kill probability (the HARMs) drives the win rate, +0.43 ± 0.04 from low to high. SAM kill probability, radar range and sensor noise had no measurable effect on the win rate.
+- **BVR:** only missile kill probability (+0.06 ± 0.03 win, +0.11 ± 0.03 own losses, since both sides' jets fire) and IR range register. The fight is mostly decided by chance at this scale.
+- **Sobol on BVR:** epistemic shares of 0–10% and a noise floor near 1, so it ranks nothing yet. Separating these small effects needs far more episodes than a laptop run.
+- **Recovery:** true parameters fall inside the 90% interval about 90% of the time, but the posteriors are barely narrower than the priors. The outcomes carry little information about these parameters.
+
+These describe this simulator under these priors. They are not predictions about real systems.
+
 ## Showcase
 
 | Spectate with live neural brain graphs | Hologram replay of a 2v2 furball |

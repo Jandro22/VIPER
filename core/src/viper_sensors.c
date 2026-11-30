@@ -49,7 +49,7 @@ int viper_radar_sees(const ViperEnv* e, int jet, Vec3 tp, Vec3 tv, float rcs) {
     Vec3 rel = v3sub(tp, j->rb.pos);
     float r = v3len(rel);
     if (r < 1.0f) return 0;
-    float rmax = RADAR_R0 * sqrtf(sqrtf(rcs));
+    float rmax = RADAR_R0 * sqrtf(sqrtf(rcs)) * VIPER_UQ_M(e->uq.radar_range_mult);
     if (r > rmax) return 0;
     Vec3 b = qrot_inv(j->rb.q, rel);
     if (b.x <= 0.0f) return 0;
@@ -75,24 +75,30 @@ void viper_sensors_update(ViperEnv* e) {
             if (!viper_entity(e, c, j->team, &p, &v, &rcs, &kind)) continue;
             float r = v3len(v3sub(p, j->rb.pos));
             int seen = 0;
+            const float optic = VIPER_UQ_M(e->uq.ir_range_mult);
             switch (kind) {
             case EK_ENEMY_JET: case EK_TRAFFIC: case EK_MISSILE:
                 seen = viper_radar_sees(e, i, p, v, rcs);
-                if (!seen && kind == EK_ENEMY_JET && r < IR_RANGE && viper_los_clear(&e->world, j->rb.pos, p)) seen = 1;
+                if (!seen && kind == EK_ENEMY_JET && r < IR_RANGE * optic && viper_los_clear(&e->world, j->rb.pos, p)) seen = 1;
                 if (kind == EK_MISSILE && e->missiles[c - ENT_MISSILE0].team == j->team) seen = 0;
                 break;
             case EK_HOSTILE_GND: case EK_FRIENDLY_GND:
-                seen = (r < EYE_RANGE && viper_los_clear(&e->world, j->rb.pos, p));
+                seen = (r < EYE_RANGE * optic && viper_los_clear(&e->world, j->rb.pos, p));
                 break;
             default: break;
             }
             if (seen) m |= (1ull << c);
         }
         e->trk_own[i] = m;
+        uint64_t fresh = m & ~e->kc_seen[i] & ((1ull << ENT_MISSILE0) - 1);   /* kill chain: first detection of each aircraft / unit */
+        e->kc_seen[i] |= fresh;
+        for (int c = 0; fresh; c++, fresh >>= 1) if (fresh & 1ull) viper_kc_log(e, KC_DETECT, i, c, -1);
     }
-    /* Link-16 style datalink: teammates' tracks arrive 0.2 s (two 10 Hz frames) late; own tracks are current. */
+    /* Link-16 style datalink: teammates' tracks arrive 0.2 s (two 10 Hz frames) late; own tracks are current.
+       Uncertainty sweeps can drop a jet's whole share for a tick (uq.datalink_drop; no random draw when it is zero). */
     for (int i = 0; i < e->n_jets; i++) {
         if (!e->jets[i].alive) continue;
+        if (e->uq.datalink_drop > 0.0f && viper_rndf(e, 0, 1) < e->uq.datalink_drop) continue;
         e->trk_team[e->jets[i].team & 1] |= e->trk_hist[1][i];
     }
     for (int i = 0; i < VIPER_MAX_JETS; i++) { e->trk_hist[1][i] = e->trk_hist[0][i]; e->trk_hist[0][i] = e->trk_own[i]; }

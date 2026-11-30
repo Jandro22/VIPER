@@ -120,6 +120,22 @@ class ViperVecEnv:
     def scenario_of(self):
         return np.array(vb.scenario_of(self._h))
 
+    # ---- uncertainty sweeps (train/uq_sweep.py) ----
+    UQ_PARAMS = ("jet_pk_mult", "sam_pk_mult", "radar_range_mult", "ir_range_mult", "datalink_drop",
+                 "wind_err", "mass_err", "pos_per_km", "vel_noise", "gimbal_drop", "latency")
+
+    def set_uq(self, params):
+        """params float32 [num_envs, 11] in UQ_PARAMS order (multipliers of 0 = 1); used from the next reset."""
+        vb.set_uq(self._h, np.ascontiguousarray(params, dtype=np.float32))
+
+    def kill_chain(self):
+        """the last finished episode's kill-chain events per env: (events [num_envs, KC_MAX, 5] as t, kind, actor, subject,
+        weapon; counts [num_envs]).  kind: 1 detect, 2 launch, 3 hit, 4 miss, 5 kill."""
+        out = np.zeros((self.num_envs, vb.KC_MAX, 5), dtype=np.float32)
+        n = np.zeros(self.num_envs, dtype=np.int32)
+        vb.kill_chain(self._h, out, n)
+        return out, n
+
     def acmi_start(self, env_idx, path, title="VIPER"):
         vb.acmi_start(self._h, int(env_idx), str(path), title)
 

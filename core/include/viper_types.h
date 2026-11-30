@@ -296,6 +296,29 @@ typedef struct {                       /* sensor / track error model hooks: all 
     uint8_t latency;       /* sensor latency in FCC ticks, 0..2 */
 } FccNoise;
 
+/* Epistemic parameters for uncertainty sweeps (train/uq_sweep.py).  Zero means "the default" (a multiplier of 1, no drop),
+ * so a zero-initialised env behaves exactly as before and the defaults cost no random draws. */
+typedef struct {
+    float jet_pk_mult;       /* kill probability of missiles fired by jets (AIM-9X, AIM-120, HARM), times the DR value */
+    float sam_pk_mult;       /* kill probability of SAM missiles */
+    float radar_range_mult;  /* radar detection range */
+    float ir_range_mult;     /* IR and visual detection range */
+    float datalink_drop;     /* probability per FCC tick that a jet's tracks are not shared with its team */
+} ViperUQ;
+#define VIPER_UQ_M(x) ((x) > 0.0f ? (x) : 1.0f)
+
+/* Kill-chain events of one episode: when each step of find -> launch -> outcome happened. */
+enum { KC_DETECT = 1, KC_LAUNCH = 2, KC_HIT = 3, KC_MISS = 4, KC_KILL = 5 };
+#define VIPER_KC_MAX 96
+#define VIPER_KC_SAM_ACTOR 16       /* actor codes: 0..7 jets, 16 + s SAM battery s, 255 unknown */
+typedef struct {
+    float t;                 /* episode time, s */
+    uint8_t kind;            /* KC_* */
+    uint8_t actor;           /* who detected / fired / killed */
+    uint8_t subject;         /* entity code of the target (jets 0..7, SAMs ENT_SAM0 + s), 255 none */
+    uint8_t weapon;          /* MSL_* type, 255 for detections and kills */
+} ViperKcEvent;
+
 /* ---- environment (allocated statically by the host) ---- */
 struct ViperEnv;
 typedef void (*ViperAiHook)(struct ViperEnv* e, int jet, int32_t* act, void* user);
@@ -391,6 +414,12 @@ typedef struct ViperEnv {
                                                       time, jet, cause bits, alpha deg, beta deg, p, EAS, nz, FPEC Nz command, q,
                                                       health, push */
     float    last_metrics[32];                     /* metrics of the last finished episode (see viper_env_metrics) */
+
+    /* ---- uncertainty sweeps and kill-chain telemetry (appended; all zero = off) ---- */
+    ViperUQ  uq;
+    uint64_t kc_seen[VIPER_MAX_JETS];               /* entity codes each jet has already detected this episode */
+    uint16_t kc_n, last_kc_n;
+    ViperKcEvent kc[VIPER_KC_MAX], last_kc[VIPER_KC_MAX];   /* this episode / the last finished one */
 } ViperEnv;
 
 #endif /* VIPER_TYPES_H */

@@ -53,6 +53,7 @@ void viper_jet_damage(ViperEnv* e, int i, float dmg, int shooter) {
     j->health -= dmg;
     if (j->health <= 0.0f) {
         j->alive = 0; j->crashed = 1; j->crash_reason = CRASH_SHOT;
+        viper_kc_log(e, KC_KILL, shooter >= 0 && shooter < e->n_jets ? shooter : -1, i, -1);
         if (shooter >= 0 && shooter < e->n_jets) {
             if (e->jets[shooter].team != j->team) e->ev[shooter] += 0.5f;
             else e->ev[shooter] -= 1.0f;
@@ -91,9 +92,13 @@ static void spawn_missile(ViperEnv* e, int jet, int type, int target, Vec3 mem) 
     m->mem = mem; m->tv_prev = v3(0, 0, 0);
     m->burn_t = MP[type].burn; m->fov = MP[type].fov;
     m->performance_mult = j->weapon_range_mult; m->life_mult = j->weapon_range_mult;
-    m->pk_mult = j->weapon_pk_mult;
+    m->pk_mult = j->weapon_pk_mult * VIPER_UQ_M(e->uq.jet_pk_mult);
     m->owner = (int8_t)jet; m->target = (int8_t)target; m->type = (uint8_t)type; m->active = 1; m->team = j->team;
+    viper_kc_log(e, KC_LAUNCH, jet, target, type);
 }
+
+/* kill-chain code of the unit that fired a missile: 0..7 a jet, VIPER_KC_SAM_ACTOR + s battery s */
+static int kc_actor(const MissileState* m) { return m->owner >= 0 ? m->owner : VIPER_KC_SAM_ACTOR + (-(int)m->owner - 1); }
 
 static float off_axis(const JetState* j, Vec3 p) {
     Vec3 d = v3sub(p, j->rb.pos); float r = v3len(d);
@@ -187,6 +192,7 @@ int viper_weapon_fire(ViperEnv* e, int jet, int weapon) {
         memset(m, 0, sizeof(*m));
         m->pos = v3add(j->rb.pos, v3(0, 0, 1.0f)); m->vel = j->rb.vel;
         m->owner = (int8_t)jet; m->target = ENT_NONE; m->type = MSL_BOMB; m->active = 1; m->team = j->team;
+        viper_kc_log(e, KC_LAUNCH, jet, -1, MSL_BOMB);
         return 1;
     }
     default: return 0;
@@ -223,6 +229,8 @@ static void detonate_bomb(ViperEnv* e, const MissileState* m) {
 }
 
 void viper_weapons_step(ViperEnv* e, float dt) {
+    uint32_t was = 0, fuzed = 0;                                   /* kill-chain: which rounds were flying, which reached the target */
+    for (int mi = 0; mi < VIPER_MAX_MISSILES; mi++) if (e->missiles[mi].active) was |= 1u << mi;
     for (int mi = 0; mi < VIPER_MAX_MISSILES; mi++) {
         MissileState* m = &e->missiles[mi];
         if (!m->active) continue;
@@ -237,7 +245,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             a = v3sub(a, v3scale(m->vel, dec));
             m->vel = v3add(m->vel, v3scale(a, dt));
             m->pos = v3add(m->pos, v3scale(m->vel, dt));
-            if (-m->pos.z <= viper_ground_height(&e->world, m->pos.x, m->pos.y)) { detonate_bomb(e, m); m->active = 0; }
+            if (-m->pos.z <= viper_ground_height(&e->world, m->pos.x, m->pos.y)) { detonate_bomb(e, m); m->active = 0; fuzed |= 1u << mi; }
             continue;
         }
         const MslParams* P = &MP[m->type];
@@ -357,9 +365,12 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             float u = dd > 1e-6f ? vclampf(-v3dot(r0, d) / dd, 0.0f, 1.0f) : 0.0f;
             Vec3 c = v3add(r0, v3scale(d, u));
             if (v3len(c) < P->fuse) {
+                fuzed |= 1u << mi;
                 if (m->type == MSL_HARM) {
                     int s = m->target - ENT_SAM0;
-                    if (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) { e->sams[s].alive = 0; e->ev[m->owner] += 1.0f; }
+                    if (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) {
+                        e->sams[s].alive = 0; e->ev[m->owner] += 1.0f; viper_kc_log(e, KC_KILL, m->owner, m->target, -1);
+                    }
                 } else if (m->target < ENT_SAM0) {
                     float dmg = (viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) ? 1.0f : 0.4f;
                     viper_jet_damage(e, m->target, dmg, m->type == MSL_SAM ? -1 : m->owner);
@@ -370,11 +381,19 @@ void viper_weapons_step(ViperEnv* e, float dt) {
         if (-m->pos.z <= viper_ground_height(&e->world, m->pos.x, m->pos.y)) {
             if (m->type == MSL_HARM && have && v3len(v3sub(tp, m->pos)) < 80.0f && viper_rndf(e, 0, 1) < vclampf(P->pk * m->pk_mult, 0.05f, 0.98f)) {
                 int s = m->target - ENT_SAM0;
-                if (s >= 0 && s < VIPER_MAX_SAMS && e->sams[s].alive) { e->sams[s].alive = 0; e->ev[m->owner] += 1.0f; }
+                fuzed |= 1u << mi;
+                if (s >= 0 && s < VIPER_MAX_SAMS && e->sams[s].alive) {
+                    e->sams[s].alive = 0; e->ev[m->owner] += 1.0f; viper_kc_log(e, KC_KILL, m->owner, m->target, -1);
+                }
             }
             m->active = 0;
         }
     }
+    for (int mi = 0; mi < VIPER_MAX_MISSILES; mi++)                /* every round that stopped flying this step */
+        if ((was >> mi & 1u) && !e->missiles[mi].active) {
+            const MissileState* m = &e->missiles[mi];
+            viper_kc_log(e, (fuzed >> mi & 1u) ? KC_HIT : KC_MISS, kc_actor(m), m->target, m->type);
+        }
 }
 
 void viper_defenses_step(ViperEnv* e, float dt) {
@@ -401,7 +420,7 @@ void viper_defenses_step(ViperEnv* e, float dt) {
             sm->state = SAM_RADAR_OFF; sm->timer = sm->blink_off; sm->target = -1; sm->dwell = 0.0f;
             continue;
         }
-        int tgt = -1; float br = 45000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f);
+        int tgt = -1; float br = 45000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) * VIPER_UQ_M(e->uq.radar_range_mult);
         for (int k = 0; k < e->n_jets; k++) {
             const JetState* j = &e->jets[k];
             if (!j->alive || j->team == 1 || j->agl < 30.0f) continue;
@@ -421,8 +440,9 @@ void viper_defenses_step(ViperEnv* e, float dt) {
                 m->owner = (int8_t)(-s - 1); /* negative owner identifies the command-guidance battery */
                 m->target = (int8_t)tgt;
                 m->performance_mult = sm->range_mult > 0.0f ? sm->range_mult : 1.0f;
-                m->life_mult = m->performance_mult; m->pk_mult = sm->pk_mult > 0.0f ? sm->pk_mult : 1.0f;
+                m->life_mult = m->performance_mult; m->pk_mult = (sm->pk_mult > 0.0f ? sm->pk_mult : 1.0f) * VIPER_UQ_M(e->uq.sam_pk_mult);
                 m->type = MSL_SAM; m->active = 1; m->team = 1;
+                viper_kc_log(e, KC_LAUNCH, VIPER_KC_SAM_ACTOR + s, tgt, MSL_SAM);
                 sm->missiles--; sm->cool = 6.0f;
             }
         }

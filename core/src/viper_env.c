@@ -599,6 +599,7 @@ void viper_env_reset(ViperEnv* e) {
     e->m_msl_in = e->m_msl_defeated = e->m_bombs = e->m_ccip_n = 0;
     e->m_sam_time = 0.0f; e->m_ccip_err_sum = 0.0f; e->m_min_agl = 1e9f; e->m_first_shot_s = -1.0f;
     e->m_harm_shots = e->m_dep_mask = 0; e->m_nz_hold = 0.0f; e->m_nz_peak = 0.0f;
+    e->kc_n = 0; memset(e->kc_seen, 0, sizeof(e->kc_seen));       /* kill-chain log of the new episode */
     memset(e->m_nz_run, 0, sizeof(e->m_nz_run));
     memset(e->m_dep_info, 0, sizeof(e->m_dep_info)); memset(e->m_ovl_info, 0, sizeof(e->m_ovl_info));
     for (int i = e->n_agents; i < e->n_jets; i++) {          /* exploiter / opponent profiles */
@@ -985,6 +986,7 @@ void viper_env_step(ViperEnv* e) {
         e->last_episode_level = e->episode_level;
         e->last_episode_success = e->episode_success;
         e->last_episode_return = e->log.ep_return;
+        e->last_kc_n = e->kc_n; memcpy(e->last_kc, e->kc, sizeof(ViperKcEvent) * e->kc_n);
         viper_env_reset(e);
         e->log.n_episodes = ne; e->log.n_success = ns; e->log.n_crash = nc;
         e->log.last_crash = lc; e->log.last_mode = lm; e->log.last_x = lx; e->log.last_agl = la;
