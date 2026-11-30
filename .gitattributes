@@ -1,4 +1,6 @@
 # cmd.exe mis-parses labels in batch files with bare LF line endings
 *.bat text eol=crlf
+# bash rejects CR in scripts that run on Linux
+*.sh text eol=lf
 *.bin binary
 *.pt binary
