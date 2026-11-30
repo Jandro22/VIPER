@@ -32,12 +32,16 @@ fails = 0
 dll = _lib()
 
 
-def run(scn, level=2, seed=11, island=False, doctrine=0):
+def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0):
     gpu = GpuVecEnv(N, scn, level, seed=seed)
     cpu = ViperVecEnv(N, 1, SCENARIOS[scn], level, seed=seed, num_threads=8)
     if doctrine:
         gpu.set_sam_doctrine(doctrine)
         cpu.set_sam_doctrine(doctrine)
+        torch.cuda.synchronize()
+    if rf:                          # all the optional sensor physics, both sides' jets jamming
+        gpu.set_rf(rf, jam_blue_w=200.0, jam_red_w=200.0, cloud_base_m=2500.0, cloud_top_m=4500.0)
+        cpu.set_rf(rf, jam_blue_w=200.0, jam_red_w=200.0, cloud_base_m=2500.0, cloud_top_m=4500.0)
         torch.cuda.synchronize()
     if island:                      # both restart every env over the Isle of Man, the same way (viper_env_reset)
         gpu.use_island(True)
@@ -103,15 +107,17 @@ def run(scn, level=2, seed=11, island=False, doctrine=0):
     return worst_s, worst_o, worst_r, mask_bad, n_cmp, first_o
 
 
-cases = [(s, False, 0) for s in ("traffic", "bvr", "wvr", "sead", "cas")] + [(s, True, 0) for s in ("bvr", "sead", "cas")]
-cases.append(("sead", False, 1))                       # SAM doctrine 1
-for scn, island, doctrine in cases:
-    ws, wo, wr, mb, nc, fo = run(scn, island=island, doctrine=doctrine)
+cases = [(s, False, 0, 0) for s in ("traffic", "bvr", "wvr", "sead", "cas")] + [(s, True, 0, 0) for s in ("bvr", "sead", "cas")]
+cases.append(("sead", False, 1, 0))                    # SAM discipline
+cases.append(("sead", False, 7, 0))                    # discipline + coast + handoff
+cases += [(s, True, 7, 15) for s in ("bvr", "sead", "cas")] + [("wvr", False, 0, 15)]      # optional sensor physics
+for scn, island, doctrine, rf in cases:
+    ws, wo, wr, mb, nc, fo = run(scn, island=island, doctrine=doctrine, rf=rf)
     frac = nc[1] / max(1, nc[0])
     ok = frac <= 1e-3 and wo <= 3e-2 and mb == 0
     fails += 0 if ok else 1
-    scn = scn + ("+isle" if island else "") + ("+doc1" if doctrine else "")
-    print(f"[{'PASS' if ok else 'FAIL'}] {scn:8s} same-state: {nc[0] - nc[1]}/{nc[0]} env-decisions within tolerance (outliers {frac:.2e}, limit 1e-3; worst {ws:.2f} x tol) | "
+    scn = scn + ("+isle" if island else "") + (f"+doc{doctrine}" if doctrine else "") + ("+rf" if rf else "")
+    print(f"[{'PASS' if ok else 'FAIL'}] {scn:16s} same-state:{nc[0] - nc[1]}/{nc[0]} env-decisions within tolerance (outliers {frac:.2e}, limit 1e-3; worst {ws:.2f} x tol) | "
           f"free-running vs C core, first {CHECK}: obs diff {wo:.2e} (tol 3e-2), reward diff {wr:.2e}, mask bytes differing {mb}; first obs divergence at decision {fo} of {STEPS}")
 print("CPU/CUDA EQUIVALENCE:", "PASS" if not fails else f"FAIL ({fails})")
 sys.exit(1 if fails else 0)

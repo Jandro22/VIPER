@@ -20,6 +20,7 @@ __device__ ViperRealTerrain viper_real_terrain_dev;                             
 #include "gen/viper_physics.c"
 #include "gen/viper_terrain.c"
 #include "gen/viper_traffic.c"
+#include "gen/viper_rf.c"
 #include "gen/viper_sensors.c"
 #include "gen/viper_weapons.c"
 #include "gen/viper_dlz.c"
@@ -99,12 +100,21 @@ __global__ void k_vmap(ViperEnv* envs, int n, int on, int los, int reset) {
 VEXPORT int viper_cuda_env_set_vmap(void* envs, int n, int on, int los, int reset, void* stream) {
     k_vmap<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, on, los, reset); return (int)cudaGetLastError();
 }
-__global__ void k_sam_doctrine(ViperEnv* envs, int n, int d) {
+__global__ void k_sam_doctrine(ViperEnv* envs, int n, int d, float coast) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) envs[i].sam_doctrine = (uint8_t)d;
+    if (i < n) { envs[i].sam_doctrine = (uint8_t)d; envs[i].sam_coast_s = coast; }
 }
-VEXPORT int viper_cuda_env_set_sam_doctrine(void* envs, int n, int d, void* stream) {
-    k_sam_doctrine<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, d); return (int)cudaGetLastError();
+VEXPORT int viper_cuda_env_set_sam_doctrine(void* envs, int n, int d, float coast, void* stream) {
+    k_sam_doctrine<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, d, coast); return (int)cudaGetLastError();
+}
+__global__ void k_rf(ViperEnv* envs, int n, ViperRF rf) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) envs[i].rf = rf;
+}
+VEXPORT int viper_cuda_env_set_rf(void* envs, int n, unsigned flags, const float* p, void* stream) {   // p: the 8 values
+    ViperRF r; r.flags = flags; r.notch_ms = p[0]; r.clutter_db = p[1]; r.jam_erp_w[0] = p[2]; r.jam_erp_w[1] = p[3];
+    r.sidelobe_db = p[4]; r.cloud_base_m = p[5]; r.cloud_top_m = p[6]; r.cloud_beta = p[7];
+    k_rf<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, r); return (int)cudaGetLastError();
 }
 __global__ void k_sep(ViperEnv* envs, int n, float lo, float hi) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;

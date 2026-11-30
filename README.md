@@ -172,6 +172,34 @@ Hiding the previous choices from the shipped pilot while it flies (128 episodes,
 
 These describe this simulator under these priors. They are not predictions about real systems.
 
+### Coast and handoff (optional)
+
+Two more bits of `set_sam_doctrine`: **2**, a missile that loses both command track and seeker steers at the predicted target for up to 8 s and resumes if either returns; **4**, another site tracking the same jet can take over its guidance. `1` is doctrine 1 above, and the bits add (`7` is all three).
+
+128 SEAD episodes per row on the same seeds, scripted blue pilot, up to two sites. The last two rows are a diagnostic with interceptor thrust and flight time raised 1.6 times, which is not an option in the simulator:
+
+| Setting | SAM missiles | Reached the fuze | Blue jet lost | Win rate |
+|---|---|---|---|---|
+| Original | 134 | 2 | 1.6% | 95.3% |
+| Coast | 137 | 1 | 0.8% | 96.1% |
+| Handoff | 133 | 2 | 1.6% | 95.3% |
+| All three bits | 52 | 0 | 0.0% | 96.9% |
+| Original, stronger interceptor | 116 | 15 | 8.6% | 89.8% |
+| Coast, stronger interceptor | 130 | 20 | 10.2% | 88.3% |
+
+- **Coast and handoff do not get missiles to the target.** Coast works as intended (targets dropped because a site switched off fell from 64 to 8), but those missiles then run out of energy or flight time, or hit the ground. The mean closest approach stays about 12 km. Differences of a few missiles between rows are noise.
+- **Reach is the limit.** Missiles are launched at about 27 km on average and cover only about 23 to 25 km in their first 45 s of flight. Only the stronger interceptor makes ground defences show up in the results. SAM kill probability has no visible effect with the original one.
+
+### Sensor physics (optional)
+
+`env.set_rf(flags)` replaces parts of the sensor model: knife-edge diffraction over terrain, radar-equation detection with aspect-dependent cross-section and a look-down clutter notch, VHF search and X-band fire-control radars at the sites, noise jamming with burn-through, one-way warning receivers, and a cloud deck that blocks infrared and visual sensors. All of it is off by default. The equations, their sources, which numbers are this simulator's own assumptions and what is left out are in [docs/PHYSICS_SOURCES.md](docs/PHYSICS_SOURCES.md).
+
+```powershell
+python train\uq_sweep.py screen --scenario sead --pilot scripted --seeds 128 --island --rf 15 --jam-w 1000 0 --sam-doctrine 7
+```
+
+With the default jammer figures, a 1 kW self-protection jammer on the blue jet stops ground sites from launching at all in this SEAD setup (0 missiles in 128 episodes), so treat the jammer power as the assumption to vary first. `tests/test_rf.c` checks each effect.
+
 ## Showcase
 
 | Spectate with live neural brain graphs | Hologram replay of a 2v2 furball |
@@ -278,11 +306,10 @@ scripts/build_dlz.sh                # rebuild the launch-zone table on a GPU and
 
 Builds target the CPU they run on (`VIPER_MARCH=native`), so build on the same kind of node that will run the code. Fused multiply-adds are switched off, which keeps the physics matching the Windows build.
 
-`scripts/arc/` holds Slurm jobs for the ARC clusters: queues `l40s` and `a30` on Falcon, `a100` and `h200` on TinkerCliffs. Create the Python environment once per partition, inside an interactive job:
+`scripts/arc/` holds Slurm jobs for the ARC clusters: queues `l40s` and `a30` on Falcon, `a100` and `h200` on TinkerCliffs. Create the Python environment once per partition, in one task of a job on that partition:
 
 ```bash
-interact --partition=l40s_normal_q --nodes=1 --ntasks-per-node=8 --gres=gpu:1 --account=<account>
-scripts/arc/setup_env.sh
+srun --partition=l40s_normal_q --nodes=1 --ntasks=1 --cpus-per-task=8 --gres=gpu:1 --account=<account> --time=01:00:00 bash -l scripts/arc/setup_env.sh
 ```
 
 Then submit from a login node:

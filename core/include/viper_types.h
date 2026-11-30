@@ -168,6 +168,7 @@ typedef struct {
     float performance_mult, pk_mult, life_mult;
     int8_t owner, target;        /* ENT_* codes */
     uint8_t type, active, team, rolled;
+    Vec3 mem_vel; float coast_t;  /* SAM coast-and-reacquire: last tracked target velocity, s coasted since the track dropped */
 } MissileState;
 
 /* entity codes: jets 0..7, SAMs 8..13, ground 14..29, traffic 30..37, missiles 40..63, -1 none */
@@ -324,6 +325,18 @@ typedef struct {
 /* a side's multiplier: team 0 is blue, anything else red */
 #define VIPER_UQ_SIDE(uq, team, f) ((team) == 0 ? VIPER_UQ_M((uq).blue_##f) : VIPER_UQ_M((uq).red_##f))
 
+/* Optional sensor physics (viper_rf.h; sources in docs/PHYSICS_SOURCES.md).  flags 0 is the original sensor model; a zero
+ * value in any other field means its default. */
+typedef struct {
+    uint32_t flags;                    /* VIPER_RF_* */
+    float notch_ms;                    /* half-width of the look-down clutter notch, m/s of target radial ground speed (38) */
+    float clutter_db;                  /* signal-to-noise penalty inside the notch, dB (20) */
+    float jam_erp_w[2];                /* noise-jammer effective radiated power of each side's jets, W; 0 = not jamming */
+    float sidelobe_db;                 /* victim antenna sidelobes, dB below the main lobe (30) */
+    float cloud_base_m, cloud_top_m;   /* cloud deck, m above sea level (6000, 7800) */
+    float cloud_beta;                  /* optical extinction inside the deck, 1/m (0.01) */
+} ViperRF;
+
 /* Kill-chain events of one episode: when each step of find -> launch -> outcome happened. */
 enum { KC_DETECT = 1, KC_LAUNCH = 2, KC_HIT = 3, KC_MISS = 4, KC_KILL = 5 };
 #define VIPER_KC_MAX 96
@@ -443,8 +456,15 @@ typedef struct ViperEnv {
     uint8_t  use_vmap;                             /* 1: episodes fly over the loaded real-world terrain (viper_vmap.h) */
     uint8_t  terrain_los;                          /* 1: exact, curved-Earth line of sight on any terrain (always on the island) */
     float    sep_min, sep_max;                     /* m, BVR / WVR start separation range; sep_max 0 = the scenario's own */
-    uint8_t  sam_doctrine;                         /* 0: original SAM batteries; 1: no emission blink while a missile of theirs is
-                                                      in flight, and launches only inside an aspect / closure envelope */
+    uint8_t  sam_doctrine;                         /* VIPER_SAM_* bits, 0: the original SAM batteries */
+    float    sam_coast_s;                          /* VIPER_SAM_COAST: longest coast without a track, s (0 = 8) */
+    ViperRF  rf;                                   /* optional sensor physics; all zero = off */
 } ViperEnv;
+
+/* ground-defence behaviour bits (ViperEnv.sam_doctrine) */
+#define VIPER_SAM_DISCIPLINE 1u  /* no emission blink while a missile of theirs is in flight; launches only inside an
+                                    aspect / closure envelope */
+#define VIPER_SAM_COAST      2u  /* a missile that loses both tracks coasts toward the predicted point and can reacquire */
+#define VIPER_SAM_HANDOFF    4u  /* another battery tracking the same jet can take over command guidance */
 
 #endif /* VIPER_TYPES_H */

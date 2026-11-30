@@ -1,0 +1,144 @@
+# Optional sensor physics: equations, numbers and sources
+
+Code: [`core/src/viper_rf.c`](../core/src/viper_rf.c) and [`core/include/viper_rf.h`](../core/include/viper_rf.h).
+Everything here is off by default (`ViperEnv.rf.flags = 0`), and the ground-defence bits below are off by default too.
+
+How to read this file:
+
+- **Equations** are the standard open-literature ones; each names the work to check it against.
+- **Numbers are this simulator's assumptions.** None is a measured or published figure for any real system, and none was
+  copied from the works below. The ranges are for uncertainty sweeps.
+- The citations name works, not page or equation numbers, and have not been checked line by line against copies. Do that
+  before quoting this file elsewhere.
+
+## Switching it on
+
+| Flag (`set_rf`) | Value | What changes |
+|---|---|---|
+| `RF_DIFFRACTION` | 1 | Radio paths lose power over terrain instead of being blocked outright |
+| `RF_RADAR` | 2 | Radar equation, aspect cross-section, clutter notch, search and fire-control radars at ground sites, one-way warning receivers |
+| `RF_JAMMING` | 4 | Noise jamming (implies `RF_RADAR`); each side's power is `jam_blue_w` / `jam_red_w` |
+| `RF_CLOUD` | 8 | A cloud deck attenuates infrared and visual sensors and heat seekers |
+
+`uq_sweep.py` takes `--rf N` and `--jam-w BLUE RED`.
+
+## 1. Terrain diffraction
+
+Single knife edge, ITU-R Recommendation P.526, *Propagation by diffraction*:
+
+- `nu = h * sqrt( (2 / lambda) * (1/d1 + 1/d2) )`
+- one-way loss `J(nu) = 6.9 + 20 log10( sqrt((nu - 0.1)^2 + 1) + nu - 0.1 )` dB for `nu > -0.78`, otherwise 0
+- radar uses twice the loss (out and back); warning receivers, jammers and the datalink use it once
+
+`h` is the terrain height above the straight ray over an Earth of 4/3 radius (the usual standard-refraction
+approximation; see ITU-R P.834). Every terrain sample is a candidate edge and the largest `nu` sets the loss. Real
+terrain is sampled every half grid cell (20 m on the island).
+
+| Number | Value | Note |
+|---|---|---|
+| VHF wavelength | 1.5 m (about 200 MHz) | ground search radar |
+| L-band wavelength | 0.30 m | datalink; survives up to 20 dB of terrain loss |
+| X-band wavelength | 0.03 m (about 10 GHz) | fighter radar, fire control, jammers |
+
+Grazing costs 6.0 dB at every wavelength. Wavelength matters on either side of grazing: a longer wave loses less behind a
+ridge and starts losing earlier above it.
+
+## 2. Radar detection, cross-section and the clutter notch
+
+Radar range equation (Skolnik, *Introduction to Radar Systems* and *Radar Handbook*): received signal over noise goes as
+`sigma / R^4`. Written against a reference range `R0` for 1 m^2, a target is detected when
+
+`40 log10(R0 / R) + 10 log10(sigma) - 2 L_terrain - L_clutter - 10 log10(1 + J/N) >= 0`
+
+| Radar | `R0` | Note |
+|---|---|---|
+| Fighter | 45 km | the original simulator's figure |
+| Ground fire control (X) | 31.82 km | 45 km against the original 4 m^2 |
+| Ground search (VHF) | 47.73 km | 1.5 times fire control |
+
+Each side's and the ground radars' range multipliers (`ViperUQ`) scale `R0`.
+
+**Aspect cross-section** (dependence on aspect: Knott, Shaeffer and Tuley, *Radar Cross Section*). A generic fighter with
+four smooth lobes weighted by the squared direction cosines `u` of the view in body axes:
+`sigma = nose * max(ux, 0)^2 + tail * min(ux, 0)^2 + beam * (uy^2 + uz^2)`.
+
+| Lobe | Default | Assumed range |
+|---|---|---|
+| Nose | 3 m^2 | 1.2 to 5 |
+| Beam (also top and bottom) | 15 m^2 | 10 to 30 |
+| Tail | 3.5 m^2 | 2 to 5 |
+
+Traffic (8 m^2) and missiles (0.1 m^2) stay isotropic. The VHF radar uses the same figures, which is a simplification:
+at metre wavelengths a fighter's cross-section behaves differently.
+
+**Look-down clutter notch** (pulse-Doppler mainlobe clutter: Stimson, *Introduction to Airborne Radar*). A target loses
+`L_clutter` when both hold:
+
+1. the ray, extended past the target for up to 40 km, meets terrain or sea;
+2. the target's own radial speed over the ground is below `v_notch`.
+
+| Number | Default | Assumed range |
+|---|---|---|
+| `v_notch` (`notch_ms`) | 38 m/s | 25 to 55 |
+| `L_clutter` (`clutter_db`) | 20 dB | 15 to 25 |
+
+**Ground sites** have two radars. The nearest jet that fire control holds is tracked and engaged. If there is none, a
+jet that only the search radar holds starts the site's dwell (a cue), so fire control can take it as soon as it sees it.
+It cannot be tracked or fired on until then. Command guidance needs fire control, and a missile's own seeker also loses a
+notched target.
+
+## 3. Noise jamming and warning receivers
+
+Adamy, *EW 101* and *EW 102*; Schleher, *Electronic Warfare in the Information Age*. A jammer's power adds to the victim
+receiver's noise, one way:
+
+`J/N (dB) = 10 log10(ERP / B_j) + G_r + 20 log10(lambda / (4 pi R)) - L_terrain - 10 log10(N0)`
+
+| Number | Default | Assumed range |
+|---|---|---|
+| Jammer effective radiated power (`jam_*_w`) | 0 (silent); 1 kW is the reference case | 0.5 to 20 kW |
+| Jammer bandwidth `B_j` | 1 GHz | fixed |
+| Noise density `N0` | -199 dBW/Hz (kT0 with a 5 dB noise figure) | fixed |
+| Victim main-lobe gain `G_r` | 34 dBi, beam half-width 1.5 degrees | fixed |
+| Sidelobes (`sidelobe_db`) | 30 dB below the main lobe | 25 to 35 |
+
+The antenna has two zones: main lobe if the jammer is within 1.5 degrees of the line to the target, sidelobes
+otherwise. A self-protection jammer's burn-through range falls as `1 / sqrt(ERP)`; with the defaults and 1 kW, a nose-on
+fighter that is detected at 59 km clean is detected at 3.3 km. That figure follows from the assumptions above. Jammers
+cover X band only, affect only the other side, and every living jet of a jamming side jams.
+
+**Warning receivers** hear a transmitter one way (`1 / R^2`), out to twice the transmitter's range against a jet (the
+assumed factor; 1.5 to 3). A fighter must be inside the emitter's scan. A jamming jet gives away its bearing even with
+its radar off.
+
+## 4. Cloud deck
+
+Beer-Lambert attenuation over the length `d` of the sight line inside the deck. A threshold sensor whose signal goes as
+`exp(-beta d) / R^2` keeps a range factor of `exp(-beta d / 2)`. A heat seeker drops its target above an optical depth of
+3 (about 5 % transmission).
+
+| Number | Default | Assumed range |
+|---|---|---|
+| Base and top (`cloud_base_m`, `cloud_top_m`) | 6000 m, 7800 m | scenario choice |
+| Extinction `beta` (`cloud_beta`) | 0.01 /m | 0.005 to 0.02 |
+
+By Koschmieder's relation (visibility about `3.912 / beta`) that range is 200 to 800 m of visibility. Radar is not
+attenuated: cloud loss at X band, which ITU-R P.840 (*Attenuation due to clouds and fog*) quantifies, is of the order of
+0.1 dB/km or less for ordinary water content and is neglected.
+
+## 5. Ground-defence engagement behaviour
+
+Bits of `set_sam_doctrine`. These are simulator rules in the spirit of the open literature on networked air defence, not
+a model of any real system.
+
+| Bit | Rule |
+|---|---|
+| 1 | No scheduled emission blink while a missile of the site is flying; launch only inside the kinematic envelope |
+| 2 | Coast: with neither command track nor seeker, the missile steers at the predicted target (last position plus velocity) for up to `coast_s` (default 8 s; assumed 6 to 12) and resumes if either returns |
+| 4 | Handoff: another site tracking the same jet, with line of sight to the missile, can send the commands |
+
+## Not modelled
+
+Multipath, atmospheric absorption, several edges in series, sea state, sidelobe clutter, range and Doppler blind zones,
+home-on-jam, deceptive jamming, friendly interference, infrared attenuation in clear air, cloud-deck curvature, and the
+air-to-air radar missile's seeker (unchanged). The assumed ranges above are not yet parameters of `uq_sweep.py`.

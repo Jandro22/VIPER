@@ -24,7 +24,7 @@ endif()
 add_executable(test_scenarios tests/test_scenarios.c)
 target_link_libraries(test_scenarios viper)
 foreach(t test_weapons test_a2a_smoke test_fpec test_mouseaim test_acas test_campaign test_live_harness test_fcc test_l0_golden
-          test_dlz_drift test_express test_missions test_opponent test_terrain_los bench_step)
+          test_dlz_drift test_express test_missions test_opponent test_terrain_los test_rf bench_step)
   add_executable(${t} tests/${t}.c)
   target_link_libraries(${t} viper)
 endforeach()
@@ -39,7 +39,7 @@ endif()
 # "dlz" fails whenever core/data/dlz_lut.bin is older than core/src/viper_weapons.c (rebuild: scripts/build_dlz.sh).
 enable_testing()
 foreach(t test_physics_sanity test_weapons test_mouseaim test_acas test_campaign test_scenarios test_live_harness test_fcc
-          test_l0_golden test_express test_missions test_a2a_smoke test_terrain_los test_fpec test_dlz_drift)
+          test_l0_golden test_express test_missions test_a2a_smoke test_terrain_los test_rf test_fpec test_dlz_drift)
   add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endforeach()
 set_tests_properties(test_fpec PROPERTIES LABELS slow)

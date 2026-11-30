@@ -21,6 +21,7 @@ __device__ ViperRealTerrain viper_real_terrain_dev;      // named by gen/viper_t
 #include "gen/viper_physics.c"
 #include "gen/viper_terrain.c"
 #include "gen/viper_traffic.c"
+#include "gen/viper_rf.c"
 #include "gen/viper_sensors.c"
 #include "gen/viper_weapons.c"
 #include "gen/viper_dlz.c"

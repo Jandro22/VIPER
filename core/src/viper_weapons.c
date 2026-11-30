@@ -11,6 +11,7 @@ int viper_sc_flares[VIPER_MAX_JETS];
 float viper_sc_flare_age[VIPER_MAX_JETS];
 #endif
 #include "viper_sim.h"
+#include "viper_rf.h"
 
 #if !defined(__CUDACC__)
 /* showcase-only shared air-to-air envelope (viper_live.h): one set of Fox-2 / Fox-3 launch limits for the player and every
@@ -66,19 +67,41 @@ static MissileState* alloc_missile(ViperEnv* e) {
     return 0;
 }
 
-/* Surface-launched SAMs use command guidance from the firing battery until
-   their nose can acquire the target.  Keep that uplink conditional on the
-   battery still holding a terrain-clear track; owner encodes -(SAM index+1). */
-static int sam_command_track(const ViperEnv* e, const MissileState* m, Vec3 target_pos) {
-    if (m->type != MSL_SAM || m->owner >= 0 || m->target < 0) return 0;
-    int s = -(int)m->owner - 1;
-    if (s < 0 || s >= VIPER_MAX_SAMS) return 0;
+/* Terrain diffraction without the radar equation: the site's original range, eaten into by the two-way terrain loss. */
+static int sam_sees_over_terrain(const ViperEnv* e, const SamState* sm, Vec3 target_pos) {
+    const Vec3 radar = v3add(sm->pos, v3(0, 0, -12.0f));
+    const float rmax = 45000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) * VIPER_UQ_M(e->uq.sam_radar_range_mult);
+    const float r = fmaxf(v3len(v3sub(target_pos, radar)), 1.0f);
+    return 40.0f * log10f(rmax / r) >= 2.0f * viper_rf_diffraction_db(&e->world, radar, target_pos, VIPER_RF_LAMBDA_X);
+}
+
+/* Battery s holds a fire-control track on the missile's target. */
+static int sam_site_tracks(const ViperEnv* e, int s, const MissileState* m, Vec3 target_pos) {
     const SamState* sm = &e->sams[s];
     if (!sm->alive || sm->state < SAM_TRACK || sm->target != m->target) return 0;
+    if (viper_rf_on(e, VIPER_RF_RADAR) && m->target < e->n_jets) return viper_rf_sam_sees(e, sm, m->target, VIPER_RF_LAMBDA_X);
+    if (viper_rf_on(e, VIPER_RF_DIFFRACTION)) return sam_sees_over_terrain(e, sm, target_pos);
     /* Raise the radar origin above the launcher/base footprint to avoid a
        ground-plane self-hit while preserving terrain obstruction checks. */
     Vec3 radar = v3add(sm->pos, v3(0, 0, -12.0f));
     return viper_los_clear(&e->world, radar, target_pos);
+}
+
+/* Surface-launched SAMs use command guidance from the firing battery until
+   their nose can acquire the target.  Keep that uplink conditional on the
+   battery still holding a terrain-clear track; owner encodes -(SAM index+1).
+   With VIPER_SAM_HANDOFF any other battery that tracks the same jet and has a
+   clear path to the missile can send the commands instead. */
+static int sam_command_track(const ViperEnv* e, const MissileState* m, Vec3 target_pos) {
+    if (m->type != MSL_SAM || m->owner >= 0 || m->target < 0) return 0;
+    int s = -(int)m->owner - 1;
+    if (s < 0 || s >= VIPER_MAX_SAMS) return 0;
+    if (sam_site_tracks(e, s, m, target_pos)) return 1;
+    if (!(e->sam_doctrine & VIPER_SAM_HANDOFF)) return 0;
+    for (int k = 0; k < VIPER_MAX_SAMS; k++)
+        if (k != s && sam_site_tracks(e, k, m, target_pos) &&
+            viper_los_clear(&e->world, v3add(e->sams[k].pos, v3(0, 0, -12.0f)), m->pos)) return 1;
+    return 0;
 }
 
 static void spawn_missile(ViperEnv* e, int jet, int type, int target, Vec3 mem) {
@@ -266,6 +289,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             }
         }
         Vec3 acmd = v3(0, 0, 0);
+        int coasting = 0;              /* VIPER_SAM_COAST: no track, flying at the predicted target (tp / tv stay the truth) */
         if (have && m->age > 0.4f) {
             Vec3 R = v3sub(tp, m->pos); float r = v3len(R);
             Vec3 dir = v3scale(m->vel, 1.0f / (spd + 1e-3f));
@@ -276,13 +300,23 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             int command_track = sam_command_track(e, m, tp);
             float off_axis = r > 1.0f ? v3dot(R, dir) / r : 1.0f;
             int seeker_track = m->type == MSL_SAM && m->age > 1.2f && off_axis >= cosf(P->fov) &&
-                               viper_los_clear(&e->world, m->pos, tp);
-            if (m->type == MSL_SAM && !command_track && !seeker_track) { m->target = ENT_NONE; have = 0; }
-            else if (!command_track && !(m->type == MSL_HARM && e->world.hm_n >= 2) && m->age > 1.2f && r > 1.0f && v3dot(R, dir) / r < cosf(P->fov)) {
+                               viper_los_clear(&e->world, m->pos, tp) &&
+                               !(viper_rf_on(e, VIPER_RF_RADAR) && viper_rf_in_clutter_notch(e, m->pos, tp, tv));
+            if (m->type == MSL_SAM && !command_track && !seeker_track) {
+                const float window = e->sam_coast_s > 0.0f ? e->sam_coast_s : 8.0f;
+                if ((e->sam_doctrine & VIPER_SAM_COAST) && m->coast_t + dt <= window) { m->coast_t += dt; coasting = 1; }
+                else { m->target = ENT_NONE; have = 0; }
+            } else if (!command_track && !(m->type == MSL_HARM && e->world.hm_n >= 2) && m->age > 1.2f && r > 1.0f && v3dot(R, dir) / r < cosf(P->fov)) {
                 m->target = ENT_NONE; have = 0;             /* (a lofting HARM flies GPS/INS to the site: no seeker cone while it climbs) */
             }
+            if (m->type == MSL_SAM && have && !coasting) {
+                if (m->coast_t > 0.0f) m->tv_prev = tv;     /* reacquired: no acceleration estimate across the gap */
+                m->mem = tp; m->mem_vel = tv; m->coast_t = 0.0f;
+            }
+            if (m->type == MSL_AIM9X && have && viper_rf_on(e, VIPER_RF_CLOUD) &&       /* heat seeker blind through cloud */
+                -2.0f * logf(fmaxf(viper_rf_optic_factor(e, m->pos, tp), 1.0e-30f)) > VIPER_RF_IR_LOSS) { m->target = ENT_NONE; have = 0; }
             /* chaff / flare decoys */
-            if (have && m->type != MSL_HARM && m->target < ENT_SAM0 && r < 4000.0f && !m->rolled &&
+            if (have && !coasting && m->type != MSL_HARM && m->target < ENT_SAM0 && r < 4000.0f && !m->rolled &&
                 e->jets[(int)m->target].cm_timer > 0.0f) {
 #if !defined(__CUDACC__)
                 if (viper_showcase_flares && m->type == MSL_AIM9X) {          /* showcase duel only (viewer): heat-aware flares */
@@ -307,23 +341,25 @@ void viper_weapons_step(ViperEnv* e, float dt) {
         if (have && m->age > 0.4f) {
             /* HARM loft (terrain worlds): steer at a point above the site whose height shrinks with the remaining ground range, so the missile arcs over
                ridges and dives onto the target; a straight proportional-navigation line hit terrain on ~77 % of shots, on average 15 km short. */
-            Vec3 tg = tp;
+            Vec3 tg = coasting ? v3add(m->mem, v3scale(m->mem_vel, m->coast_t)) : tp;
             if (m->type == MSL_HARM && e->world.hm_n >= 2) {
                 float hx = tp.x - m->pos.x, hy = tp.y - m->pos.y;
                 tg.z -= vclampf((sqrtf(hx * hx + hy * hy) - VIPER_HARM_TERMINAL) * VIPER_HARM_LOFT_SLOPE, 0.0f, VIPER_HARM_LOFT_MAX);
             }
             Vec3 R = v3sub(tg, m->pos); float r = v3len(R) + 1e-3f;
             Vec3 vhat = v3scale(m->vel, 1.0f / (spd + 1e-3f));
-            Vec3 l = v3scale(R, 1.0f / r), vr = v3sub(tv, m->vel);
+            const Vec3 gv = coasting ? m->mem_vel : tv;
+            Vec3 l = v3scale(R, 1.0f / r), vr = v3sub(gv, m->vel);
             Vec3 Om = v3scale(v3cross(R, vr), 1.0f / (r * r));
             float Vc = fmaxf(-v3dot(R, vr) / r, 0.0f);
             /* Vector PN turns the missile velocity about the LOS angular-rate
                vector.  Crossing with LOS itself leaves a near-vertical launch
                accelerating mostly vertically, so it never pitches over. */
             acmd = v3scale(v3cross(Om, vhat), P->N * Vc);
-            if (m->type == MSL_SAM && sam_command_track(e, m, tp) && v3dot(l, vhat) < cosf(0.26f)) {
+            if (m->type == MSL_SAM && (coasting || sam_command_track(e, m, tp)) && v3dot(l, vhat) < cosf(0.26f)) {
                 /* Radar command guidance supplies a smooth pitch-over while
-                   the target is outside the missile nose seeker. */
+                   the target is outside the missile nose seeker (a coasting
+                   missile steers the same way at its predicted point). */
                 float align = vclampf(v3dot(l, vhat), -1.0f, 1.0f);
                 Vec3 pitch = v3sub(l, v3scale(vhat, align));
                 float plen = v3len(pitch);
@@ -334,7 +370,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             }
             /* augmented PN: add half the target's acceleration normal to the LOS */
             if (m->type != MSL_HARM && m->age > 0.5f) {
-                Vec3 at = v3scale(v3sub(tv, m->tv_prev), 1.0f / dt);
+                Vec3 at = v3scale(v3sub(gv, m->tv_prev), 1.0f / dt);
                 at = v3sub(at, v3scale(l, v3dot(at, l)));
                 acmd = v3add(acmd, v3scale(at, 0.5f * P->N));
             }
@@ -342,7 +378,7 @@ void viper_weapons_step(ViperEnv* e, float dt) {
             float am = v3len(acmd), lim = P->maxg * VIPER_G0;
             if (am > lim) acmd = v3scale(acmd, lim / am);
         }
-        m->tv_prev = tv;
+        m->tv_prev = coasting ? m->mem_vel : tv;
 
         /* propulsion + drag */
         float thr = 0.0f;
@@ -432,8 +468,8 @@ void viper_defenses_step(ViperEnv* e, float dt) {
             continue;
         }
         sm->blink_left -= dt;
-        int guiding = 0;                         /* doctrine 1: keep emitting while one of this battery's missiles still flies */
-        if (e->sam_doctrine)
+        int guiding = 0;                         /* discipline: keep emitting while one of this battery's missiles still flies */
+        if (e->sam_doctrine & VIPER_SAM_DISCIPLINE)
             for (int m = 0; m < VIPER_MAX_MISSILES; m++)
                 if (e->missiles[m].active && e->missiles[m].type == MSL_SAM && e->missiles[m].owner == -s - 1) guiding = 1;
         if (sm->blink_left <= 0.0f && sm->blink_off > 0.0f && !guiding) {
@@ -441,18 +477,36 @@ void viper_defenses_step(ViperEnv* e, float dt) {
             continue;
         }
         int tgt = -1; float br = 45000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) * VIPER_UQ_M(e->uq.sam_radar_range_mult);
-        for (int k = 0; k < e->n_jets; k++) {
-            const JetState* j = &e->jets[k];
-            if (!j->alive || j->team == 1 || j->agl < 30.0f) continue;
-            float r = v3len(v3sub(j->rb.pos, sm->pos));
-            if (r < br && viper_los_clear(&e->world, v3add(sm->pos, v3(0, 0, -12.0f)), j->rb.pos)) { br = r; tgt = k; }
+        int fire_control = 1;                    /* with the radar physics on: does the X-band radar hold the chosen jet? */
+        if (viper_rf_on(e, VIPER_RF_RADAR)) {
+            /* the nearest jet the fire-control radar sees; failing that, the nearest one only the VHF search radar sees,
+             * which starts the dwell early (a cue) but cannot be tracked or fired on */
+            fire_control = 0; br = 1.0e30f;
+            for (int k = 0; k < e->n_jets; k++) {
+                const JetState* j = &e->jets[k];
+                if (!j->alive || j->team == 1 || j->agl < 30.0f) continue;
+                float r = v3len(v3sub(j->rb.pos, sm->pos));
+                int fc = viper_rf_sam_sees(e, sm, k, VIPER_RF_LAMBDA_X);
+                if (fc < fire_control || (fc == fire_control && r >= br)) continue;
+                if (fc || viper_rf_sam_sees(e, sm, k, VIPER_RF_LAMBDA_VHF)) { fire_control = fc; br = r; tgt = k; }
+            }
+        } else {
+            const int bent = viper_rf_on(e, VIPER_RF_DIFFRACTION);
+            for (int k = 0; k < e->n_jets; k++) {
+                const JetState* j = &e->jets[k];
+                if (!j->alive || j->team == 1 || j->agl < 30.0f) continue;
+                float r = v3len(v3sub(j->rb.pos, sm->pos));
+                if (r < br && (bent ? sam_sees_over_terrain(e, sm, j->rb.pos)
+                                    : viper_los_clear(&e->world, v3add(sm->pos, v3(0, 0, -12.0f)), j->rb.pos))) { br = r; tgt = k; }
+            }
         }
         if (tgt < 0) { sm->state = SAM_SEARCH; sm->dwell = 0; sm->target = -1; continue; }
+        if (!fire_control && sm->state != SAM_SEARCH) { sm->state = SAM_SEARCH; sm->dwell = 0; }
         sm->target = (int8_t)tgt; sm->dwell += dt;
-        if (sm->state == SAM_SEARCH && sm->dwell > 2.0f) { sm->state = SAM_TRACK; sm->dwell = 0; }
+        if (sm->state == SAM_SEARCH && sm->dwell > 2.0f && fire_control) { sm->state = SAM_TRACK; sm->dwell = 0; }
         else if (sm->state == SAM_TRACK && sm->dwell > 2.0f) { sm->state = SAM_LAUNCH; sm->dwell = 0; }
         else if (sm->state == SAM_LAUNCH && sm->missiles > 0 && sm->cool <= 0.0f && br < 35000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) &&
-                 (!e->sam_doctrine || sam_in_envelope(e, sm, &e->jets[tgt], br))) {
+                 (!(e->sam_doctrine & VIPER_SAM_DISCIPLINE) || sam_in_envelope(e, sm, &e->jets[tgt], br))) {
             MissileState* m = alloc_missile(e);
             if (m) {
                 memset(m, 0, sizeof(*m));
@@ -460,6 +514,7 @@ void viper_defenses_step(ViperEnv* e, float dt) {
                 m->burn_t = MP[MSL_SAM].burn; m->fov = MP[MSL_SAM].fov;
                 m->owner = (int8_t)(-s - 1); /* negative owner identifies the command-guidance battery */
                 m->target = (int8_t)tgt;
+                m->mem = e->jets[tgt].rb.pos; m->mem_vel = e->jets[tgt].rb.vel;
                 m->performance_mult = sm->range_mult > 0.0f ? sm->range_mult : 1.0f;
                 m->life_mult = m->performance_mult; m->pk_mult = (sm->pk_mult > 0.0f ? sm->pk_mult : 1.0f) * VIPER_UQ_M(e->uq.sam_pk_mult);
                 m->type = MSL_SAM; m->active = 1; m->team = 1;

@@ -36,7 +36,8 @@ def _lib():
             "viper_cuda_env_debug": [P, I, P, P], "viper_cuda_env_debug_host": [P, I, P],
             "viper_cuda_terrain_query": [I, F, F, F, I, P, P, P],
             "viper_cuda_env_load_vmap": [ctypes.c_char_p], "viper_cuda_env_set_vmap": [P, I, I, I, I, P],
-            "viper_cuda_env_set_separation": [P, I, F, F, P], "viper_cuda_env_set_sam_doctrine": [P, I, I, P],
+            "viper_cuda_env_set_separation": [P, I, F, F, P], "viper_cuda_env_set_sam_doctrine": [P, I, I, F, P],
+            "viper_cuda_env_set_rf": [P, I, U, ctypes.POINTER(F), P],
         }
         for name, args in sig.items():
             getattr(d, name).argtypes = args
@@ -227,9 +228,15 @@ class GpuVecEnv:
             GpuVecEnv._vmap_loaded = p
         self._chk(d.viper_cuda_env_set_vmap(self._ptr(), self.n, 1 if on else 0, 1 if terrain_los else 0, 1, self.stream))
 
-    def set_sam_doctrine(self, d=1):
-        """0 the original SAM batteries; 1 no emission blink while guiding a missile, launches only inside the kinematic envelope"""
-        self._chk(_lib().viper_cuda_env_set_sam_doctrine(self._ptr(), self.n, int(d), self.stream))
+    def set_sam_doctrine(self, d=1, coast_s=0.0):
+        """ground-defence bits, as in ViperVecEnv.set_sam_doctrine"""
+        self._chk(_lib().viper_cuda_env_set_sam_doctrine(self._ptr(), self.n, int(d), float(coast_s), self.stream))
+
+    def set_rf(self, flags=15, notch_ms=0.0, clutter_db=0.0, jam_blue_w=0.0, jam_red_w=0.0, sidelobe_db=0.0,
+               cloud_base_m=0.0, cloud_top_m=0.0, cloud_beta=0.0):
+        """optional sensor physics, as in ViperVecEnv.set_rf"""
+        p = (ctypes.c_float * 8)(notch_ms, clutter_db, jam_blue_w, jam_red_w, sidelobe_db, cloud_base_m, cloud_top_m, cloud_beta)
+        self._chk(_lib().viper_cuda_env_set_rf(self._ptr(), self.n, int(flags), p, self.stream))
 
     def set_separation(self, min_m=0.0, max_m=0.0):
         """BVR / WVR start separation, m, from the next episode of each env (max 0 = the scenario's own range)"""

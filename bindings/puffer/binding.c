@@ -679,12 +679,24 @@ static PyObject* py_set_separation(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-/* set_sam_doctrine(handle, d): 0 the original batteries, 1 no emission blink while guiding a missile and launches only inside
- * the measured kinematic envelope (viper_weapons.c sam_in_envelope); applies at once */
+/* set_sam_doctrine(handle, bits, coast_s=0): VIPER_SAM_* bits (0 the original batteries) and the longest coast, s (0 = 8);
+ * applies at once */
 static PyObject* py_set_sam_doctrine(PyObject* self, PyObject* args) {
-    PyObject* cap; int d; if (!PyArg_ParseTuple(args, "Oi", &cap, &d)) return 0;
+    PyObject* cap; int d; float coast = 0.0f; if (!PyArg_ParseTuple(args, "Oi|f", &cap, &d, &coast)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
-    for (int i = 0; i < v->n_envs; i++) v->envs[i].sam_doctrine = (uint8_t)d;
+    for (int i = 0; i < v->n_envs; i++) { v->envs[i].sam_doctrine = (uint8_t)d; v->envs[i].sam_coast_s = coast; }
+    Py_RETURN_NONE;
+}
+
+/* set_rf(handle, flags, notch_ms, clutter_db, jam_blue_w, jam_red_w, sidelobe_db, cloud_base, cloud_top, cloud_beta):
+ * the optional sensor physics (viper_rf.h); a zero value is the default; applies at once */
+static PyObject* py_set_rf(PyObject* self, PyObject* args) {
+    PyObject* cap; unsigned flags; ViperRF r; memset(&r, 0, sizeof r);
+    if (!PyArg_ParseTuple(args, "OI|ffffffff", &cap, &flags, &r.notch_ms, &r.clutter_db, &r.jam_erp_w[0], &r.jam_erp_w[1],
+                          &r.sidelobe_db, &r.cloud_base_m, &r.cloud_top_m, &r.cloud_beta)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    r.flags = flags;
+    for (int i = 0; i < v->n_envs; i++) v->envs[i].rf = r;
     Py_RETURN_NONE;
 }
 
@@ -732,7 +744,8 @@ static PyMethodDef methods[] = {
     { "set_vmap", py_set_vmap, METH_VARARGS, "set_vmap(handle, on)" },
     { "set_terrain_los", py_set_terrain_los, METH_VARARGS, "set_terrain_los(handle, on)" },
     { "set_separation", py_set_separation, METH_VARARGS, "set_separation(handle, min_m, max_m)" },
-    { "set_sam_doctrine", py_set_sam_doctrine, METH_VARARGS, "set_sam_doctrine(handle, d)" },
+    { "set_sam_doctrine", py_set_sam_doctrine, METH_VARARGS, "set_sam_doctrine(handle, bits, coast_s=0)" },
+    { "set_rf", py_set_rf, METH_VARARGS, "set_rf(handle, flags, notch, clutter, jam_blue, jam_red, sidelobe, base, top, beta)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }
 };
