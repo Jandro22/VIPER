@@ -232,7 +232,7 @@ void viper_tactician(const float* o, const unsigned char* m, int profile, int32_
 }
 
 void viper_autopilot_action(ViperEnv* e, int i, int32_t* act) {
-    float obs[V2_OBS_DIM];
+    float obs[VIPER_OBS_DIM];                                       /* the writer fills the extension too */
     unsigned char mask[VIPER_MASK_DIM];
     viper_env_write_obs_agent(e, i, 0, obs, mask);
     viper_tactician(obs, mask, e->jets[i].team == 1 ? e->red_profile : 0, act);

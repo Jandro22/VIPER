@@ -9,7 +9,7 @@ import argparse
 import numpy as np
 import torch
 
-from iface import OWN_DIM, ENT_DIM, N_SLOTS, E_VALID, E_TYPE, N_TYPES
+from iface import OWN_DIM, BASE_OBS_DIM, ENT_DIM, N_SLOTS, E_VALID, E_TYPE, N_TYPES
 from fresh_eval import FreshEval
 from models.entity_attention import load_policy
 
@@ -37,7 +37,7 @@ def main():
 
         def probe(env, done_prev):
             actor(env, done_prev)
-            x = env.obs[:, OWN_DIM:].reshape(-1, N_SLOTS, ENT_DIM)
+            x = env.obs[:, OWN_DIM:BASE_OBS_DIM].reshape(-1, N_SLOTS, ENT_DIM)
             typ = torch.nn.functional.one_hot(x[..., E_TYPE:E_TYPE + N_TYPES].argmax(-1), N_TYPES).float() * (x[..., E_VALID:E_VALID + 1] > 0.5)
             mass.add_(torch.einsum("bhs,bst->ht", net.last_attention.float(), typ))
         r = fe.run(probe, a.dr, collect=False)

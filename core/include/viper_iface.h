@@ -125,8 +125,28 @@ enum {
 #define VL_BASE_DIM   (VL_OWN_DIM + VL_INTENT_DIM + VIPER_N_SLOTS * VL_SLOT_DIM)    /* 289 */
 #define VL_OBS_DIM    (VL_BASE_DIM + VIPER_MASK_DIM)                                /* 605 */
 
-/* observation buffers are always allocated at the v2 size; legacy mode uses the first VL_OBS_DIM floats */
-#define VIPER_OBS_DIM V2_OBS_DIM
+/* ---- extension block, appended after the entity slots (Amendment 7).  Nothing before it moves, so a brain exported without
+ * it reads only the first V2_OBS_DIM floats and the schema hash is unchanged.  A brain that reads it says so in its file
+ * (VNN5), which carries VIPER_EXT_VERSION and the size; change either and bump the version. ---- */
+#define VIPER_EXT_VERSION 1
+#define VIPER_CAS_FLOOR   3600.0f     /* m over the strike point: the scripted tactician releases only above this */
+enum {
+    X_MISSION = 0,                    /* MODE_N: the mission, one-hot (MODE_*) */
+    /* bomb release geometry against the briefed strike point, CAS only (all zero otherwise).  "along" is how far the present
+     * impact point lies past (+) or short of (-) the point along the ground track, "cross" how far to the right of it */
+    X_REL_VALID = X_MISSION + MODE_N, /* 1: an impact point was computed */
+    X_REL_ALONG,                      /* tanh(along / 50 m) */
+    X_REL_CROSS,                      /* tanh(cross / 20 m): the first bomb releases within 20 m */
+    X_REL_ALONG_FAR,                  /* along / 2000 m, clipped */
+    X_REL_CROSS_FAR,                  /* cross / 500 m, clipped */
+    X_REL_TTR,                        /* seconds until the impact point reaches the point / 30, clipped; negative once past */
+    X_REL_PASSED,                     /* 1: the release point is behind (impact point past it, or the point behind the jet) */
+    X_REL_FLOOR,                      /* (height over the point - VIPER_CAS_FLOOR) / 2000 m, clipped */
+    V2_EXT_DIM
+};
+
+/* observation buffers are always allocated at the full size; legacy mode uses the first VL_OBS_DIM floats */
+#define VIPER_OBS_DIM (V2_OBS_DIM + V2_EXT_DIM)
 
 /* ---- privileged (critic-only, truth) state and auxiliary belief targets ---- */
 #define VP_OWN 12

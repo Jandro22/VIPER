@@ -743,6 +743,9 @@ PyMODINIT_FUNC PyInit_viper_binding(void) {
     PyObject* m = PyModule_Create(&mod);
     if (!m) return 0;
     PyModule_AddIntConstant(m, "OBS_DIM", VIPER_OBS_DIM);
+    PyModule_AddIntConstant(m, "BASE_OBS_DIM", V2_OBS_DIM);       /* OBS_DIM = BASE_OBS_DIM + EXT_DIM */
+    PyModule_AddIntConstant(m, "EXT_DIM", V2_EXT_DIM);
+    PyModule_AddIntConstant(m, "EXT_VERSION", VIPER_EXT_VERSION);
     PyModule_AddIntConstant(m, "OWN_DIM", V2_OWN_DIM);
     PyModule_AddIntConstant(m, "ENT_DIM", V2_ENT_DIM);
     PyModule_AddIntConstant(m, "LEGACY_BASE_DIM", VL_BASE_DIM);

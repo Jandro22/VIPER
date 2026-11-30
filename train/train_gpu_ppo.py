@@ -28,9 +28,9 @@ import numpy as np
 import torch
 
 from common import load_config, device, discount, ROOT
-from iface import OBS_DIM, MASK_DIM, NB, PRIV_DIM, AUX_DIM, SCHEMA_HASH, METRIC_NAMES, OWN_DIM, ENT_DIM, N_SLOTS, LEVELS
+from iface import OBS_DIM, BASE_OBS_DIM, MASK_DIM, NB, PRIV_DIM, AUX_DIM, SCHEMA_HASH, METRIC_NAMES, OWN_DIM, ENT_DIM, N_SLOTS, LEVELS
 from gpu_env import GpuVecEnv
-from models.entity_attention import ViperPolicy, Critic, symlog, symexp, save_policy, load_policy, table_kl, SYSID_IDX
+from models.entity_attention import ViperPolicy, Critic, symlog, symexp, save_policy, load_policy, table_kl, widen_for_ext, SYSID_IDX
 from plr import PrioritizedLevelReplay
 from dr_curriculum import DrCurriculum, MissionDrCurriculum, add_args as add_dr_args
 from fresh_eval import FreshEval
@@ -53,6 +53,8 @@ def parse_args(argv=None):
     ap.add_argument("--self-attn", type=int, default=0)
     ap.add_argument("--hidden-size", type=int, default=0, help="GRU width (0 = 128 x width); the C99 runtime allows up to 512")
     ap.add_argument("--blocks", type=int, default=0, help="residual pre-norm MLP blocks between the GRU and the heads (0-4)")
+    ap.add_argument("--ext", type=int, default=0, help="brain: also read the observation extension (mission, CAS release geometry); "
+                    "with --init, a brain without it is widened with zero weights")
     ap.add_argument("--sysid-coef", type=float, default=0.0, help="> 0: train the GRU to predict the hidden DR values (training-only head)")
     ap.add_argument("--mission-values", type=int, default=0, help="with --mix: one critic value head per mission block")
     ap.add_argument("--dr-per-mission", type=int, default=0, help="with --mix: a separate dr_scale curriculum per block (uses --dr-* settings)")
@@ -191,12 +193,14 @@ def main(argv=None):
             assert not unexpected and all(k.startswith(("trunk_blocks.", "sysid_head.")) for k in missing), (missing, unexpected)
             grown.radar_head, grown.commit_head = net.radar_head, net.commit_head
             net = grown                                             # new residual blocks start as the identity
+        if a.ext and not net.ext:
+            net = widen_for_ext(net)                                # the new inputs start with zero weights
         critic = Critic(net.own_dim, heads=heads).to(dev)
         if ck.get("critic") is not None:
             critic.load_from(ck["critic"])
     else:
         net = ViperPolicy(a.arch, a.obs_mode, width=a.width, self_attn=bool(a.self_attn), hidden_size=a.hidden_size or None,
-                          blocks=a.blocks, sysid=a.sysid_coef > 0).to(dev)
+                          blocks=a.blocks, sysid=a.sysid_coef > 0, ext=bool(a.ext)).to(dev)
         critic = Critic(net.own_dim, heads=heads).to(dev)
     net.commit_head = bool(a.commit_head)
     H = net.hidden
@@ -395,7 +399,7 @@ def main(argv=None):
 
     def fit_slot_buffer():
         """after each rollout: (re)size the occupied-slot buffer, dropping recordings made for the old size."""
-        mean = float((obs_b[:, :, OWN_DIM::ENT_DIM] > 0.5).sum()) / a.minibatches
+        mean = float((obs_b[:, :, OWN_DIM:BASE_OBS_DIM:ENT_DIM] > 0.5).sum()) / a.minibatches    # the entity slots' valid flags
         if not 1.08 * mean <= slots["capacity"] <= 1.5 * mean:
             cap = min(T * (N // a.minibatches) * N_SLOTS, (int(1.25 * mean) // 4096 + 1) * 4096)
             if cap != slots["capacity"]:
@@ -404,7 +408,7 @@ def main(argv=None):
 
     def occupied(mb):
         """fill the buffer with this minibatch's occupied slots; False if there are more of them than it holds."""
-        valid = (obs_b[:, mb, OWN_DIM::ENT_DIM] > 0.5).reshape(-1)
+        valid = (obs_b[:, mb, OWN_DIM:BASE_OBS_DIM:ENT_DIM] > 0.5).reshape(-1)
         found = torch.nonzero(valid).squeeze(1)
         if found.numel() > slots["capacity"]:
             return False

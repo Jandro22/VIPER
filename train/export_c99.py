@@ -1,8 +1,9 @@
 """export_c99.py - write a typed-entity brain checkpoint as the C99 .bin read by core/src/viper_nn.c: a header with the interface
 schema hash, then the weights in the library's order.  A brain with none of the amendment 6 options is written as VNN3,
 byte for byte as before; residual blocks, a hidden size other than 128 x width, or --fp16 give a VNN4 file (float16 halves the
-size; the runtime widens it to float32 at load).
-usage: python train/export_c99.py ckpt.pt out.bin [--fp16]"""
+size; the runtime widens it to float32 at load).  A brain that reads the observation extension, or --v5, gives VNN5: VNN4 plus
+a declaration of every input and output shape, which the runtime checks against its own.
+usage: python train/export_c99.py ckpt.pt out.bin [--fp16] [--v5]"""
 import os
 import struct
 import sys
@@ -10,11 +11,12 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from iface import SCHEMA_HASH, OWN_DIM, ENT_DIM  # noqa: E402
+from iface import (SCHEMA_HASH, OWN_DIM, ENT_DIM, BASE_OBS_DIM, EXT_VERSION, EXT_DIM, N_SLOTS, N_TYPES, MASK_DIM,  # noqa: E402
+                   NB, ACT_BINS)
 from models.entity_attention import load_policy  # noqa: E402
 
 
-def export(net, path, fp16=False):
+def export(net, path, fp16=False, v5=False):
     if net.arch != "brain":
         raise ValueError("only the typed-entity brain is deployable; the legacy encoder exists for the ablation ladder only")
     L = lambda m: [m.weight, m.bias]
@@ -26,23 +28,31 @@ def export(net, path, fp16=False):
     for blk in net.trunk_blocks:
         t += [blk.ln.weight, blk.ln.bias] + L(blk.w1) + L(blk.w2)
     flags = int(net.self_attn) | (2 if net.radar_head else 0) | (4 if net.commit_head else 0)
+    v5 = bool(v5) or net.ext
     v4 = bool(fp16) or net.blocks > 0 or net.hidden != int(128 * net.width)
+    head = [SCHEMA_HASH, net.d_in, net.d, net.o, net.hidden, flags, OWN_DIM, ENT_DIM]
     with open(path, "wb") as f:
-        if v4:
+        if v5:
+            ext = EXT_DIM if net.ext else 0
+            shapes = [EXT_VERSION if ext else 0, ext, BASE_OBS_DIM + ext, N_SLOTS, N_TYPES, MASK_DIM, NB, *ACT_BINS]
+            words = [5, *head, net.blocks, int(bool(fp16)), *shapes]
+            f.write(b"VNN5")
+        elif v4:
+            words = [4, *head, net.blocks, int(bool(fp16))]
             f.write(b"VNN4")
-            f.write(struct.pack("<11I", 4, SCHEMA_HASH, net.d_in, net.d, net.o, net.hidden, flags, OWN_DIM, ENT_DIM, net.blocks, int(bool(fp16))))
         else:
+            words = [3, *head]
             f.write(b"VNN3")
-            f.write(struct.pack("<9I", 3, SCHEMA_HASH, net.d_in, net.d, net.o, net.hidden, flags, OWN_DIM, ENT_DIM))
+        f.write(struct.pack(f"<{len(words)}I", *words))
         for p in t:
             f.write(np.ascontiguousarray(p.detach().cpu().float().numpy(), dtype="<f2" if fp16 else "<f4").tobytes())
     return sum(p.numel() for p in t)
 
 
 if __name__ == "__main__":
-    args = [x for x in sys.argv[1:] if x != "--fp16"]
+    args = [x for x in sys.argv[1:] if x not in ("--fp16", "--v5")]
     if len(args) != 2:
         raise SystemExit(__doc__)
     net, _ = load_policy(args[0], "cpu")
-    n = export(net, args[1], fp16="--fp16" in sys.argv)
+    n = export(net, args[1], fp16="--fp16" in sys.argv, v5="--v5" in sys.argv)
     print(f"wrote {args[1]}: {n:,} weights ({os.path.getsize(args[1]):,} bytes)")

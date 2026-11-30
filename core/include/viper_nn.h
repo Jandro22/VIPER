@@ -2,8 +2,9 @@
  * type-specific entity projections -> shared MLP + type embedding -> [self-attention] -> ownship cross-attention -> GRU ->
  * [residual pre-norm MLP blocks] -> pointer target head and autoregressive masked heads.  One policy, one .bin; the file
  * carries the interface schema hash and loading fails loudly on a mismatch.
- * Files: VNN3 (float32, no residual blocks; every brain trained before amendment 6) and VNN4 (adds the number of residual
- * blocks and the stored precision, float32 or float16; half weights are widened to float32 at load). */
+ * Files: VNN3 (float32, no residual blocks; every brain trained before amendment 6), VNN4 (adds the number of residual
+ * blocks and the stored precision, float32 or float16; half weights are widened to float32 at load) and VNN5 (VNN4 plus a
+ * declaration of every input and output shape, including the observation extension the brain reads; checked at load). */
 #ifndef VIPER_NN_H
 #define VIPER_NN_H
 #include <stddef.h>
@@ -14,6 +15,8 @@ extern "C" {
 #endif
 #define VNN_VERSION 3
 #define VNN_VERSION4 4
+#define VNN_VERSION5 5
+#define VNN5_WORDS (18 + VIPER_ACT_BRANCHES)   /* header words after the magic: see parse_brain / train/export_c99.py */
 #define VNN_MAX_BLOCKS 4
 #define VNN_TYPES 8
 #define VNN_PREFIX (VIPER_N_LOGITS - VIPER_N_TGT - VIPER_N_COMMIT)      /* one-hot of earlier choices: 63 */
@@ -27,7 +30,16 @@ extern "C" {
 #define VNN_API
 #endif
 typedef struct ViperNN ViperNN;
-typedef struct { uint32_t d_in, d, o, h, self_attn, blocks; } ViperNNShape;     /* blocks: residual MLP blocks after the GRU */
+/* blocks: residual MLP blocks after the GRU.  ext: extension inputs read with the ownship block (0 or V2_EXT_DIM) */
+typedef struct { uint32_t d_in, d, o, h, self_attn, blocks, ext; } ViperNNShape;
+/* the output of each stage of one decision, for layer-by-layer comparison with the training network */
+typedef struct {
+    float tokens[VIPER_N_SLOTS][VNN_MAX_D];   /* entity tokens after the type embedding (and self-attention); empty slots 0 */
+    float own[VNN_MAX_O];                     /* ownship encoding */
+    float context[VNN_MAX_D];                 /* cross-attention result */
+    float hidden[VNN_MAX_H];                  /* new GRU state */
+    float block[VNN_MAX_BLOCKS][VNN_MAX_H];   /* after each residual block */
+} ViperNNLayers;
 typedef struct {
     int encoder_count, hidden_count;
     float obs[VIPER_OBS_DIM];
@@ -55,11 +67,14 @@ VNN_API void viper_nn_free(ViperNN* nn);
 VNN_API int viper_nn_hidden(const ViperNN* nn);
 VNN_API long viper_nn_params(const ViperNN* nn);
 VNN_API long viper_nn_macs(const ViperNN* nn);
-/* One decision: obs[V2_OBS_DIM], mask[VIPER_MASK_DIM], h[hidden] (in/out, zero it at episode start).  Writes the greedy
- * action (VIPER_ACT_BRANCHES) and optionally all VIPER_N_LOGITS raw logits (target head first, then the AR heads). */
+/* One decision: obs[VIPER_OBS_DIM] (a brain without the extension reads only the first V2_OBS_DIM), mask[VIPER_MASK_DIM],
+ * h[hidden] (in/out, zero it at episode start).  Writes the greedy action (VIPER_ACT_BRANCHES) and optionally all
+ * VIPER_N_LOGITS raw logits (target head first, then the AR heads). */
 VNN_API void viper_nn_step(const ViperNN* nn, const float* obs, const unsigned char* mask, float* h, float* logits_out, int32_t* act_out);
 VNN_API void viper_nn_step_traced(const ViperNN* nn, const float* obs, const unsigned char* mask,
                                   float* h, float* logits_out, int32_t* act_out, ViperNetTrace* trace);
+VNN_API void viper_nn_step_layers(const ViperNN* nn, const float* obs, const unsigned char* mask,
+                                  float* h, float* logits_out, int32_t* act_out, ViperNNLayers* layers);
 #ifdef __cplusplus
 }
 #endif

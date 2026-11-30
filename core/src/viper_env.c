@@ -30,7 +30,7 @@ uint32_t viper_schema_hash(void) {
         O_ILSV, O_WPSIN, O_NONEWPN, O_NONEREF, O_PREV_REF, O_PMASK_SPD, O_RIPPLE, E_TYPE, E_LOS, E_SRC, E_EMODE, E_PK_AAM, E_RN,
         E_CCIPA, E_TTI, E_NOTCHL, E_CRANKL, E_WPNMASK, E_REFMASK,
         /* pinned deviations: observation size, deflection-frame handedness, navigation lead limit */
-        VIPER_OBS_DIM, (uint32_t)(VIPER_DEFL_RIGHT_SIGN + 1), VIPER_NAV_LEAD_LIMIT_DEG };
+        V2_OBS_DIM, (uint32_t)(VIPER_DEFL_RIGHT_SIGN + 1), VIPER_NAV_LEAD_LIMIT_DEG };   /* the extension has its own version */
     uint32_t h = 2166136261u;
     for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) { h ^= v[i]; h *= 16777619u; }
     return h;
@@ -382,6 +382,32 @@ static void write_obs_v2(const ViperEnv* e, int i, const unsigned char* mask, fl
     }
 }
 
+/* the extension block (viper_iface.h): the mission, and for CAS the release geometry at far finer scale than the entity
+ * cues E_CCIPA / E_CCIPC, from the same ballistic solution the fire control uses */
+static void write_obs_ext(const ViperEnv* e, int i, float* x) {
+    for (int k = 0; k < V2_EXT_DIM; k++) x[k] = 0.0f;
+    const JetState* j = &e->jets[i];
+    const CommanderIntent* in = &e->agent[i].intent;
+    if (in->mode < MODE_N) x[X_MISSION + in->mode] = 1.0f;
+    if (in->mode != MODE_CAS) return;
+    float ground = viper_ground_height(&e->world, in->wp.x, in->wp.y);
+    x[X_REL_FLOOR] = clip1((-j->rb.pos.z - ground - VIPER_CAS_FLOOR) / 2000.0f);
+    float bx, by;
+    if (!viper_fcc_ccrp(e, j, -ground, &bx, &by)) return;
+    float gs = sqrtf(j->rb.vel.x * j->rb.vel.x + j->rb.vel.y * j->rb.vel.y);
+    float c = gs > 1.0f ? j->rb.vel.x / gs : cosf(j->yaw), s = gs > 1.0f ? j->rb.vel.y / gs : sinf(j->yaw);
+    float ex = bx - in->wp.x, ey = by - in->wp.y;
+    float along = ex * c + ey * s, cross = -ex * s + ey * c;
+    float ahead = (in->wp.x - j->rb.pos.x) * c + (in->wp.y - j->rb.pos.y) * s;
+    x[X_REL_VALID] = 1.0f;
+    x[X_REL_ALONG] = tanhf(along / 50.0f);
+    x[X_REL_CROSS] = tanhf(cross / FCC_CROSS_TOL);
+    x[X_REL_ALONG_FAR] = clip1(along / 2000.0f);
+    x[X_REL_CROSS_FAR] = clip1(cross / 500.0f);
+    x[X_REL_TTR] = clip1(-along / fmaxf(gs, 40.0f) / 30.0f);
+    x[X_REL_PASSED] = (along > 25.0f || ahead <= 0.0f) ? 1.0f : 0.0f;
+}
+
 void viper_env_write_obs_agent(ViperEnv* e, int i, int legacy, float* out, unsigned char* mask) {
     unsigned char local[VIPER_MASK_DIM];
     unsigned char* m = mask ? mask : local;
@@ -393,6 +419,7 @@ void viper_env_write_obs_agent(ViperEnv* e, int i, int legacy, float* out, unsig
     } else {
         viper_fcc_masks(e, i, 0, m);
         write_obs_v2(e, i, m, out);
+        write_obs_ext(e, i, out + V2_OBS_DIM);
     }
 }
 

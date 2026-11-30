@@ -66,7 +66,13 @@ Amendment 6 in [`train/prereg.yaml`](train/prereg.yaml) registers a v3 pilot to 
 - **Per-mission critic:** one value head per mission, and a randomisation curriculum per mission that reaches full DR by halfway through the run.
 - **Ground attack:** the student flies a growing share of the episodes, then also learns from reward from 60% of the run onward.
 
-The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wide, optional float16 weights) and still loads every earlier file unchanged. `tests/test_nn_c99.py` checks both formats against PyTorch.
+The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wide, optional float16 weights) and still loads every earlier file unchanged.
+
+### Interface extension (optional)
+
+The simulator now writes 15 extra inputs after the original 1,627: the mission, and for ground attack the bomb release geometry (fine along-track and cross-track error, time to release, whether the release point is past, and height against the 3,600 m floor). The original inputs, the actions and the shipped pilot are unchanged. A pilot trained with `--ext 1` reads the extra inputs and is exported as VNN5, whose header declares every input and output shape; the runtime refuses a file whose shapes differ from its own. `--init` with `--ext 1` widens an earlier pilot with zero weights, so it starts out choosing exactly the same actions. No pilot has been trained on these inputs yet.
+
+`tests/test_nn_c99.py` checks every format against PyTorch, stage by stage: entity tokens, ownship encoding, attention result, memory, each residual block and the outputs.
 
 ### Uncertainty sweeps
 
@@ -129,7 +135,20 @@ Measured on 384 CAS episodes, with the scripted tactician asked what it would do
 - **Low starts decide it.** 216 of the 384 episodes start less than 2,000 m above the target. The pilot wins 12% of those (the tactician 92% of the same starts) and 81% of those starting above 3,600 m.
 - **With shorter visual range it asks too late.** At 0.6 times, the bomb's impact point was already past the target in 37 of the 49 episodes that armed it, and none of those released.
 
-How the shipped weights were trained ([`train/configs/v2_final.yaml`](train/configs/v2_final.yaml)) fits this. Ground attack was learnt by imitation only, with no reward signal, so reward shaping played no part. The observation includes the previous weapon and steering choices, and in tactician-flown episodes a bomb request starts on only 0.18% of decisions and an extension on 0.26%. "Repeat the last choice" is then almost always right in training. These measurements do not separate the previous-choice inputs from the network's memory. No training code has been changed.
+How the shipped weights were trained ([`train/configs/v2_final.yaml`](train/configs/v2_final.yaml)) fits this. Ground attack was learnt by imitation only, with no reward signal, so reward shaping played no part. The observation includes the previous weapon and steering choices, and in tactician-flown episodes a bomb request starts on only 0.18% of decisions and an extension on 0.26%. "Repeat the last choice" is then almost always right in training. No training code has been changed.
+
+Hiding the previous choices from the shipped pilot while it flies (128 episodes, same measurements) does not fix this:
+
+| Previous-choice inputs | Won | Requested a bomb |
+|---|---|---|
+| As flown | 32% | 38% |
+| Only the weapon held at its starting value | 31% | 37% |
+| Only the steering choices held at their starting values | 0% | 0% |
+| All held at their starting values, or zeroed | 0% | 0% |
+
+- **The weapon input is not what holds it back.** Hiding it changes almost nothing.
+- **The pilot relies on the steering input.** Without it, it starts and drops extensions again and again (866 starts in 128 episodes) and never sets up an attack.
+- **This does not test training.** A pilot trained without these inputs, or with them randomly dropped, could behave differently. That needs a training run.
 
 ### SAM doctrine 1 (optional)
 
@@ -215,7 +234,7 @@ Over the island, terrain line of sight is exact:
 ## Under the hood
 
 - **Simulation:** `core/` is `libviper`, a C99 library with the six-degree-of-freedom flight model, weapons, sensors and terrain. The viewer and the tests build on it directly.
-- **Pilot:** a 5 Hz GRU network with weights stored as `train/checkpoints/final/viper_pilot.bin`. The C99 implementation picks the same actions as the trained model in all 480 parity test cases (largest logit difference about 1e-5).
+- **Pilot:** a 5 Hz GRU network with weights stored as `train/checkpoints/final/viper_pilot.bin`. The C99 implementation picks the same actions as the trained model in all 672 parity test cases (largest logit difference about 1e-5).
 - **Flight control:** the FPEC and the flight control system live in `core/`, with envelope limits on dynamic pressure, angle of attack and G.
 - **Performance:** on the development machine (RTX 5060), uncapped frame time at 1440×810 was under 4.5 ms across the duel, spectate and replay views.
 

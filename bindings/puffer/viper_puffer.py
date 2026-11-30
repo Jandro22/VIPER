@@ -19,6 +19,7 @@ if not vb.load_dlz(os.path.join(ROOT, "core", "data", "dlz_lut.bin")):
 
 BUILD_ID = vb.build_id()
 OBS_DIM, OWN_DIM, ENT_DIM = vb.OBS_DIM, vb.OWN_DIM, vb.ENT_DIM
+BASE_OBS_DIM, EXT_DIM, EXT_VERSION = vb.BASE_OBS_DIM, vb.EXT_DIM, vb.EXT_VERSION     # the extension follows the entity slots
 LEGACY_BASE_DIM, LEGACY_OBS_DIM = vb.LEGACY_BASE_DIM, vb.LEGACY_OBS_DIM
 MASK_DIM, PRIV_DIM, AUX_DIM, N_METRICS = vb.MASK_DIM, vb.PRIV_DIM, vb.AUX_DIM, vb.METRICS
 ACT_BINS = list(vb.ACT_BINS)

@@ -24,8 +24,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from iface import (ACT_BINS, NB, N_LOGITS, N_TGT, N_WPN, N_REF, HEAD_BINS, N_PREFIX, MASK_DIM, VM_WPN, VM_REF, VM_SPEED, VM_CM,
-                   N_SLOTS, OWN_DIM, ENT_DIM, OBS_DIM, E_VALID, E_TYPE, N_TYPES, LEGACY_BASE_DIM, LEGACY_OBS_DIM, PRIV_DIM, AUX_DIM,
-                   A_TGT, A_WPN, A_REF, A_SPEED, A_CM, A_RADAR, A_COMMIT)
+                   N_SLOTS, OWN_DIM, ENT_DIM, OBS_DIM, BASE_OBS_DIM, EXT_DIM, E_VALID, E_TYPE, N_TYPES, LEGACY_BASE_DIM, LEGACY_OBS_DIM,
+                   PRIV_DIM, AUX_DIM, A_TGT, A_WPN, A_REF, A_SPEED, A_CM, A_RADAR, A_COMMIT)
 from models.brain_recur import BrainUnroll
 
 # gru_sequence() hands cuDNN the GRUCell's separate weight tensors on purpose (checkpoints keep the cell's names); the
@@ -219,9 +219,11 @@ class SoftMoE(nn.Module):
 # ------------------------------------------------------------------ policy
 class ViperPolicy(nn.Module):
     def __init__(self, arch="brain", obs_mode="v2", width=1.0, self_attn=False, hidden=128, d=64, ctx=128, trunk=256,
-                 hidden_size=None, blocks=0, sysid=False):
+                 hidden_size=None, blocks=0, sysid=False, ext=False):
         super().__init__()
         assert arch in ("brain", "legacy") and obs_mode in ("v2", "legacy")
+        assert not (ext and arch != "brain"), "only the typed-entity brain reads the observation extension"
+        self.ext = bool(ext)                                       # brain: also read the extension block with the ownship block
         assert not (arch == "brain" and obs_mode == "legacy"), "the typed-entity brain reads the v2 observation"
         self.arch, self.obs_mode, self.width, self.self_attn = arch, obs_mode, float(width), bool(self_attn)
         self.radar_head = self.commit_head = False
@@ -242,7 +244,7 @@ class ViperPolicy(nn.Module):
                 self.sq = nn.Linear(d_, d_, bias=False); self.sk = nn.Linear(d_, d_, bias=False); self.sv = nn.Linear(d_, d_, bias=False)
                 self.so = nn.Linear(d_, d_)
                 nn.init.zeros_(self.so.weight); nn.init.zeros_(self.so.bias)
-            self.o1 = nn.Linear(OWN_DIM, o_); self.o2 = nn.Linear(o_, o_)
+            self.o1 = nn.Linear(OWN_DIM + (EXT_DIM if self.ext else 0), o_); self.o2 = nn.Linear(o_, o_)
             self.wq = nn.Linear(o_ + H, d_); self.wk = nn.Linear(d_, d_, bias=False); self.wv = nn.Linear(d_, d_, bias=False); self.wo = nn.Linear(d_, d_)
             self.gru = nn.GRUCell(o_ + d_, H)
             self.wp = nn.Linear(H, d_, bias=False)
@@ -285,6 +287,8 @@ class ViperPolicy(nn.Module):
             c["blocks"] = self.blocks
         if self.sysid:
             c["sysid"] = True
+        if self.ext:
+            c["ext"] = True
         return c
 
     def trunk(self, h):
@@ -309,7 +313,7 @@ class ViperPolicy(nn.Module):
         if self.arch == "legacy":
             if self.obs_mode == "v2":
                 head = obs[:, :OWN_DIM]
-                slots = obs[:, OWN_DIM:OBS_DIM].reshape(-1, N_SLOTS, ENT_DIM)
+                slots = obs[:, OWN_DIM:BASE_OBS_DIM].reshape(-1, N_SLOTS, ENT_DIM)
             else:
                 m = obs[:, LEGACY_BASE_DIM:LEGACY_OBS_DIM]
                 wpn = m[:, VM_WPN:VM_REF].reshape(-1, N_TGT, N_WPN); ref = m[:, VM_REF:VM_SPEED].reshape(-1, N_TGT, N_REF)
@@ -320,7 +324,9 @@ class ViperPolicy(nn.Module):
             self.balance = bal_t + bal_k
             return {"z": z}
         own = obs[:, :OWN_DIM]
-        x = obs[:, OWN_DIM:OBS_DIM].reshape(-1, N_SLOTS, ENT_DIM)
+        if self.ext:
+            own = torch.cat([own, obs[:, BASE_OBS_DIM:OBS_DIM]], dim=-1)
+        x = obs[:, OWN_DIM:BASE_OBS_DIM].reshape(-1, N_SLOTS, ENT_DIM)
         valid = x[..., E_VALID] > 0.5
         if self.occupied is None:
             E = self._tokens(x)                                                                # [B,16,d]
@@ -365,6 +371,7 @@ class ViperPolicy(nn.Module):
         if getattr(self, "knockout_head", None) is not None:
             c = c.clone(); c[:, self.knockout_head] = 0
         c = self.wo(c.flatten(-2)) * valid.any(-1, keepdim=True).to(o.dtype)
+        self.last_context = c.detach()                                                          # for the C99 layer comparison
         return self.gru(torch.cat([o, c], dim=-1), h)
 
     def step(self, obs, h):
@@ -510,6 +517,20 @@ class Critic(nn.Module):
             state = dict(state)
             state["net.4.weight"] = w[:1].repeat(self.heads, 1); state["net.4.bias"] = b[:1].repeat(self.heads)
         self.load_state_dict(state)
+
+
+def widen_for_ext(net):
+    """a copy of a brain that also reads the observation extension, its new input weights zero: it acts exactly as the
+    original until it is trained"""
+    assert net.arch == "brain" and not net.ext
+    wide = ViperPolicy.from_config({**net.config(), "ext": True}).to(next(net.parameters()).device)
+    state = dict(net.state_dict())
+    w = torch.zeros_like(wide.o1.weight)
+    w[:, :OWN_DIM] = state["o1.weight"]
+    state["o1.weight"] = w
+    wide.load_state_dict(state)
+    wide.radar_head, wide.commit_head = net.radar_head, net.commit_head
+    return wide
 
 
 def symlog(x):

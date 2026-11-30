@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import torch
 
 from fast import Recorded, no_cache_autocast
-from iface import ACT_BINS, MASK_DIM, NB, LEGACY_BASE_DIM, OWN_DIM, ENT_DIM, A_TGT, A_WPN, A_REF
+from iface import ACT_BINS, MASK_DIM, NB, LEGACY_BASE_DIM, OWN_DIM, BASE_OBS_DIM, ENT_DIM, A_TGT, A_WPN, A_REF
 from models.entity_attention import ViperPolicy, head_mask
 
 warnings.filterwarnings("ignore")
@@ -46,7 +46,7 @@ def inputs(net, T, B, occupancy):
         obs[..., LEGACY_BASE_DIM:] = (torch.rand_like(obs[..., LEGACY_BASE_DIM:]) < 0.6).float()
         obs[..., 65:65 + 15 * 14:14] = (torch.rand(T, B, 15, device="cuda") < chance).float()
     else:
-        obs[..., OWN_DIM::ENT_DIM] = (torch.rand(T, B, 16, device="cuda") < chance).float()
+        obs[..., OWN_DIM:BASE_OBS_DIM:ENT_DIM] = (torch.rand(T, B, 16, device="cuda") < chance).float()
     mask = (torch.rand(B, MASK_DIM, device="cuda") < 0.5).to(torch.uint8)
     mask[:, 0] = 1; mask[:, 17:119:6] = 1; mask[:, 119:306:11] = 1; mask[:, 306] = 1; mask[:, 312] = 1     # >= 1 legal choice
     h0 = torch.randn(B, net.hidden, device="cuda") * 0.3
@@ -59,7 +59,7 @@ def sequence(arch, om, occupancy, **kw):
     obs, _, h0, done = inputs(net, 48, 64, occupancy)
     occ = None
     if arch == "brain":                                                      # the trainer's padded occupied-slot indices
-        valid = (obs[..., OWN_DIM::ENT_DIM] > 0.5).reshape(-1)
+        valid = (obs[..., OWN_DIM:BASE_OBS_DIM:ENT_DIM] > 0.5).reshape(-1)
         found = torch.nonzero(valid).squeeze(1)
         occ = torch.full((found.numel() + 500,), valid.numel(), device="cuda", dtype=torch.long)
         occ[:found.numel()] = found

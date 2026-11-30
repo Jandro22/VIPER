@@ -16,7 +16,9 @@ VM_TGT, VM_WPN, VM_REF, VM_SPEED, VM_CM = 0, 17, 119, 306, 312
 
 N_SLOTS = 16
 OWN_DIM, ENT_DIM = 171, 91
-OBS_DIM = OWN_DIM + N_SLOTS * ENT_DIM                     # 1627
+BASE_OBS_DIM = OWN_DIM + N_SLOTS * ENT_DIM                # 1627: ownship block, then the entity slots
+EXT_VERSION, EXT_DIM = 1, 15                              # appended block: mission one-hot (7), CAS release geometry (8)
+OBS_DIM = BASE_OBS_DIM + EXT_DIM                          # 1642: what the simulator writes
 E_VALID, E_TYPE, N_TYPES = 0, 1, 8
 LEGACY_BASE_DIM = 289
 LEGACY_OBS_DIM = LEGACY_BASE_DIM + MASK_DIM               # 605

@@ -33,7 +33,10 @@ CHECKS = [
     ("navigation lead limit (deg)", yml("iface_nav_lead_limit_deg"), {"header": define("VIPER_NAV_LEAD_LIMIT_DEG"), "iface.py": iface.NAV_LEAD_LIMIT_DEG}),
     ("ownship dim", yml("iface_own_dim"), {"library": lib.OWN_DIM, "iface.py": iface.OWN_DIM}),
     ("entity dim", yml("iface_entity_dim"), {"library": lib.ENT_DIM, "iface.py": iface.ENT_DIM}),
-    ("observation dim", yml("iface_obs_dim"), {"library": lib.OBS_DIM, "iface.py": iface.OBS_DIM}),
+    ("observation dim (base)", yml("iface_obs_dim"), {"library": lib.BASE_OBS_DIM, "iface.py": iface.BASE_OBS_DIM}),
+    ("extension version", yml("iface_ext_version"), {"header": define("VIPER_EXT_VERSION"), "library": lib.EXT_VERSION, "iface.py": iface.EXT_VERSION}),
+    ("extension dim", yml("iface_ext_dim"), {"library": lib.EXT_DIM, "iface.py": iface.EXT_DIM}),
+    ("total observation dim", yml("iface_obs_dim") + yml("iface_ext_dim"), {"library": lib.OBS_DIM, "iface.py": iface.OBS_DIM}),
 ]
 for name, pinned, others in CHECKS:
     bad = {k: v for k, v in others.items() if v != pinned}

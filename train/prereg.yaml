@@ -291,6 +291,23 @@ v3_and_waste: sead_dr1.waste_rate == 0 and sead_dr1.dup_harm_per_ep == 0
 v3_nonregression: traffic_dr1.win >= rung1a-0.02 and bvr_dr1.win >= rung1a-0.02 and wvr_dr1.win >= rung1a-0.02
 v3_report: mixed_dr1.objective_completion
 
+# ===================================================================================================================
+# AMENDMENT 7 - 2026-11-30.  Interface extension, made BEFORE any v3 training run and any training that reads it.
+# Requested by the project owner.  No gate, reference, threshold or evaluation setting changed.
+#
+# A block of 15 inputs is appended after the entity slots (core/include/viper_iface.h): the mission one-hot (7) and, for
+# ground attack, the bomb release geometry (8).  The first 1627 inputs, the action and mask layout and the schema hash are
+# unchanged, so iface_obs_dim above stays the size of that base interface, and every earlier brain, including the shipped
+# pilot and the v3 arm (which does not read the block), sees exactly what it saw before.  A brain that reads the block is
+# exported as VNN5, which declares its version and size.  Such a brain is a new arm and needs its own amendment before
+# any gate run.
+#
+# Record: core/data/dlz_lut.bin, which amendment 6 left unrebuilt, was rebuilt the same day from the current
+# viper_weapons.c.  All table values are bit-identical to the previous file; only the recorded source hash differs, so the
+# environment amendment 6 was written for is unchanged.
+iface_ext_version: 1
+iface_ext_dim: 15
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000
