@@ -8,6 +8,9 @@ build/
 *.lib
 __pycache__/
 bindings/puffer/build/
+# Linux build outputs
+*.so
+bindings/puffer/build_ext.log
 # training checkpoints stay local, except the shipped pilot (weights for the build, .pt for the parity test)
 train/checkpoints/*
 !train/checkpoints/final/
