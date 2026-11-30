@@ -266,6 +266,21 @@ static Shader terrain_shader, unit_shader, blast_shader;
 static int blast_age_loc = -1;
 static Material terrain_material;
 static Mesh terrain_mesh;
+static Mesh sea_skirt;          /* flat sea from the edge of the terrain window to the horizon (real-world terrain only) */
+
+/* the skirt's four rectangles around the window [x0, x1] x [z0, z1] (raylib x east, z south), out to 300 km beyond it;
+ * wound like the terrain mesh, so the face points up */
+static void sea_skirt_build(float x0, float x1, float z0, float z1) {
+    const float R = 300000.0f, ox0 = x0 - R, ox1 = x1 + R, oz0 = z0 - R, oz1 = z1 + R;
+    const float rect[4][4] = { { ox0, ox1, oz0, z0 }, { ox0, ox1, z1, oz1 }, { ox0, x0, z0, z1 }, { x1, ox1, z0, z1 } };
+    float* v = sea_skirt.vertices;
+    for (int r = 0; r < 4; r++) {
+        float xa = rect[r][0], xb = rect[r][1], za = rect[r][2], zb = rect[r][3];
+        const float t[6][2] = { { xa, zb }, { xb, zb }, { xa, za }, { xb, zb }, { xb, za }, { xa, za } };
+        for (int k = 0; k < 6; k++) { *v++ = t[k][0]; *v++ = 0.0f; *v++ = t[k][1]; }
+    }
+    UpdateMeshBuffer(sea_skirt, 0, sea_skirt.vertices, 24 * 3 * (int)sizeof(float), 0);
+}
 static Texture2D terrain_height_tex;
 static int terrain_grid_loc, terrain_water_loc, terrain_water_pass_loc, terrain_time_loc, terrain_light_loc, terrain_sky_loc, terrain_dirty = 1;
 static int terrain_camera_loc=-1, terrain_sun_loc=-1, terrain_fog_loc=-1, terrain_snow_loc=-1, terrain_contour_loc=-1;
@@ -508,6 +523,10 @@ static void renderer_init(void) {
     terrain_mesh.vertices=MemAlloc((unsigned int)(TERRAIN_VERTS*3*sizeof(float)));
     terrain_mesh.normals=MemAlloc((unsigned int)(TERRAIN_VERTS*3*sizeof(float)));
     UploadMesh(&terrain_mesh,true);
+    sea_skirt.vertexCount=24; sea_skirt.triangleCount=8;
+    sea_skirt.vertices=MemAlloc(24*3*sizeof(float)); sea_skirt.normals=MemAlloc(24*3*sizeof(float));
+    for (int k=0;k<24;k++) sea_skirt.normals[3*k+1]=1.0f;
+    UploadMesh(&sea_skirt,true);
     static float empty[TERRAIN_GRID_VERTS];
     terrain_height_tex=LoadTextureFromImage((Image){empty,TERRAIN_STRIDE,TERRAIN_STRIDE,1,PIXELFORMAT_UNCOMPRESSED_R32});
     SetTextureFilter(terrain_height_tex,TEXTURE_FILTER_BILINEAR);
@@ -517,7 +536,7 @@ static void renderer_init(void) {
 
 static void renderer_unload(void) {
     airframe_unload();
-    UnloadMesh(terrain_mesh); UnloadMaterial(terrain_material);
+    UnloadMesh(terrain_mesh); UnloadMesh(sea_skirt); UnloadMaterial(terrain_material);
     /* UnloadMaterial releases terrain_shader in this raylib build. */
     if (IsShaderValid(unit_shader)) UnloadShader(unit_shader);
     if (IsShaderValid(blast_shader)) UnloadShader(blast_shader);
@@ -618,6 +637,7 @@ static void draw_terrain(Vec3 focus, Vector3 camera) {
         UpdateMeshBuffer(terrain_mesh,0,terrain_mesh.vertices,TERRAIN_VERTS*3*(int)sizeof(float),0);
         UpdateMeshBuffer(terrain_mesh,2,terrain_mesh.normals,TERRAIN_VERTS*3*(int)sizeof(float),0);
         UpdateTexture(terrain_height_tex, hgt);
+        { const float W=TERRAIN_CELLS*cell; sea_skirt_build(gy, gy+W, -(gx+W), -gx); }
         terrain_dirty=0; cached_gx=gx; cached_gy=gy;
     }
     Vector3 sun=viewer_sun_dir(); float cam[3]={camera.x,camera.y,camera.z}, sunv[3]={sun.x,sun.y,sun.z};
@@ -643,11 +663,13 @@ static void draw_terrain(Vec3 focus, Vector3 camera) {
     SetShaderValue(terrain_shader,terrain_water_loc,&water,SHADER_UNIFORM_FLOAT);
     SetShaderValue(terrain_shader,terrain_water_pass_loc,&water_pass,SHADER_UNIFORM_INT);
     DrawMesh(terrain_mesh,terrain_material,MatrixIdentity());
+    if (island) DrawMesh(sea_skirt,terrain_material,MatrixIdentity());
     if (water_enabled) {
         water_pass = 1;
         SetShaderValue(terrain_shader,terrain_water_pass_loc,&water_pass,SHADER_UNIFORM_INT);
         BeginBlendMode(BLEND_ALPHA);
         DrawMesh(terrain_mesh,terrain_material,MatrixIdentity());
+        if (island) DrawMesh(sea_skirt,terrain_material,MatrixIdentity());
         EndBlendMode();
         water_pass = 0;
         water=0.0f;

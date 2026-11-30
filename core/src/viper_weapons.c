@@ -92,7 +92,7 @@ static void spawn_missile(ViperEnv* e, int jet, int type, int target, Vec3 mem) 
     m->mem = mem; m->tv_prev = v3(0, 0, 0);
     m->burn_t = MP[type].burn; m->fov = MP[type].fov;
     m->performance_mult = j->weapon_range_mult; m->life_mult = j->weapon_range_mult;
-    m->pk_mult = j->weapon_pk_mult * VIPER_UQ_M(e->uq.jet_pk_mult);
+    m->pk_mult = j->weapon_pk_mult * VIPER_UQ_SIDE(e->uq, j->team, jet_pk_mult);
     m->owner = (int8_t)jet; m->target = (int8_t)target; m->type = (uint8_t)type; m->active = 1; m->team = j->team;
     viper_kc_log(e, KC_LAUNCH, jet, target, type);
 }
@@ -420,7 +420,7 @@ void viper_defenses_step(ViperEnv* e, float dt) {
             sm->state = SAM_RADAR_OFF; sm->timer = sm->blink_off; sm->target = -1; sm->dwell = 0.0f;
             continue;
         }
-        int tgt = -1; float br = 45000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) * VIPER_UQ_M(e->uq.radar_range_mult);
+        int tgt = -1; float br = 45000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) * VIPER_UQ_M(e->uq.sam_radar_range_mult);
         for (int k = 0; k < e->n_jets; k++) {
             const JetState* j = &e->jets[k];
             if (!j->alive || j->team == 1 || j->agl < 30.0f) continue;

@@ -14,6 +14,8 @@
 #include "viper_acmi.h"
 #include "viper_sim.h"
 #include "viper_vmap.h"
+#include "viper_live.h"
+#include "viper_nn.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -54,6 +56,9 @@ typedef struct {
     Py_buffer b_obs, b_mask, b_act, b_rew, b_term, b_trunc, b_final_obs, b_final_mask, b_final_priv;
     Pool* pool;
     ViperAcmi acmi; int acmi_env; uint32_t acmi_last;
+    ViperBrainPilot* blue_pilot;    /* set_pilots: one C99 brain pilot per env for the agents, NULL = actions from Python */
+    ViperBrainPilot* red_pilot;     /* set_pilots: one per env for the red jets (the env's red hook), NULL = scripted */
+    int job;                        /* what the worker pool runs: 0 step, 1 brain actions */
 } Vec;
 
 typedef struct { int next, end; char pad[56]; } HomeBlock;     /* one cache line each */
@@ -68,7 +73,19 @@ struct Pool {
     HomeBlock* home;
 };
 
+/* the C99 brain (the shipped pilot, parity-tested against PyTorch) deciding for every agent of env i from its own sensor
+ * view, written into the shared action buffer: the same path as the game's viper_brain_hook */
+static void brain_env(Vec* v, int i) {
+    ViperEnv* e = &v->envs[i];
+    for (int a = 0; a < v->n_agents; a++) {
+        int32_t* act = e->actions + a * VIPER_ACT_BRANCHES;
+        memset(act, 0, sizeof(int32_t) * VIPER_ACT_BRANCHES);
+        if (e->jets[a].alive) viper_brain_hook(e, a, act, &v->blue_pilot[i]);
+    }
+}
+
 static void step_range_serial(Vec* v, int start, int count) {
+    if (v->job == 1) { for (int i = start; i < start + count; i++) brain_env(v, i); return; }
     for (int i = start; i < start + count; i++) viper_env_step(&v->envs[i]);
 }
 
@@ -167,7 +184,7 @@ static void vec_free(Vec* v) {
     if (!v) return;
     viper_acmi_close(&v->acmi);
     pool_destroy(v->pool);
-    free(v->envs);
+    free(v->envs); free(v->blue_pilot); free(v->red_pilot);
     if (v->b_obs.obj) PyBuffer_Release(&v->b_obs);
     if (v->b_act.obj) PyBuffer_Release(&v->b_act);
     if (v->b_rew.obj) PyBuffer_Release(&v->b_rew);
@@ -529,44 +546,98 @@ static PyObject* py_set_episodes(PyObject* self, PyObject* args) {
         ViperEnv* e = &v->envs[i];
         e->next_episode_seed = ((const uint32_t*)b.buf)[i]; e->next_episode_level = (uint8_t)level;
         viper_env_reset(e); viper_env_write_obs(e);
+        if (v->blue_pilot) memset(v->blue_pilot[i].seen, 0, sizeof v->blue_pilot[i].seen);   /* new episode: fresh memory */
+        if (v->red_pilot) memset(v->red_pilot[i].seen, 0, sizeof v->red_pilot[i].seen);
     }
     PyBuffer_Release(&b);
     Py_RETURN_NONE;
 }
 
-/* set_uq(handle, params float32[n_envs, 11]): per-env epistemic parameters for uncertainty sweeps, in this order:
- * jet_pk_mult, sam_pk_mult, radar_range_mult, ir_range_mult, datalink_drop, wind_err, mass_err, pos_per_km, vel_noise,
- * gimbal_drop, latency.  Multipliers of 0 mean 1; they apply from the next reset (set_episodes restarts the envs). */
+/* ---------------------------------------------------------------- the C99 brain as a pilot (uncertainty sweeps, evaluation) */
+static ViperNN* g_brain;
+
+/* load_brain(path) -> bool: the exported pilot weights (train/checkpoints/final/viper_pilot.bin) for set_pilots */
+static PyObject* py_load_brain(PyObject* self, PyObject* args) {
+    const char* path; if (!PyArg_ParseTuple(args, "s", &path)) return 0;
+    ViperNN* nn = viper_nn_load(path);
+    if (!nn) Py_RETURN_FALSE;
+    if (g_brain) viper_nn_free(g_brain);
+    g_brain = nn;
+    Py_RETURN_TRUE;
+}
+
+/* set_pilots(handle, blue, red, script_modes): blue 1 = brain_actions() flies the agents with the brain; red 1 = the red jets
+ * fly the brain (the env's red hook) instead of the scripted tactician.  script_modes: bit per intent mode handed to the
+ * scripted tactician instead (the game ships 1 << MODE_CAS; 0 = the brain flies everything). */
+static PyObject* py_set_pilots(PyObject* self, PyObject* args) {
+    PyObject* cap; int blue, red; unsigned int modes;
+    if (!PyArg_ParseTuple(args, "OppI", &cap, &blue, &red, &modes)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    if ((blue || red) && !g_brain) { PyErr_SetString(PyExc_RuntimeError, "load_brain first"); return 0; }
+    free(v->blue_pilot); free(v->red_pilot); v->blue_pilot = v->red_pilot = 0;
+    if (blue) v->blue_pilot = (ViperBrainPilot*)calloc((size_t)v->n_envs, sizeof(ViperBrainPilot));
+    if (red) v->red_pilot = (ViperBrainPilot*)calloc((size_t)v->n_envs, sizeof(ViperBrainPilot));
+    if ((blue && !v->blue_pilot) || (red && !v->red_pilot)) return PyErr_NoMemory();
+    for (int i = 0; i < v->n_envs; i++) {
+        if (blue) { viper_brain_pilot_init(&v->blue_pilot[i], g_brain); v->blue_pilot[i].script_modes = modes; }
+        if (red) { viper_brain_pilot_init(&v->red_pilot[i], g_brain); v->red_pilot[i].script_modes = modes; }
+        viper_set_red_hook(&v->envs[i], red ? viper_brain_hook : NULL, red ? &v->red_pilot[i] : NULL);
+    }
+    Py_RETURN_NONE;
+}
+
+/* brain_actions(handle): the brain's decision for every agent, written into the action buffer (then call step) */
+static PyObject* py_brain_actions(PyObject* self, PyObject* args) {
+    PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    if (!v->blue_pilot) { PyErr_SetString(PyExc_RuntimeError, "set_pilots(blue=1) first"); return 0; }
+    Py_BEGIN_ALLOW_THREADS
+    v->job = 1;
+    if (v->pool && v->n_envs > 1) pool_run(v->pool, 0, v->n_envs);
+    else step_range_serial(v, 0, v->n_envs);
+    v->job = 0;
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+/* set_uq(handle, params float32[n_envs, 15]): per-env epistemic parameters for uncertainty sweeps, in this order:
+ * blue_jet_pk_mult, red_jet_pk_mult, sam_pk_mult, blue_radar_range_mult, red_radar_range_mult, sam_radar_range_mult,
+ * blue_ir_range_mult, red_ir_range_mult, datalink_drop, wind_err, mass_err, pos_per_km, vel_noise, gimbal_drop, latency.
+ * Multipliers of 0 mean 1; they apply from the next reset (set_episodes restarts the envs). */
+#define UQ_N 15
 static PyObject* py_set_uq(PyObject* self, PyObject* args) {
     PyObject* cap; Py_buffer b; if (!PyArg_ParseTuple(args, "Oy*", &cap, &b)) return 0;
     Vec* v = get_vec(cap);
-    if (!v || (size_t)b.len != (size_t)v->n_envs * 11 * sizeof(float)) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "bad uq buffer size"); return 0; }
+    if (!v || (size_t)b.len != (size_t)v->n_envs * UQ_N * sizeof(float)) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "bad uq buffer size"); return 0; }
     for (int i = 0; i < v->n_envs; i++) {
-        const float* p = (const float*)b.buf + (size_t)i * 11;
+        const float* p = (const float*)b.buf + (size_t)i * UQ_N;
         ViperEnv* e = &v->envs[i];
-        e->uq.jet_pk_mult = p[0]; e->uq.sam_pk_mult = p[1]; e->uq.radar_range_mult = p[2]; e->uq.ir_range_mult = p[3]; e->uq.datalink_drop = p[4];
-        e->noise.wind_err = p[5]; e->noise.mass_err = p[6]; e->noise.pos_per_km = p[7]; e->noise.vel_noise = p[8]; e->noise.gimbal_drop = p[9];
-        e->noise.latency = (uint8_t)(p[10] < 0 ? 0 : p[10] > 2 ? 2 : (int)(p[10] + 0.5f));
+        e->uq.blue_jet_pk_mult = p[0]; e->uq.red_jet_pk_mult = p[1]; e->uq.sam_pk_mult = p[2];
+        e->uq.blue_radar_range_mult = p[3]; e->uq.red_radar_range_mult = p[4]; e->uq.sam_radar_range_mult = p[5];
+        e->uq.blue_ir_range_mult = p[6]; e->uq.red_ir_range_mult = p[7]; e->uq.datalink_drop = p[8];
+        e->noise.wind_err = p[9]; e->noise.mass_err = p[10]; e->noise.pos_per_km = p[11]; e->noise.vel_noise = p[12]; e->noise.gimbal_drop = p[13];
+        e->noise.latency = (uint8_t)(p[14] < 0 ? 0 : p[14] > 2 ? 2 : (int)(p[14] + 0.5f));
     }
     PyBuffer_Release(&b);
     Py_RETURN_NONE;
 }
 
-/* kill_chain(handle, out float32[n_envs, VIPER_KC_MAX, 5], counts int32[n_envs]): the last finished episode's events per env
- * as (t, kind, actor, subject, weapon) */
+/* kill_chain(handle, out float32[n_envs, VIPER_KC_MAX, 6], counts int32[n_envs]): the last finished episode's events per env
+ * as (t, kind, actor, subject, weapon, side) */
 static PyObject* py_kill_chain(PyObject* self, PyObject* args) {
     PyObject* cap; Py_buffer b, c; if (!PyArg_ParseTuple(args, "Ow*w*", &cap, &b, &c)) return 0;
     Vec* v = get_vec(cap);
-    if (!v || (size_t)b.len != (size_t)v->n_envs * VIPER_KC_MAX * 5 * sizeof(float) || (size_t)c.len != (size_t)v->n_envs * sizeof(int32_t)) {
+    if (!v || (size_t)b.len != (size_t)v->n_envs * VIPER_KC_MAX * 6 * sizeof(float) || (size_t)c.len != (size_t)v->n_envs * sizeof(int32_t)) {
         PyBuffer_Release(&b); PyBuffer_Release(&c); PyErr_SetString(PyExc_ValueError, "bad kill-chain buffer size"); return 0;
     }
     for (int i = 0; i < v->n_envs; i++) {
         const ViperEnv* e = &v->envs[i];
-        float* o = (float*)b.buf + (size_t)i * VIPER_KC_MAX * 5;
+        float* o = (float*)b.buf + (size_t)i * VIPER_KC_MAX * 6;
         ((int32_t*)c.buf)[i] = e->last_kc_n;
         for (int k = 0; k < e->last_kc_n; k++) {
             const ViperKcEvent* ev = &e->last_kc[k];
-            o[5 * k] = ev->t; o[5 * k + 1] = ev->kind; o[5 * k + 2] = ev->actor; o[5 * k + 3] = ev->subject; o[5 * k + 4] = ev->weapon;
+            o[6 * k] = ev->t; o[6 * k + 1] = ev->kind; o[6 * k + 2] = ev->actor; o[6 * k + 3] = ev->subject; o[6 * k + 4] = ev->weapon;
+            o[6 * k + 5] = ev->side;
         }
     }
     PyBuffer_Release(&b); PyBuffer_Release(&c);
@@ -625,8 +696,11 @@ static PyMethodDef methods[] = {
     { "set_dr_scale", py_set_dr_scale, METH_VARARGS, "set_dr_scale(handle, x, reset=0)" },
     { "terrain_query", py_terrain_query, METH_VARARGS, "terrain_query(slot, x0, y0, scale, q, out)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
-    { "set_uq", py_set_uq, METH_VARARGS, "set_uq(handle, params float32[n_envs, 11])" },
-    { "kill_chain", py_kill_chain, METH_VARARGS, "kill_chain(handle, out float32[n_envs, KC_MAX, 5], counts int32[n_envs])" },
+    { "set_uq", py_set_uq, METH_VARARGS, "set_uq(handle, params float32[n_envs, 15])" },
+    { "kill_chain", py_kill_chain, METH_VARARGS, "kill_chain(handle, out float32[n_envs, KC_MAX, 6], counts int32[n_envs])" },
+    { "load_brain", py_load_brain, METH_VARARGS, "load_brain(path) -> bool" },
+    { "set_pilots", py_set_pilots, METH_VARARGS, "set_pilots(handle, blue, red, script_modes)" },
+    { "brain_actions", py_brain_actions, METH_VARARGS, "brain_actions(handle): brain decisions into the action buffer" },
     { "load_vmap", py_load_vmap, METH_VARARGS, "load_vmap(path) -> (name, n, cell, top) or None" },
     { "set_vmap", py_set_vmap, METH_VARARGS, "set_vmap(handle, on)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },

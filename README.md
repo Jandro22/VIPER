@@ -70,24 +70,44 @@ The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wid
 
 ### Uncertainty sweeps
 
-[`train/uq_sweep.py`](train/uq_sweep.py) asks how outcomes change when real-world parameters are uncertain, and which ones matter. It works by varying the simulator's own parameters: missile kill probability (jet-launched and SAM), radar and IR range, datalink loss, track position and velocity error, and sensor latency. All of them are off by default, so normal runs are unchanged. The core also logs each kill chain (detection, launch, hit or miss, kill) with timestamps.
+[`train/uq_sweep.py`](train/uq_sweep.py) asks how outcomes change when real-world parameters are uncertain, and which ones matter. It works by varying the simulator's own parameters:
+
+- missile kill probability, separately for blue jets, red jets and SAMs;
+- radar range, separately for blue jets, red jets and SAM batteries;
+- IR and visual range for each side;
+- datalink loss, track position and velocity error, and sensor latency.
+
+All of them are off by default, so normal runs are unchanged. The core also logs each kill chain (detection, launch, hit or miss, kill), with a timestamp and the actor's side.
+
+Either pilot can fly the blue jet: the scripted tactician, or the shipped neural pilot through its C99 runtime (`--pilot neural`). The neural pilot flies every mission here, including CAS, which the game normally hands to the tactician. `--pilot both` runs the screen for each pilot and reports the neural-minus-scripted difference of every effect. `--red` picks who flies the red jets.
 
 ```powershell
-python train\uq_sweep.py screen --scenario sead --seeds 512
+python train\uq_sweep.py screen --scenario cas --pilot both --seeds 512
 python train\uq_sweep.py sweep --scenario bvr --n 64 --seeds 32 --out build\uq\uq_bvr.json
-python train\uq_sweep.py recover --sweep build\uq\uq_bvr.json --truths 12 --episodes 128
+python train\uq_sweep.py reference --scenario bvr --n 2048 --seeds 16 --out build\uq\ref_bvr.json
+python train\uq_sweep.py recover --sweep build\uq\ref_bvr.json --truths 20 --episodes 128 --stats killchain
 ```
 
 - **`screen`** moves one parameter from its low to its high end on the same seeds and gives each effect with a 95% interval.
 - **`sweep`** runs a Sobol sensitivity analysis. It includes a dummy parameter that changes nothing, so only effects above the noise floor count as drivers.
-- **`recover`** checks whether hidden parameters can be inferred back from observed outcomes (rejection ABC).
+- **`reference`** flies random draws from the priors as a reference set for recovery.
+- **`recover`** checks whether hidden parameters can be inferred back from what is observed (rejection ABC). It can use the outcomes alone, or the outcomes together with the kill-chain statistics (hit rate per side, detection and launch timing).
 
-First results, with scripted pilots on both sides, flown on the laptop:
+Results from the laptop (512 seeds per screen; red flown by the tactician):
 
-- **SEAD:** jet-launched kill probability (the HARMs) drives the win rate, +0.43 ± 0.04 from low to high. SAM kill probability, radar range and sensor noise had no measurable effect on the win rate.
-- **BVR:** only missile kill probability (+0.06 ± 0.03 win, +0.11 ± 0.03 own losses, since both sides' jets fire) and IR range register. The fight is mostly decided by chance at this scale.
-- **Sobol on BVR:** epistemic shares of 0–10% and a noise floor near 1, so it ranks nothing yet. Separating these small effects needs far more episodes than a laptop run.
-- **Recovery:** true parameters fall inside the 90% interval about 90% of the time, but the posteriors are barely narrower than the priors. The outcomes carry little information about these parameters.
+- **CAS:** the neural pilot's gap is not a sensor problem.
+  - None of the parameters affect the scripted pilot, and sensor noise, latency and datalink loss have exactly zero effect on either pilot.
+  - The one parameter that moves the neural pilot is its visual range. Below about 0.8 times the default it never finds the convoy (2.6% wins at 0.6 times). Above the default it gains nothing: 0.39 at 1.0 times, 0.34 at 2.0 times.
+  - So its 38% against the tactician's 94% (at the same seeds) comes from the policy, not from what it can see.
+- **SEAD:** the HARMs' kill probability decides the fight, about +0.43 win from low to high for both pilots. SAM kill probability has no effect on the win rate.
+  - The kill-chain log shows why. The SAMs do fire in about 40% of episodes, but the scripted jet defeats 268 of 272 SAM missiles by manoeuvre before any reach the fuze, and kill probability is only rolled at the fuze.
+  - The neural pilot draws far fewer SAM shots (0.35 per episode against 1.03), and a few more of them hit.
+- **BVR:** the neural pilot wins more often (0.49 against 0.27) and responds more to its own missiles' kill probability (+0.16 win against +0.09).
+  - Red's kill probability cuts the neural pilot's win rate more than the scripted one's (−0.10 against −0.03).
+  - Radar range moves the first detection by only about 0.3 s: the fights start inside detection range, so the search phase hardly plays a part.
+- **Recovery:** with 2048 reference draws, posteriors are calibrated (the truth falls inside the 90% interval 75–100% of the time) but no narrower than the priors, whether the outcomes alone or the kill-chain statistics are used.
+  - A linear fit across the draws explains at most 12% of any statistic's variance, and 0–3% for the hit rates and timings.
+  - These BVR fights barely respond to the parameters, so no choice of statistic can recover them. The 5–35% narrowing of earlier small runs (64 reference samples) was sampling noise.
 
 These describe this simulator under these priors. They are not predictions about real systems.
 
@@ -111,7 +131,7 @@ Missile cam, held with Space, following an AIM-9X:
 - **Missile cam:** hold Space to follow a launched missile.
 - **Replay theater:** hologram view, 3D director, chase cameras for each side, and free orbit, with play, pause and 1×/2×/4× speed.
 
-Every fight takes place over the **Isle of Man**. The terrain is real elevation data from the open Copernicus GLO-30 model, resampled to a 40 m grid covering 54 km × 54 km, with Snaefell (617 m) as its highest point and open sea beyond the coast. `--procedural` brings back the generated mountains. To build a `.vmap` for another area from a GLO-30 tile, use `tools/build_vmap.py`. In Python, `env.use_island()` puts the CPU training scenarios on the island: SAM sites and CAS targets are placed on land. The CUDA simulator keeps its procedural terrain.
+Every fight takes place over the **Isle of Man**. The terrain is real elevation data from the open Copernicus GLO-30 model, resampled to a 40 m grid covering 54 km × 54 km, with Snaefell (617 m) as its highest point and open sea beyond the coast. `--procedural` brings back the generated mountains. The cumulus deck sits at 6,000–7,800 m, above the altitude where fights begin, so the island stays in view. `--cloud-base` and `--cloud-thick` move it (a base of 0 turns it off). To build a `.vmap` for another area from a GLO-30 tile, use `tools/build_vmap.py`. In Python, `env.use_island()` puts the CPU training scenarios on the island: SAM sites and CAS targets are placed on land. The CUDA simulator keeps its procedural terrain.
 
 ## Controls
 

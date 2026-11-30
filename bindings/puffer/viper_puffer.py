@@ -120,6 +120,23 @@ class ViperVecEnv:
     def scenario_of(self):
         return np.array(vb.scenario_of(self._h))
 
+    # ---- the C99 neural pilot (the shipped weights, parity-tested against PyTorch) ----
+    MODE_CAS = 5                     # viper_types.h: TAKEOFF_TRANSIT, LAND, ESCORT, ENGAGE_AIR, SEAD, CAS, RTB
+
+    def use_brain(self, blue=True, red=False, script_cas=False, path=None):
+        """fly the agents (blue: then step with brain_actions()) and/or the red jets with the C99 brain.  script_cas=True hands
+        CAS runs to the scripted tactician, as the game does; False makes the brain fly every mission."""
+        if blue or red:
+            p = path or os.path.join(ROOT, "train", "checkpoints", "final", "viper_pilot.bin")
+            if not vb.load_brain(p):
+                raise FileNotFoundError(p)
+        vb.set_pilots(self._h, bool(blue), bool(red), (1 << self.MODE_CAS) if script_cas else 0)
+
+    def brain_actions(self):
+        """the brain's actions for every agent (also left in self.actions, so step() with no argument flies them)"""
+        vb.brain_actions(self._h)
+        return self.actions
+
     # ---- real-world terrain ----
     def use_island(self, on=True, path=None):
         """fly combat episodes over the Isle of Man (core/data/isle_of_man.vmap, or another .vmap) from the next reset."""
@@ -130,17 +147,19 @@ class ViperVecEnv:
         vb.set_vmap(self._h, bool(on))
 
     # ---- uncertainty sweeps (train/uq_sweep.py) ----
-    UQ_PARAMS = ("jet_pk_mult", "sam_pk_mult", "radar_range_mult", "ir_range_mult", "datalink_drop",
+    UQ_PARAMS = ("blue_jet_pk_mult", "red_jet_pk_mult", "sam_pk_mult", "blue_radar_range_mult", "red_radar_range_mult",
+                 "sam_radar_range_mult", "blue_ir_range_mult", "red_ir_range_mult", "datalink_drop",
                  "wind_err", "mass_err", "pos_per_km", "vel_noise", "gimbal_drop", "latency")
 
     def set_uq(self, params):
-        """params float32 [num_envs, 11] in UQ_PARAMS order (multipliers of 0 = 1); used from the next reset."""
+        """params float32 [num_envs, 15] in UQ_PARAMS order (multipliers of 0 = 1); used from the next reset."""
         vb.set_uq(self._h, np.ascontiguousarray(params, dtype=np.float32))
 
     def kill_chain(self):
-        """the last finished episode's kill-chain events per env: (events [num_envs, KC_MAX, 5] as t, kind, actor, subject,
-        weapon; counts [num_envs]).  kind: 1 detect, 2 launch, 3 hit, 4 miss, 5 kill."""
-        out = np.zeros((self.num_envs, vb.KC_MAX, 5), dtype=np.float32)
+        """the last finished episode's kill-chain events per env: (events [num_envs, KC_MAX, 6] as t, kind, actor, subject,
+        weapon, side; counts [num_envs]).  kind: 1 detect, 2 launch, 3 hit, 4 miss, 5 kill.  side: 0 blue jet, 1 red jet,
+        2 SAM, 255 unknown.  A count of KC_MAX means the log filled up and later events were dropped."""
+        out = np.zeros((self.num_envs, vb.KC_MAX, 6), dtype=np.float32)
         n = np.zeros(self.num_envs, dtype=np.int32)
         vb.kill_chain(self._h, out, n)
         return out, n

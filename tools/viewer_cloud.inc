@@ -47,7 +47,8 @@ static float cloud_density_at(Vector3 p, float time) {
     const float R = 6371000.0f;
     float len = sqrtf(p.x * p.x + (p.y + R) * (p.y + R) + p.z * p.z);
     float alt = (2.0f * R * p.y + p.x * p.x + p.y * p.y + p.z * p.z) / (len + R);
-    float h = (alt - 1600.0f) / 1800.0f;
+    if (g_cloud_base <= 0.0f) return 0;
+    float h = (alt - g_cloud_base) / g_cloud_thick;
     if (h <= 0 || h >= 1) return 0;
     float qx = p.x * .00032f + time * .003f, qy = p.y * .00032f, qz = p.z * .00032f + time * .001f;
     float wx = qx * .47f, wy = qz * .47f, wz = 2.0f, weather = 0, amp = .55f;

@@ -225,8 +225,7 @@ static void render_world(Camera3D cam, Vec3 focus, int hidden_jet) {
     if (fx_ready) {
         EndMode3D();
         EndTextureMode();
-        fx_cloud_render(cam);
-        fx_cloud_composite();
+        if (g_cloud_base > 0.0f) { fx_cloud_render(cam); fx_cloud_composite(); }
         BeginTextureMode(scene_rt);
         BeginMode3D(cam);
         fx_draw(cam);
@@ -385,6 +384,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
         else if (!strcmp(argv[i], "--procedural")) procedural = 1;        /* the generated mountains instead of the Isle of Man */
+        else if (!strcmp(argv[i], "--cloud-base") && i + 1 < argc) g_cloud_base = (float)atof(argv[++i]);   /* m; 0 = no deck */
+        else if (!strcmp(argv[i], "--cloud-thick") && i + 1 < argc) g_cloud_thick = fmaxf(100.0f, (float)atof(argv[++i]));
         else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];
         else if (!strcmp(argv[i], "--test-transitions")) test_tr = 1;

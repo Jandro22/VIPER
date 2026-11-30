@@ -48,7 +48,7 @@ static const char* SKY_FS =
 
 static const char* CLOUD_FS =
     "#version 330\n in vec2 fragTexCoord; out vec4 finalColor;\n"
-    "uniform sampler2D uDepth,uTerrain; uniform vec3 uFwd,uRight,uUp,uCam,uSun,uSunCol,uZenith,uHorizon; uniform vec2 uTan,uGrid; uniform float uTime;\n"
+    "uniform sampler2D uDepth,uTerrain; uniform vec3 uFwd,uRight,uUp,uCam,uSun,uSunCol,uZenith,uHorizon; uniform vec2 uTan,uGrid; uniform float uTime,uBase,uThick;\n"
     /* the sky shader's clear-air colour along this ray (without sun disc or cirrus), the colour distant tops fade into */
     "vec3 airlight(vec3 d){vec3 sun=normalize(uSun);float mu=clamp(dot(d,sun),-1.,1.),zen=max(d.y,.012),sunH=max(sun.y,.025);"
     " float rayPhase=.05968*(1.+mu*mu),mie=.00902/pow(1.8836-1.88*mu,1.5);float optical=1./max(.08,zen+.15),sunset=exp(-sunH*5.5);"
@@ -66,10 +66,10 @@ static const char* CLOUD_FS =
     "vec3 gradient(vec3 p){return fract(hash13(p)*vec3(1.,7.31,19.17))*2.-1.;}\n"
     "float perlin(vec3 p){vec3 i=floor(p),f=fract(p),s=f*f*f*(f*(f*6.-15.)+10.);float v=0.;\n"
     " for(int j=0;j<8;j++){vec3 k=vec3(j&1,(j>>1)&1,(j>>2)&1);vec3 w=mix(1.-s,s,k);v+=w.x*w.y*w.z*dot(gradient(i+k),f-k);}return v;}\n"
-    "float shape(vec3 p){float h=(altitude(p)-1600.)/1800.; if(h<=0.||h>=1.)return 0.;vec3 q=p*.00032+vec3(uTime*.003,0.,uTime*.001);float weather=fbm(vec3(q.xz*.47,2.));float profile=smoothstep(0.,.09,h)*(1.-smoothstep(.50,1.,h));return profile*smoothstep(.541,.741,weather*.72+n3(q*1.7)*.31+n3(q*4.3+7.)*.14);}\n"
+    "float shape(vec3 p){float h=(altitude(p)-uBase)/uThick; if(h<=0.||h>=1.)return 0.;vec3 q=p*.00032+vec3(uTime*.003,0.,uTime*.001);float weather=fbm(vec3(q.xz*.47,2.));float profile=smoothstep(0.,.09,h)*(1.-smoothstep(.50,1.,h));return profile*smoothstep(.541,.741,weather*.72+n3(q*1.7)*.31+n3(q*4.3+7.)*.14);}\n"
     "float hg(float mu,float g){return (1.-g*g)/(12.566*pow(1.+g*g-2.*g*mu,1.5));}\n"
     "void main(){vec2 uv=fragTexCoord,p=uv*2.-1.;p.y=-p.y;vec3 rd=normalize(uFwd+p.x*uTan.x*uRight+p.y*uTan.y*uUp);\n"
-    " vec2 outer=sphere(uCam,rd,3400.),inner=sphere(uCam,rd,1600.);float a=max(outer.x,0.),b=min(outer.y,90000.);\n"
+    " vec2 outer=sphere(uCam,rd,uBase+uThick),inner=sphere(uCam,rd,uBase);float a=max(outer.x,0.),b=min(outer.y,90000.);\n"
     " if(inner.y>inner.x){if(inner.x>a)b=min(b,inner.x);else if(inner.y>a)a=inner.y;}\n"
     " float raw=texture(uDepth,vec2(uv.x,1.-uv.y)).r;float eye=raw>0.?240000./mix(120000.,2.,raw):120000.;b=min(b,eye/max(dot(rd,uFwd),.08));\n"
     " if(b<=a){finalColor=vec4(0);return;}float ign=fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));vec3 haze=airlight(rd);\n"
@@ -77,12 +77,12 @@ static const char* CLOUD_FS =
     " for(int i=0;i<30;i++){float t=a+(float(i)+ign)*ds;vec3 pos=uCam+rd*t;vec2 tile=((pos.xz-uGrid)*vec2(1,-1)/200.+.5)/384.;\n"
     "  if(raw<=0.&&all(greaterThanEqual(tile,vec2(0)))&&all(lessThanEqual(tile,vec2(1)))&&pos.y<texture(uTerrain,tile).r)break;\n"
     "  float d=shape(pos);if(d<.055)continue;\n"
-    "  vec3 q=pos*.0015+vec3(uTime*.014,0.,0.);float h=clamp((altitude(pos)-1600.)/1800.,0.,1.);\n"
+    "  vec3 q=pos*.0015+vec3(uTime*.014,0.,0.);float h=clamp((altitude(pos)-uBase)/uThick,0.,1.);\n"
     "  float billows=perlin(q*.63)*.36+(1.-cell(q*.58))*.24;\n"
     "  float far=smoothstep(10000.,26000.,t);float fine=far<1.?mix(cell(q*5.1),.50,far):.50;float coarse=far<1.?mix(cell(q*2.),.50,far):.50;float erosion=coarse*.16+fine*mix(.08,.20,h);\n"
     "  d=smoothstep(.08,.53,d+billows-erosion)*(1.-smoothstep(45000.,90000.,t));if(d<.001)continue;\n"
     "  float od=0.;for(int j=0;j<4;j++){vec3 offset=sun*(float(j)+.5)*290.;float local=n3((pos+offset)*.000544);\n"
-    "   float height=h+offset.y/1800.;od+=max(0.,d+(local-.5)*.43)*smoothstep(0.,.1,height)*(1.-smoothstep(.65,1.,height))*1.12;}\n"
+    "   float height=h+offset.y/uThick;od+=max(0.,d+(local-.5)*.43)*smoothstep(0.,.1,height)*(1.-smoothstep(.65,1.,height))*1.12;}\n"
     "  float light=max(exp(-od),.25*exp(-od*.25));\n"
     "  vec3 c=vec3(.24,.37,.60)+uSunCol*light*(.78+phase)*vec3(1.14,1.02,.88);c=mix(c,haze,.88*smoothstep(14000.,62000.,t));\n"
     "  float opacity=1.-exp(-d*ds*.00145*exp(-pow(t/30000.,2.)));sum+=T*opacity*c;T*=1.-opacity;if(T<.04)break;}finalColor=vec4(sum,1.-T);}\n";
@@ -181,10 +181,13 @@ static Shader sky_sh, cloud_sh, bb_sh, bright_sh, blur_sh, comp_sh; static int L
 static Mesh quad_mesh; static Material bb_mat;
 static RenderTexture2D scene_rt, bloom_a, bloom_b, cloud_rt, cloud_near_rt, *cloud_out;
 static float g_cloud_density;      /* smoothed 0..1 at the camera (viewer_cloud.inc) */
+/* the cumulus deck, m above sea level: its base and thickness (--cloud-base, --cloud-thick; a base of 0 turns it off).  Above
+ * the opening altitude of a fight by default, so the ground stays in view; one place to set for weather and visibility later. */
+static float g_cloud_base = 6000.0f, g_cloud_thick = 1800.0f;
 static int fx_ready, fx_w, fx_h, bloom_on = 1;
 static int L_sky[10], L_bb[8], L_thr, L_dir, L_ribbon_time;
 static float fx_time;
-static int L_cloud[13];
+static int L_cloud[15];
 static Shader ribbon_sh;
 static const char* RIBBON_FS =
     "#version 330\n"
@@ -252,8 +255,9 @@ static void fx_init(void) {
     if (!IsShaderValid(sky_sh) || !IsShaderValid(cloud_sh) || !IsShaderValid(bb_sh) || !IsShaderValid(bright_sh) || !IsShaderValid(blur_sh) || !IsShaderValid(comp_sh) || !IsShaderValid(cloud_up_sh) || !IsShaderValid(cloud_dn_sh)) { fprintf(stderr, "fx shader compile failed: effects off\n"); return; }
     const char* sk[10] = { "uFwd", "uRight", "uUp", "uSun", "uZenith", "uHorizon", "uSunCol", "uTan", "uCam", "uTime" };
     for (int k = 0; k < 10; k++) L_sky[k] = GetShaderLocation(sky_sh, sk[k]);
-    const char* ck[13] = { "uFwd", "uRight", "uUp", "uCam", "uSun", "uSunCol", "uTan", "uTime", "uDepth", "uTerrain", "uGrid", "uZenith", "uHorizon" };
-    for (int k = 0; k < 13; k++) L_cloud[k] = GetShaderLocation(cloud_sh, ck[k]);
+    const char* ck[15] = { "uFwd", "uRight", "uUp", "uCam", "uSun", "uSunCol", "uTan", "uTime", "uDepth", "uTerrain", "uGrid", "uZenith", "uHorizon",
+                           "uBase", "uThick" };
+    for (int k = 0; k < 15; k++) L_cloud[k] = GetShaderLocation(cloud_sh, ck[k]);
     L_dn_depth = GetShaderLocation(cloud_dn_sh, "uDepth"); L_dn_low = GetShaderLocation(cloud_dn_sh, "uLow");
     const char* bk[8] = { "uCamRight", "uCamUp", "uCamPos", "uSun", "uSunCol", "uAmbSky", "uFog", "uTime" };
     for (int k = 0; k < 8; k++) L_bb[k] = GetShaderLocation(bb_sh, bk[k]);
@@ -607,6 +611,7 @@ static void fx_cloud_render(Camera3D cam) {
     set3(cloud_sh,L_cloud[11],PRESETS[preset_i].zenith);set3(cloud_sh,L_cloud[12],PRESETS[preset_i].horizon);
     SetShaderValue(cloud_sh,L_cloud[6],tn,SHADER_UNIFORM_VEC2);SetShaderValue(cloud_sh,L_cloud[7],&fx_time,SHADER_UNIFORM_FLOAT);
     SetShaderValue(cloud_sh,L_cloud[10],&terrain_grid_origin,SHADER_UNIFORM_VEC2);
+    SetShaderValue(cloud_sh,L_cloud[13],&g_cloud_base,SHADER_UNIFORM_FLOAT);SetShaderValue(cloud_sh,L_cloud[14],&g_cloud_thick,SHADER_UNIFORM_FLOAT);
     cloud_out = g_cloud_density > .22f ? &cloud_near_rt : &cloud_rt;
     BeginTextureMode(*cloud_out);ClearBackground(BLANK);BeginBlendMode(BLEND_ALPHA_PREMULTIPLY);BeginShaderMode(cloud_sh);
     SetShaderValueTexture(cloud_sh,L_cloud[8],scene_rt.depth);

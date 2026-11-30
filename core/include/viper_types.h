@@ -299,13 +299,17 @@ typedef struct {                       /* sensor / track error model hooks: all 
 /* Epistemic parameters for uncertainty sweeps (train/uq_sweep.py).  Zero means "the default" (a multiplier of 1, no drop),
  * so a zero-initialised env behaves exactly as before and the defaults cost no random draws. */
 typedef struct {
-    float jet_pk_mult;       /* kill probability of missiles fired by jets (AIM-9X, AIM-120, HARM), times the DR value */
-    float sam_pk_mult;       /* kill probability of SAM missiles */
-    float radar_range_mult;  /* radar detection range */
-    float ir_range_mult;     /* IR and visual detection range */
-    float datalink_drop;     /* probability per FCC tick that a jet's tracks are not shared with its team */
+    float blue_jet_pk_mult, red_jet_pk_mult;           /* kill probability of missiles fired by each side's jets (AIM-9X,
+                                                          AIM-120, HARM), times the DR value */
+    float sam_pk_mult;                                 /* kill probability of SAM missiles */
+    float blue_radar_range_mult, red_radar_range_mult; /* each side's jet radar detection range */
+    float sam_radar_range_mult;                        /* SAM battery search range */
+    float blue_ir_range_mult, red_ir_range_mult;       /* each side's IR and visual detection range */
+    float datalink_drop;                               /* probability per FCC tick that a jet's tracks are not shared */
 } ViperUQ;
 #define VIPER_UQ_M(x) ((x) > 0.0f ? (x) : 1.0f)
+/* a side's multiplier: team 0 is blue, anything else red */
+#define VIPER_UQ_SIDE(uq, team, f) ((team) == 0 ? VIPER_UQ_M((uq).blue_##f) : VIPER_UQ_M((uq).red_##f))
 
 /* Kill-chain events of one episode: when each step of find -> launch -> outcome happened. */
 enum { KC_DETECT = 1, KC_LAUNCH = 2, KC_HIT = 3, KC_MISS = 4, KC_KILL = 5 };
@@ -317,6 +321,8 @@ typedef struct {
     uint8_t actor;           /* who detected / fired / killed */
     uint8_t subject;         /* entity code of the target (jets 0..7, SAMs ENT_SAM0 + s), 255 none */
     uint8_t weapon;          /* MSL_* type, 255 for detections and kills */
+    uint8_t side;            /* the actor's side: 0 blue jet, 1 red jet, 2 SAM battery, 255 unknown */
+    uint8_t pad_[3];
 } ViperKcEvent;
 
 /* ---- environment (allocated statically by the host) ---- */

@@ -145,7 +145,8 @@ static int run_shot(const char* path, const char* state, int mode, int diff, flo
     Vector3 dive = { 0 };
     if (IS("dive")) {
         Vector3 o = ned2r(env.jets[0].rb.pos); float best = 0;
-        for (int a = -40; a <= 40; a++) for (int b = -40; b <= 40; b++) for (float y = 1900; y <= 2700; y += 200) {
+        for (int a = -40; a <= 40; a++) for (int b = -40; b <= 40; b++)
+        for (float y = g_cloud_base + .17f * g_cloud_thick; y <= g_cloud_base + .61f * g_cloud_thick; y += .11f * g_cloud_thick) {
             Vector3 c = { o.x + a * 300.0f, y, o.z + b * 300.0f };
             float d = cloud_density_at(c, fx_time) + cloud_density_at((Vector3){ c.x, c.y, c.z - 250 }, fx_time);
             if (d > best) { best = d; dive = (Vector3){ c.x, c.y, c.z + 40 }; }

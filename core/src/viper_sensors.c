@@ -49,7 +49,7 @@ int viper_radar_sees(const ViperEnv* e, int jet, Vec3 tp, Vec3 tv, float rcs) {
     Vec3 rel = v3sub(tp, j->rb.pos);
     float r = v3len(rel);
     if (r < 1.0f) return 0;
-    float rmax = RADAR_R0 * sqrtf(sqrtf(rcs)) * VIPER_UQ_M(e->uq.radar_range_mult);
+    float rmax = RADAR_R0 * sqrtf(sqrtf(rcs)) * VIPER_UQ_SIDE(e->uq, j->team, radar_range_mult);
     if (r > rmax) return 0;
     Vec3 b = qrot_inv(j->rb.q, rel);
     if (b.x <= 0.0f) return 0;
@@ -75,7 +75,7 @@ void viper_sensors_update(ViperEnv* e) {
             if (!viper_entity(e, c, j->team, &p, &v, &rcs, &kind)) continue;
             float r = v3len(v3sub(p, j->rb.pos));
             int seen = 0;
-            const float optic = VIPER_UQ_M(e->uq.ir_range_mult);
+            const float optic = VIPER_UQ_SIDE(e->uq, j->team, ir_range_mult);
             switch (kind) {
             case EK_ENEMY_JET: case EK_TRAFFIC: case EK_MISSILE:
                 seen = viper_radar_sees(e, i, p, v, rcs);

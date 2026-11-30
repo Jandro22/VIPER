@@ -23,6 +23,7 @@ static inline void viper_kc_log(ViperEnv* e, int kind, int actor, int subject, i
     ViperKcEvent* k = &e->kc[e->kc_n++];
     k->t = e->time_s; k->kind = (uint8_t)kind;
     k->actor = (uint8_t)(actor < 0 ? 255 : actor); k->subject = (uint8_t)(subject < 0 ? 255 : subject); k->weapon = (uint8_t)(weapon < 0 ? 255 : weapon);
+    k->side = (uint8_t)(actor >= 0 && actor < VIPER_MAX_JETS ? (e->jets[actor].team ? 1 : 0) : actor >= VIPER_KC_SAM_ACTOR && actor < 255 ? 2 : 255);
 }
 
 /* entity view (jets, SAMs, ground, traffic, missiles) */
