@@ -6,6 +6,7 @@
   2. Free-running report: the plain C core (Python extension) started from the same seeds; observations within 3e-2 and masks
      identical over the first 15 decisions, and the first divergence step beyond that (closed-loop flight dynamics amplify
      round-off).
+  3. The same two checks over the Isle of Man (BVR, SEAD, CAS): real terrain, land placement and exact line of sight on the GPU.
 usage: python tests/test_cuda_env_equivalence.py [n_envs=64] [steps=100]"""
 import os
 import sys
@@ -31,9 +32,14 @@ fails = 0
 dll = _lib()
 
 
-def run(scn, level=2, seed=11):
+def run(scn, level=2, seed=11, island=False):
     gpu = GpuVecEnv(N, scn, level, seed=seed)
     cpu = ViperVecEnv(N, 1, SCENARIOS[scn], level, seed=seed, num_threads=8)
+    if island:                       # both restart every env over the Isle of Man, the same way (viper_env_reset)
+        gpu.use_island(True)
+        cpu.use_island(True)
+        cpu.set_dr_scale(1.0, reset=True)
+        torch.cuda.synchronize()
     sz = dll.viper_cuda_env_sizeof()
     host = np.zeros((N, sz), dtype=np.uint8)
     dll.viper_cuda_env_init_host(host.ctypes.data, N, seed, SCENARIOS[scn], level)
@@ -93,11 +99,13 @@ def run(scn, level=2, seed=11):
     return worst_s, worst_o, worst_r, mask_bad, n_cmp, first_o
 
 
-for scn in ("traffic", "bvr", "wvr", "sead", "cas"):
-    ws, wo, wr, mb, nc, fo = run(scn)
+cases = [(s, False) for s in ("traffic", "bvr", "wvr", "sead", "cas")] + [(s, True) for s in ("bvr", "sead", "cas")]
+for scn, island in cases:
+    ws, wo, wr, mb, nc, fo = run(scn, island=island)
     frac = nc[1] / max(1, nc[0])
     ok = frac <= 1e-3 and wo <= 3e-2 and mb == 0
     fails += 0 if ok else 1
+    scn = scn + ("+isle" if island else "")
     print(f"[{'PASS' if ok else 'FAIL'}] {scn:8s} same-state: {nc[0] - nc[1]}/{nc[0]} env-decisions within tolerance (outliers {frac:.2e}, limit 1e-3; worst {ws:.2f} x tol) | "
           f"free-running vs C core, first {CHECK}: obs diff {wo:.2e} (tol 3e-2), reward diff {wr:.2e}, mask bytes differing {mb}; first obs divergence at decision {fo} of {STEPS}")
 print("CPU/CUDA EQUIVALENCE:", "PASS" if not fails else f"FAIL ({fails})")

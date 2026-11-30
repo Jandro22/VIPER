@@ -35,7 +35,7 @@ jobs:
           # test_fpec has its own job below. test_dlz_drift is left out: it fails until core/data/dlz_lut.bin is
           # rebuilt on a CUDA machine (tools/build_dlz.ps1) from the current viper_weapons.c.
           $tests = "test_physics_sanity", "test_weapons", "test_mouseaim", "test_acas", "test_campaign", "test_scenarios",
-                   "test_live_harness", "test_fcc", "test_l0_golden", "test_express", "test_missions", "test_a2a_smoke"
+                   "test_live_harness", "test_fcc", "test_l0_golden", "test_express", "test_missions", "test_a2a_smoke", "test_terrain_los"
           $failed = @()
           foreach ($t in $tests) {
             Write-Host "::group::$t"

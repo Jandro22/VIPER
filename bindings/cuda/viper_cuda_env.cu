@@ -13,6 +13,7 @@
 
 __device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * VIPER_TERRAIN_N];   // device mirror of the shared terrain pool
 __device__ float viper_dlz_table_dev[DLZ_SIZE];                                                    // device mirror of the DLZ table
+__device__ ViperRealTerrain viper_real_terrain_dev;                                                // device copy of the real terrain (pointers into device memory)
 #include "gen/viper_aero.c"
 #include "gen/viper_gear.c"
 #include "gen/viper_flcs.c"
@@ -27,6 +28,7 @@ __device__ float viper_dlz_table_dev[DLZ_SIZE];                                 
 #include "gen/viper_scenarios.c"
 #include "gen/viper_autopilot.c"
 #include "gen/viper_env.c"
+#include "../../core/src/viper_vmap.c"   // host loader: fills viper_real_terrain_host, copied to the device below
 
 #ifdef _WIN32
 #define VEXPORT extern "C" __declspec(dllexport)
@@ -71,6 +73,43 @@ VEXPORT int viper_cuda_env_setup(const char* dlz_path) {
     return (int)cudaDeviceSetLimit(cudaLimitStackSize, 40960);   // default per-thread stack is far too small for env_step
 }
 VEXPORT unsigned viper_cuda_env_schema(void) { return viper_schema_hash(); }
+
+// real-world terrain: load a .vmap on the host (host-side init and scenario code use it there) and mirror heights and the
+// block-maximum pyramid into device memory.  0 on success.
+static float *g_real_h_dev, *g_real_max_dev;
+VEXPORT int viper_cuda_env_load_vmap(const char* path) {
+    if (!viper_vmap_load(path)) return -1;
+    const ViperRealTerrain* R = &viper_real_terrain_host;
+    size_t nh = (size_t)R->n * R->n, nm = (size_t)R->mn * R->mn;
+    cudaFree(g_real_h_dev); cudaFree(g_real_max_dev); g_real_h_dev = g_real_max_dev = 0;
+    if (cudaMalloc(&g_real_h_dev, nh * sizeof(float)) != cudaSuccess || cudaMalloc(&g_real_max_dev, nm * sizeof(float)) != cudaSuccess) return -2;
+    if (cudaMemcpy(g_real_h_dev, R->h, nh * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -3;
+    if (cudaMemcpy(g_real_max_dev, R->hmax, nm * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -3;
+    ViperRealTerrain D = *R; D.h = g_real_h_dev; D.hmax = g_real_max_dev;
+    return cudaMemcpyToSymbol(viper_real_terrain_dev, &D, sizeof D) == cudaSuccess ? 0 : -4;
+}
+
+// episodes over the real terrain (and exact line of sight on every terrain) from now on; reset restarts every env
+__global__ void k_vmap(ViperEnv* envs, int n, int on, int los, int reset) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    envs[i].use_vmap = (uint8_t)on; envs[i].terrain_los = (uint8_t)los;
+    if (reset) { viper_env_reset(&envs[i]); viper_env_write_obs(&envs[i]); envs[i].tick = 0; }
+}
+VEXPORT int viper_cuda_env_set_vmap(void* envs, int n, int on, int los, int reset, void* stream) {
+    k_vmap<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, on, los, reset); return (int)cudaGetLastError();
+}
+__global__ void k_sep(ViperEnv* envs, int n, float lo, float hi) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { envs[i].sep_min = lo; envs[i].sep_max = hi; }
+}
+VEXPORT int viper_cuda_env_set_separation(void* envs, int n, float lo, float hi, void* stream) {
+    k_sep<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, lo, hi); return (int)cudaGetLastError();
+}
+VEXPORT void viper_cuda_env_set_vmap_host(void* host_envs, int n, int on, int los) {
+    ViperEnv* E = (ViperEnv*)host_envs;
+    for (int i = 0; i < n; i++) { E[i].use_vmap = (uint8_t)on; E[i].terrain_los = (uint8_t)los; }
+}
 
 // host path: initialise N envs with the (annotated) CPU code, then copy to the device and bind buffers
 VEXPORT void viper_cuda_env_init_host(void* host_envs, int n, unsigned seed, int scenario, int curriculum) {

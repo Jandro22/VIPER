@@ -82,8 +82,31 @@ void viper_terrain_pool_init(void) {
 #endif
 }
 
+ViperRealTerrain viper_real_terrain_host;         /* filled by viper_vmap_load */
+
+const ViperRealTerrain* viper_real_terrain(void) {
+#ifdef __CUDA_ARCH__
+    return &viper_real_terrain_dev;
+#else
+    return &viper_real_terrain_host;
+#endif
+}
+
+void viper_world_use_real(ViperWorld* w) {
+    const ViperRealTerrain* R = viper_real_terrain();
+    if (!R->h) return;
+    w->terrain_id = VIPER_TERRAIN_REAL; w->heightmap = 0;
+    w->hm_n = R->n; w->hm_cell = R->cell; w->hm_x0 = R->x0; w->hm_y0 = R->y0;
+    w->hm_scale = 1.0f; w->ground_elev = 0.0f; w->los_mode = 1;
+}
+
 static const float* world_hm(const ViperWorld* w) {
+    if (w->terrain_id == VIPER_TERRAIN_REAL) return viper_real_terrain()->h;
     return w->terrain_id > 0 ? viper_terrain_slot(w->terrain_id) : w->heightmap;
+}
+
+int viper_real_is_land(const ViperWorld* w, float x, float y) {
+    return w->terrain_id == VIPER_TERRAIN_REAL && viper_real_terrain()->h && viper_ground_height(w, x, y) > 2.0f;
 }
 
 float viper_ground_height(const ViperWorld* w, float x, float y) {
@@ -100,8 +123,58 @@ float viper_ground_height(const ViperWorld* w, float x, float y) {
     return w->ground_elev + sc * ((h00 * (1 - u) + h10 * u) * (1 - v) + (h01 * (1 - u) + h11 * u) * v);
 }
 
+/* los_mode 1: the ray against the terrain at the grid's own resolution, over an Earth of radius k x 6371 km.  The Earth's bulge
+ * under a chord of horizontal length D rises t(1-t) D^2 / (2 k R) above the straight line at fraction t.  On real terrain the
+ * ray is checked block by block against the block maxima first, and sampled every half cell only where it could touch; the
+ * last 60 m at either end are not sampled (a sensor or target standing on the ground). */
+#define VIPER_EARTH_R 6371000.0f
+static int los_exact(const ViperWorld* w, Vec3 a, Vec3 b, float k) {
+    const float ha = -a.z, hb = -b.z, dx = b.x - a.x, dy = b.y - a.y;
+    const float D = sqrtf(dx * dx + dy * dy);
+    const float curv = D * D / (2.0f * k * VIPER_EARTH_R);
+    const float* hm = world_hm(w);
+    if (!hm || w->hm_n < 2) {                          /* flat ground: the lowest point of the ray over the bulge */
+        float t = curv > 1e-6f ? vclampf(0.5f * (1.0f - (hb - ha) / curv), 0.0f, 1.0f) : 0.0f;
+        float low = fminf(fminf(ha, hb), ha + (hb - ha) * t - curv * t * (1.0f - t));
+        return low > w->ground_elev - 1.0f;
+    }
+    const float cell = w->hm_cell, sc = w->hm_scale > 0.0f ? w->hm_scale : 1.0f;
+    const ViperRealTerrain* R = w->terrain_id == VIPER_TERRAIN_REAL ? viper_real_terrain() : 0;
+    const int pyramid = R && R->hmax && R->mb > 0;
+    const float span = (pyramid ? (float)R->mb : 16.0f) * cell;
+    const int nc = D > span ? (int)ceilf(D / span) : 1;
+    const float mx = (float)(w->hm_n - 1) - 0.001f;
+    for (int c = 0; c < nc; c++) {
+        const float t0 = (float)c / (float)nc, t1 = (float)(c + 1) / (float)nc;
+        if (pyramid) {                                 /* every block the piece of ray crosses, against its highest point */
+            const float tm = vclampf(0.5f, t0, t1);    /* where the bulge is largest on this piece */
+            const float low = fminf(ha + (hb - ha) * t0, ha + (hb - ha) * t1) - curv * tm * (1.0f - tm);
+            float fx0 = vclampf((a.x + dx * t0 - w->hm_x0) / cell, 0.0f, mx), fx1 = vclampf((a.x + dx * t1 - w->hm_x0) / cell, 0.0f, mx);
+            float fy0 = vclampf((a.y + dy * t0 - w->hm_y0) / cell, 0.0f, mx), fy1 = vclampf((a.y + dy * t1 - w->hm_y0) / cell, 0.0f, mx);
+            int bi0 = (int)fminf(fx0, fx1) / R->mb, bi1 = (int)fmaxf(fx0, fx1) / R->mb;
+            int bj0 = (int)fminf(fy0, fy1) / R->mb, bj1 = (int)fmaxf(fy0, fy1) / R->mb;
+            float top = -1e30f;
+            for (int bi = bi0; bi <= bi1 && bi < R->mn; bi++)
+                for (int bj = bj0; bj <= bj1 && bj < R->mn; bj++) top = fmaxf(top, R->hmax[bi * R->mn + bj]);
+            if (low > w->ground_elev + sc * top + 2.0f) continue;
+        }
+        const float len = (t1 - t0) * D;
+        const int nf = (int)(len / (0.5f * cell)) + 1;
+        for (int i = 0; i <= nf; i++) {
+            const float t = t0 + (t1 - t0) * (float)i / (float)nf;
+            const float s = t * D;
+            if (s < 60.0f || D - s < 60.0f) continue;
+            const float x = a.x + dx * t, y = a.y + dy * t;
+            const float h = ha + (hb - ha) * t - curv * t * (1.0f - t);
+            if (h < viper_ground_height(w, x, y) + 2.0f) return 0;
+        }
+    }
+    return 1;
+}
+
 /* 1 if the segment a->b (NED) is unobstructed by terrain */
-int viper_los_clear(const ViperWorld* w, Vec3 a, Vec3 b) {
+int viper_los_clear_k(const ViperWorld* w, Vec3 a, Vec3 b, float k) {
+    if (w->los_mode) return los_exact(w, a, b, k);
     if (!world_hm(w)) {
         return (-a.z > w->ground_elev - 1.0f) && (-b.z > w->ground_elev - 1.0f);
     }
@@ -112,3 +185,5 @@ int viper_los_clear(const ViperWorld* w, Vec3 a, Vec3 b) {
     }
     return 1;
 }
+
+int viper_los_clear(const ViperWorld* w, Vec3 a, Vec3 b) { return viper_los_clear_k(w, a, b, VIPER_K_RADAR); }

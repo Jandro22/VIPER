@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
             viper_env_init(&e, 77u + 131u * k, 1, sc, 2);
             e.use_vmap = 1; e.dr_scale = (k & 1) ? 1.0f : 0.0f; e.next_episode_seed = 77u + 131u * k; e.next_episode_level = 2;
             viper_env_reset(&e); episodes++;
-            island_worlds += e.world.heightmap == viper_vmap()->h;
+            island_worlds += e.world.terrain_id == VIPER_TERRAIN_REAL;
             for (int i = 0; i < VIPER_MAX_SAMS; i++) if (e.sams[i].alive) { placed++; wet += !viper_vmap_is_land(&e.world, e.sams[i].pos.x, e.sams[i].pos.y); }
             for (int i = 0; i < VIPER_MAX_GROUND; i++) if (e.ground[i].alive) { placed++; wet += !viper_vmap_is_land(&e.world, e.ground[i].pos.x, e.ground[i].pos.y); }
         }

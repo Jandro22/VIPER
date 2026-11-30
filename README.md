@@ -77,12 +77,13 @@ The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wid
 - IR and visual range for each side;
 - datalink loss, track position and velocity error, and sensor latency.
 
-All of them are off by default, so normal runs are unchanged. The core also logs each kill chain (detection, launch, hit or miss, kill), with a timestamp and the actor's side.
+All of them are off by default, so normal runs are unchanged. The core also logs each kill chain (detection, launch, hit or miss, kill), with a timestamp, the actor's side and the range.
 
 Either pilot can fly the blue jet: the scripted tactician, or the shipped neural pilot through its C99 runtime (`--pilot neural`). The neural pilot flies every mission here, including CAS, which the game normally hands to the tactician. `--pilot both` runs the screen for each pilot and reports the neural-minus-scripted difference of every effect. `--red` picks who flies the red jets.
 
 ```powershell
 python train\uq_sweep.py screen --scenario cas --pilot both --seeds 512
+python train\uq_sweep.py screen --scenario bvr --seeds 512 --island --sep-km 60 90
 python train\uq_sweep.py sweep --scenario bvr --n 64 --seeds 32 --out build\uq\uq_bvr.json
 python train\uq_sweep.py reference --scenario bvr --n 2048 --seeds 16 --out build\uq\ref_bvr.json
 python train\uq_sweep.py recover --sweep build\uq\ref_bvr.json --truths 20 --episodes 128 --stats killchain
@@ -105,6 +106,12 @@ Results from the laptop (512 seeds per screen; red flown by the tactician):
 - **BVR:** the neural pilot wins more often (0.49 against 0.27) and responds more to its own missiles' kill probability (+0.16 win against +0.09).
   - Red's kill probability cuts the neural pilot's win rate more than the scripted one's (−0.10 against −0.03).
   - Radar range moves the first detection by only about 0.3 s: the fights start inside detection range, so the search phase hardly plays a part.
+- **BVR from beyond detection range** (`--sep-km 60 90`, scripted pilots): radar range now drives detection. From 0.6 to 1.2 times range, first detection comes 53 s sooner and 33 km further out (at the default 8–31 km start it was 0.3 s). The win rate still does not move (+0.01 ± 0.04): the scripted pilots' fights are decided at the missile exchange, not by who sees first.
+  - Over the island (`--island`), terrain masking delays the first detection by about 2 s on average. The effects are otherwise the same.
+- **Why the CAS gap and the SAM result** (instrumented, nothing rebalanced):
+  - The scripted CAS pilot bombs the briefed strike point by CCRP and never needs to see the convoy. 39% of its releases at 0.6 times visual range come before any sighting.
+  - The neural pilot commits only after it has seen the convoy. At 1.0 times it sights at 12 km, 24 s before its 7.2 km release, and still releases in only 39% of episodes. At 0.6 times the first sighting comes at its release distance, and it almost never releases or sets up another pass.
+  - Of 529 SAM missiles in 512 SEAD episodes, 5 reached the fuze. 57% lost guidance because their own battery went dark: 157 shut down for an inbound HARM and 94 followed their emission-blink schedule. Most of the rest ran out of energy after launches near the edge of their reach (27.5 km on average).
 - **Recovery:** with 2048 reference draws, posteriors are calibrated (the truth falls inside the 90% interval 75–100% of the time) but no narrower than the priors, whether the outcomes alone or the kill-chain statistics are used.
   - A linear fit across the draws explains at most 12% of any statistic's variance, and 0–3% for the hit rates and timings.
   - These BVR fights barely respond to the parameters, so no choice of statistic can recover them. The 5–35% narrowing of earlier small runs (64 reference samples) was sampling noise.
@@ -131,7 +138,15 @@ Missile cam, held with Space, following an AIM-9X:
 - **Missile cam:** hold Space to follow a launched missile.
 - **Replay theater:** hologram view, 3D director, chase cameras for each side, and free orbit, with play, pause and 1×/2×/4× speed.
 
-Every fight takes place over the **Isle of Man**. The terrain is real elevation data from the open Copernicus GLO-30 model, resampled to a 40 m grid covering 54 km × 54 km, with Snaefell (617 m) as its highest point and open sea beyond the coast. `--procedural` brings back the generated mountains. The cumulus deck sits at 6,000–7,800 m, above the altitude where fights begin, so the island stays in view. `--cloud-base` and `--cloud-thick` move it (a base of 0 turns it off). To build a `.vmap` for another area from a GLO-30 tile, use `tools/build_vmap.py`. In Python, `env.use_island()` puts the CPU training scenarios on the island: SAM sites and CAS targets are placed on land. The CUDA simulator keeps its procedural terrain.
+Every fight takes place over the **Isle of Man**. The terrain is real elevation data from the open Copernicus GLO-30 model, resampled to a 40 m grid covering 54 km × 54 km, with Snaefell (617 m) as its highest point and open sea beyond the coast. `--procedural` brings back the generated mountains. The cumulus deck sits at 6,000–7,800 m, above the altitude where fights begin, so the island stays in view. `--cloud-base` and `--cloud-thick` move it (a base of 0 turns it off). To build a `.vmap` for another area from a GLO-30 tile, use `tools/build_vmap.py`. In Python, `env.use_island()` puts the training scenarios on the island, on the CPU simulator and on the GPU (`GpuVecEnv.use_island()`, which copies the terrain into device memory). SAM sites and CAS targets are placed on land.
+
+Over the island, terrain line of sight is exact:
+
+- **Accuracy:** the ray is checked at the grid's own 40 m resolution, with a pyramid of block maxima so it costs about 2 µs on the CPU. The original check took 32 samples along the ray, which stepped over Snaefell on 68% of the summit-grazing rays in `tests/test_terrain_los.c`.
+- **Curved Earth:** the Earth bulges under the ray, with a 4/3 effective radius for radar and radio and 7/6 for the eye. Two aircraft at 50 m lose each other on radar at about 57 km.
+- **What it covers:** radar, IR and visual detection, SAM search and command guidance, missile seekers and the datalink. The datalink only passes a jet's tracks when it has line of sight to a teammate.
+
+`set_terrain_los()` turns the exact check on for the procedural terrain too. Otherwise the procedural terrain keeps the original check, so default results are unchanged. On the GPU the island costs 10–33% of the throughput.
 
 ## Controls
 

@@ -61,11 +61,11 @@ M = {n: i for i, n in enumerate(METRIC_NAMES)}
 # outcomes, then kill-chain statistics: per side, how many shots, what fraction hit, how fast the chain runs
 OUTPUTS = ("win", "own_lost", "armor_frac", "sam_frac",
            "blue_shots", "blue_hit_rate", "red_shots", "red_hit_rate", "sam_shots", "sam_hit_rate", "sam_defeated_rate",
-           "first_detect_s", "detect_to_launch_s", "time_of_flight_s")
+           "first_detect_s", "first_detect_km", "detect_to_launch_s", "time_of_flight_s")
 OUTCOMES = ("win", "own_lost", "armor_frac", "sam_frac")
 SCREEN_SHOW = {"cas": ("win", "armor_frac", "blue_shots", "own_lost"),   # bombs log no target, so no CAS timing statistics
                "sead": ("win", "sam_frac", "blue_hit_rate", "sam_shots", "sam_hit_rate", "sam_defeated_rate"),
-               "default": ("win", "own_lost", "blue_hit_rate", "red_hit_rate", "first_detect_s", "detect_to_launch_s")}
+               "default": ("win", "own_lost", "blue_hit_rate", "red_hit_rate", "first_detect_s", "first_detect_km")}
 
 
 DUMMY = "(dummy)"
@@ -91,9 +91,11 @@ def episode_outputs(metrics, events, n):
         e = end & (side == s)
         return float((e & (kind == KC_HIT)).sum() / e.sum()) if e.sum() else np.nan
 
-    det = t[own & (kind == KC_DETECT) & (subj < 8)]
+    dsel = own & (kind == KC_DETECT) & (subj < 8)
+    det = t[dsel]
     launch = t[own & (kind == KC_LAUNCH)]
     first_det = det.min() if det.size else np.nan
+    first_det_km = float(ev[dsel, 6][det.argmin()]) / 1000.0 if det.size else np.nan
     first_launch = launch.min() if launch.size else np.nan
     # time of flight: each of ownship's launches paired with its next hit / miss at the same target
     tofs = []
@@ -116,14 +118,17 @@ def episode_outputs(metrics, events, n):
         "sam_hit_rate": rate(SIDE_SAM),
         "sam_defeated_rate": float(metrics[M["msl_defeated"]] / msl_in) if msl_in > 0 else np.nan,
         "first_detect_s": first_det,
+        "first_detect_km": first_det_km,
         "detect_to_launch_s": first_launch - first_det if np.isfinite(first_det) and np.isfinite(first_launch) else np.nan,
         "time_of_flight_s": float(np.mean(tofs)) if tofs else np.nan,
     }
 
 
-def fly(theta, names, scenario, seeds, batch=2048, threads=None, max_steps=4000, pilot="scripted", red="scripted"):
+def fly(theta, names, scenario, seeds, batch=2048, threads=None, max_steps=4000, pilot="scripted", red="scripted", island=False,
+        sep_km=None):
     """every parameter row flown on its seeds -> outputs [n_rows, n_seeds, n_outputs].
-    seeds: [S] shared by every row, or [rows, S] one set per row."""
+    seeds: [S] shared by every row, or [rows, S] one set per row.  island: over the Isle of Man (exact, curved-Earth line of
+    sight); sep_km: (min, max) BVR / WVR start separation."""
     seeds = np.asarray(seeds, dtype=np.uint32)
     if seeds.ndim == 1:
         seeds = np.broadcast_to(seeds, (len(theta), len(seeds)))
@@ -139,6 +144,10 @@ def fly(theta, names, scenario, seeds, batch=2048, threads=None, max_steps=4000,
         neural = pilot == "neural"
         if neural or red == "neural":
             env.use_brain(blue=neural, red=red == "neural")
+        if island:
+            env.use_island(True)
+        if sep_km:
+            env.set_separation(1000.0 * sep_km[0], 1000.0 * sep_km[1])
         env.set_uq(params[[r for r, _ in chunk]])
         env.set_episodes(np.array([seeds[r, s] for r, s in chunk], np.uint32), level)
         done = np.zeros(n, bool)
@@ -156,6 +165,11 @@ def fly(theta, names, scenario, seeds, batch=2048, threads=None, max_steps=4000,
                 break
         env.close()
     return out
+
+
+def world(a):
+    """the world options of a command: over the island, and the start separation"""
+    return {"island": bool(a.island), "sep_km": list(a.sep_km) if a.sep_km else None}
 
 
 def sobol_indices(fA, fB, fAB, rng, boot=300):
@@ -194,14 +208,14 @@ def cmd_sweep(a):
     t0 = time.time()
     print(f"[uq sweep] {a.scenario}: {len(theta)} parameter samples x {a.seeds} {'shared' if a.crn else 'independent'} seeds = "
           f"{len(theta) * a.seeds} episodes, {d - 1} parameters + a dummy", flush=True)
-    out = fly(theta, names, a.scenario, seeds, batch=a.batch, threads=a.threads, pilot=a.pilot, red=a.red)
+    out = fly(theta, names, a.scenario, seeds, batch=a.batch, threads=a.threads, pilot=a.pilot, red=a.red, **world(a))
     print(f"  flown in {time.time() - t0:.0f} s", flush=True)
     N = a.n
     per = np.nanmean(out, axis=1)                                             # per-sample mean over the seeds [rows, outputs]
     rng = np.random.default_rng(a.seed)
     real = [i for i, nm in enumerate(names) if nm != DUMMY]
     report = {"scenario": a.scenario, "n": N, "seeds": a.seeds, "crn": bool(a.crn), "seed_base": a.seed_base, "priors": PRIORS, "outputs": {},
-              "pilot": a.pilot, "red": a.red,
+              "pilot": a.pilot, "red": a.red, **world(a),
               "samples": {"theta": theta[:2 * N][:, real].tolist(), "stats": per[:2 * N].tolist(), "names": [names[i] for i in real],
                           "outputs": list(OUTPUTS)},
               "note": f"blue {a.pilot}, red {a.red}; results describe this simulator under these priors"}
@@ -257,7 +271,7 @@ def cmd_screen(a):
         t0 = time.time()
         print(f"[uq screen] {a.scenario}, blue {pilot}, red {a.red}: {len(names)} parameters x 2 ends x {a.seeds} shared seeds "
               f"+ baseline = {len(rows) * a.seeds} episodes", flush=True)
-        out = fly(np.array(rows), names, a.scenario, seeds, batch=a.batch, threads=a.threads, pilot=pilot, red=a.red)
+        out = fly(np.array(rows), names, a.scenario, seeds, batch=a.batch, threads=a.threads, pilot=pilot, red=a.red, **world(a))
         print(f"  flown in {time.time() - t0:.0f} s\n")
         col = lambda o: out[0][:, OUTPUTS.index(o)]
         base = {o: float(np.nanmean(col(o))) if np.isfinite(col(o)).any() else float("nan") for o in show}
@@ -309,7 +323,7 @@ def cmd_reference(a):
     seeds = ((a.seed_base + 7919 * np.arange(a.n * a.seeds, dtype=np.uint64)) & 0xFFFFFFFF).astype(np.uint32).reshape(a.n, a.seeds)
     t0 = time.time()
     print(f"[uq reference] {a.scenario}, blue {a.pilot}, red {a.red}: {a.n} prior draws x {a.seeds} seeds = {a.n * a.seeds} episodes", flush=True)
-    out = fly(theta, names, a.scenario, seeds, batch=a.batch, threads=a.threads, pilot=a.pilot, red=a.red)
+    out = fly(theta, names, a.scenario, seeds, batch=a.batch, threads=a.threads, pilot=a.pilot, red=a.red, **world(a))
     import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -317,7 +331,7 @@ def cmd_reference(a):
     print(f"  flown in {time.time() - t0:.0f} s")
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:
-        json.dump({"scenario": a.scenario, "pilot": a.pilot, "red": a.red, "priors": PRIORS, "seeds": a.seeds,
+        json.dump({"scenario": a.scenario, "pilot": a.pilot, "red": a.red, **world(a), "priors": PRIORS, "seeds": a.seeds,
                    "samples": {"theta": theta.tolist(), "stats": per.tolist(), "names": names, "outputs": list(OUTPUTS)}},
                   f, default=float)
     print(f"wrote {a.out}")
@@ -346,7 +360,8 @@ def cmd_recover(a):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)                     # all-NaN columns (no shot at all) become the fill
         obs = np.nanmean(fly(truths, names, rep["scenario"], seeds, batch=a.batch, threads=a.threads,
-                             pilot=rep.get("pilot", "scripted"), red=rep.get("red", "scripted")), axis=1)[:, use]
+                             pilot=rep.get("pilot", "scripted"), red=rep.get("red", "scripted"),
+                             island=rep.get("island", False), sep_km=rep.get("sep_km")), axis=1)[:, use]
     obs = np.where(np.isfinite(obs), obs, fill)
     inside = np.zeros((a.truths, len(names)), bool); narrow = np.zeros((a.truths, len(names)))
     k = max(5, int(a.keep * len(theta)))
@@ -406,6 +421,9 @@ def main():
     r.add_argument("--out", default=None)
     for p in (s, c, f):
         p.add_argument("--red", default="scripted", choices=["scripted", "neural"], help="who flies the red jets")
+        p.add_argument("--island", action="store_true", help="over the Isle of Man (exact, curved-Earth terrain line of sight)")
+        p.add_argument("--sep-km", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
+                       help="BVR / WVR start separation range, km (default: the scenario's own, 8-31 km for BVR)")
     for p in (s, c, f, r):
         p.add_argument("--batch", type=int, default=2048)
         p.add_argument("--threads", type=int, default=None)

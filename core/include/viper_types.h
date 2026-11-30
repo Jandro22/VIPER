@@ -90,11 +90,24 @@ typedef struct {
     int   hm_n;
     float hm_cell, hm_x0, hm_y0;
     float hm_scale;         /* elevation scale applied to the heightmap (0 = treated as 1) */
-    int   terrain_id;       /* >0: shared pool slot (viper_terrain_slot), 0: use `heightmap` / flat */
+    int   terrain_id;       /* >0: shared pool slot (viper_terrain_slot), VIPER_TERRAIN_REAL: the loaded real-world terrain,
+                               0: use `heightmap` / flat */
     Vec3  wind_ned;         /* m/s */
     Vec3  wind_shear_ned;   /* additional wind at 3 km AGL */
     ViperPhysicsPreset preset;
+    uint8_t los_mode;       /* terrain line of sight: 0 the original 32-sample check; 1 sampled at the grid's resolution (with
+                               a max-elevation pyramid on real terrain) and over a curved Earth (4/3 radius for radar,
+                               7/6 for the eye) */
 } ViperWorld;
+#define VIPER_TERRAIN_REAL (-1)
+
+/* the real-world terrain (viper_vmap.c loads it on the host; the CUDA build mirrors it into device memory) */
+typedef struct {
+    const float* h;         /* n x n heights, m, row = x (north) */
+    const float* hmax;      /* mn x mn maxima over blocks of mb x mb cells (the corners included) */
+    int   n, mb, mn;
+    float cell, x0, y0, top;
+} ViperRealTerrain;
 
 /* ---- FLCS pilot command (physical units) ---- */
 typedef struct {
@@ -323,6 +336,7 @@ typedef struct {
     uint8_t weapon;          /* MSL_* type, 255 for detections and kills */
     uint8_t side;            /* the actor's side: 0 blue jet, 1 red jet, 2 SAM battery, 255 unknown */
     uint8_t pad_[3];
+    float range;             /* m from actor to subject at the event (bombs: horizontal, to the briefed point), -1 unknown */
 } ViperKcEvent;
 
 /* ---- environment (allocated statically by the host) ---- */
@@ -426,7 +440,9 @@ typedef struct ViperEnv {
     uint64_t kc_seen[VIPER_MAX_JETS];               /* entity codes each jet has already detected this episode */
     uint16_t kc_n, last_kc_n;
     ViperKcEvent kc[VIPER_KC_MAX], last_kc[VIPER_KC_MAX];   /* this episode / the last finished one */
-    uint8_t  use_vmap;                             /* 1: episodes fly over the loaded real-world terrain (viper_vmap.h; CPU only) */
+    uint8_t  use_vmap;                             /* 1: episodes fly over the loaded real-world terrain (viper_vmap.h) */
+    uint8_t  terrain_los;                          /* 1: exact, curved-Earth line of sight on any terrain (always on the island) */
+    float    sep_min, sep_max;                     /* m, BVR / WVR start separation range; sep_max 0 = the scenario's own */
 } ViperEnv;
 
 #endif /* VIPER_TYPES_H */

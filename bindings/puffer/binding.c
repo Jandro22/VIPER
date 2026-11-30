@@ -622,22 +622,23 @@ static PyObject* py_set_uq(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
-/* kill_chain(handle, out float32[n_envs, VIPER_KC_MAX, 6], counts int32[n_envs]): the last finished episode's events per env
- * as (t, kind, actor, subject, weapon, side) */
+/* kill_chain(handle, out float32[n_envs, VIPER_KC_MAX, 7], counts int32[n_envs]): the last finished episode's events per env
+ * as (t, kind, actor, subject, weapon, side, range) */
+#define KC_COLS 7
 static PyObject* py_kill_chain(PyObject* self, PyObject* args) {
     PyObject* cap; Py_buffer b, c; if (!PyArg_ParseTuple(args, "Ow*w*", &cap, &b, &c)) return 0;
     Vec* v = get_vec(cap);
-    if (!v || (size_t)b.len != (size_t)v->n_envs * VIPER_KC_MAX * 6 * sizeof(float) || (size_t)c.len != (size_t)v->n_envs * sizeof(int32_t)) {
+    if (!v || (size_t)b.len != (size_t)v->n_envs * VIPER_KC_MAX * KC_COLS * sizeof(float) || (size_t)c.len != (size_t)v->n_envs * sizeof(int32_t)) {
         PyBuffer_Release(&b); PyBuffer_Release(&c); PyErr_SetString(PyExc_ValueError, "bad kill-chain buffer size"); return 0;
     }
     for (int i = 0; i < v->n_envs; i++) {
         const ViperEnv* e = &v->envs[i];
-        float* o = (float*)b.buf + (size_t)i * VIPER_KC_MAX * 6;
+        float* o = (float*)b.buf + (size_t)i * VIPER_KC_MAX * KC_COLS;
         ((int32_t*)c.buf)[i] = e->last_kc_n;
         for (int k = 0; k < e->last_kc_n; k++) {
             const ViperKcEvent* ev = &e->last_kc[k];
-            o[6 * k] = ev->t; o[6 * k + 1] = ev->kind; o[6 * k + 2] = ev->actor; o[6 * k + 3] = ev->subject; o[6 * k + 4] = ev->weapon;
-            o[6 * k + 5] = ev->side;
+            float* r = o + KC_COLS * k;
+            r[0] = ev->t; r[1] = ev->kind; r[2] = ev->actor; r[3] = ev->subject; r[4] = ev->weapon; r[5] = ev->side; r[6] = ev->range;
         }
     }
     PyBuffer_Release(&b); PyBuffer_Release(&c);
@@ -658,6 +659,22 @@ static PyObject* py_set_vmap(PyObject* self, PyObject* args) {
     Vec* v = get_vec(cap); if (!v) return 0;
     if (on && !viper_vmap()) { PyErr_SetString(PyExc_RuntimeError, "load_vmap first"); return 0; }
     for (int i = 0; i < v->n_envs; i++) v->envs[i].use_vmap = (uint8_t)on;
+    Py_RETURN_NONE;
+}
+
+/* set_terrain_los(handle, on): exact, curved-Earth line of sight on every terrain from the next reset (always on the island) */
+static PyObject* py_set_terrain_los(PyObject* self, PyObject* args) {
+    PyObject* cap; int on; if (!PyArg_ParseTuple(args, "Op", &cap, &on)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) v->envs[i].terrain_los = (uint8_t)on;
+    Py_RETURN_NONE;
+}
+
+/* set_separation(handle, min_m, max_m): BVR / WVR start separation from the next reset (max 0 = the scenario's own) */
+static PyObject* py_set_separation(PyObject* self, PyObject* args) {
+    PyObject* cap; double lo, hi; if (!PyArg_ParseTuple(args, "Odd", &cap, &lo, &hi)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) { v->envs[i].sep_min = (float)lo; v->envs[i].sep_max = (float)hi; }
     Py_RETURN_NONE;
 }
 
@@ -697,12 +714,14 @@ static PyMethodDef methods[] = {
     { "terrain_query", py_terrain_query, METH_VARARGS, "terrain_query(slot, x0, y0, scale, q, out)" },
     { "scenario_of", py_scenario_of, METH_VARARGS, "scenario_of(handle)" },
     { "set_uq", py_set_uq, METH_VARARGS, "set_uq(handle, params float32[n_envs, 15])" },
-    { "kill_chain", py_kill_chain, METH_VARARGS, "kill_chain(handle, out float32[n_envs, KC_MAX, 6], counts int32[n_envs])" },
+    { "kill_chain", py_kill_chain, METH_VARARGS, "kill_chain(handle, out float32[n_envs, KC_MAX, 7], counts int32[n_envs])" },
     { "load_brain", py_load_brain, METH_VARARGS, "load_brain(path) -> bool" },
     { "set_pilots", py_set_pilots, METH_VARARGS, "set_pilots(handle, blue, red, script_modes)" },
     { "brain_actions", py_brain_actions, METH_VARARGS, "brain_actions(handle): brain decisions into the action buffer" },
     { "load_vmap", py_load_vmap, METH_VARARGS, "load_vmap(path) -> (name, n, cell, top) or None" },
     { "set_vmap", py_set_vmap, METH_VARARGS, "set_vmap(handle, on)" },
+    { "set_terrain_los", py_set_terrain_los, METH_VARARGS, "set_terrain_los(handle, on)" },
+    { "set_separation", py_set_separation, METH_VARARGS, "set_separation(handle, min_m, max_m)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }
 };

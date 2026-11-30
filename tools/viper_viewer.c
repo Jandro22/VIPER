@@ -350,7 +350,7 @@ static float showcase_ridge(float x, float y, unsigned s) {
 }
 /* the real-world terrain (the Isle of Man, core/data/isle_of_man.vmap) when it is loaded and not switched off */
 static int g_island;
-static int world_is_island(void) { return g_island && viper_vmap() && env.world.heightmap == viper_vmap()->h; }
+static int world_is_island(void) { return g_island && env.world.terrain_id == VIPER_TERRAIN_REAL; }
 static void showcase_terrain_apply(void) {
     if (g_island && viper_vmap()) {
         viper_world_use_vmap(&env.world); env.heightmap = env.world.heightmap;
@@ -384,7 +384,7 @@ static void showcase_terrain_apply(void) {
     }
     env.world.terrain_id = 0; env.world.heightmap = showcase_hm; env.heightmap = showcase_hm;
     env.world.hm_n = SHOWCASE_HM_N; env.world.hm_cell = SHOWCASE_HM_CELL;
-    env.world.hm_x0 = x0; env.world.hm_y0 = y0; env.world.hm_scale = 1.0f; env.world.ground_elev = 0.0f;
+    env.world.hm_x0 = x0; env.world.hm_y0 = y0; env.world.hm_scale = 1.0f; env.world.ground_elev = 0.0f; env.world.los_mode = 0;
     g_terrain_gen++;
     for (int i = 0; i < VIPER_MAX_SAMS; i++) if (env.sams[i].alive)
         env.sams[i].pos.z = -viper_ground_height(&env.world, env.sams[i].pos.x, env.sams[i].pos.y);

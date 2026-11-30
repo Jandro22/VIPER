@@ -79,11 +79,11 @@ void viper_sensors_update(ViperEnv* e) {
             switch (kind) {
             case EK_ENEMY_JET: case EK_TRAFFIC: case EK_MISSILE:
                 seen = viper_radar_sees(e, i, p, v, rcs);
-                if (!seen && kind == EK_ENEMY_JET && r < IR_RANGE * optic && viper_los_clear(&e->world, j->rb.pos, p)) seen = 1;
+                if (!seen && kind == EK_ENEMY_JET && r < IR_RANGE * optic && viper_los_clear_k(&e->world, j->rb.pos, p, VIPER_K_OPTIC)) seen = 1;
                 if (kind == EK_MISSILE && e->missiles[c - ENT_MISSILE0].team == j->team) seen = 0;
                 break;
             case EK_HOSTILE_GND: case EK_FRIENDLY_GND:
-                seen = (r < EYE_RANGE * optic && viper_los_clear(&e->world, j->rb.pos, p));
+                seen = (r < EYE_RANGE * optic && viper_los_clear_k(&e->world, j->rb.pos, p, VIPER_K_OPTIC));
                 break;
             default: break;
             }
@@ -99,6 +99,15 @@ void viper_sensors_update(ViperEnv* e) {
     for (int i = 0; i < e->n_jets; i++) {
         if (!e->jets[i].alive) continue;
         if (e->uq.datalink_drop > 0.0f && viper_rndf(e, 0, 1) < e->uq.datalink_drop) continue;
+        if (e->world.los_mode) {          /* the radio needs line of sight to at least one teammate (no relay aircraft modelled) */
+            int mates = 0, heard = 0;
+            for (int k = 0; k < e->n_jets && !heard; k++) {
+                if (k == i || !e->jets[k].alive || e->jets[k].team != e->jets[i].team) continue;
+                mates++;
+                heard = viper_los_clear(&e->world, e->jets[i].rb.pos, e->jets[k].rb.pos);
+            }
+            if (mates && !heard) continue;
+        }
         e->trk_team[e->jets[i].team & 1] |= e->trk_hist[1][i];
     }
     for (int i = 0; i < VIPER_MAX_JETS; i++) { e->trk_hist[1][i] = e->trk_hist[0][i]; e->trk_hist[0][i] = e->trk_own[i]; }

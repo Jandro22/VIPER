@@ -146,6 +146,14 @@ class ViperVecEnv:
                 raise FileNotFoundError(p)
         vb.set_vmap(self._h, bool(on))
 
+    def set_separation(self, min_m=0.0, max_m=0.0):
+        """BVR / WVR start separation, m, from the next reset (max 0 = the scenario's own range)"""
+        vb.set_separation(self._h, float(min_m), float(max_m))
+
+    def set_terrain_los(self, on=True):
+        """exact, curved-Earth terrain line of sight on every terrain from the next reset (the island always has it)"""
+        vb.set_terrain_los(self._h, bool(on))
+
     # ---- uncertainty sweeps (train/uq_sweep.py) ----
     UQ_PARAMS = ("blue_jet_pk_mult", "red_jet_pk_mult", "sam_pk_mult", "blue_radar_range_mult", "red_radar_range_mult",
                  "sam_radar_range_mult", "blue_ir_range_mult", "red_ir_range_mult", "datalink_drop",
@@ -156,10 +164,10 @@ class ViperVecEnv:
         vb.set_uq(self._h, np.ascontiguousarray(params, dtype=np.float32))
 
     def kill_chain(self):
-        """the last finished episode's kill-chain events per env: (events [num_envs, KC_MAX, 6] as t, kind, actor, subject,
-        weapon, side; counts [num_envs]).  kind: 1 detect, 2 launch, 3 hit, 4 miss, 5 kill.  side: 0 blue jet, 1 red jet,
-        2 SAM, 255 unknown.  A count of KC_MAX means the log filled up and later events were dropped."""
-        out = np.zeros((self.num_envs, vb.KC_MAX, 6), dtype=np.float32)
+        """the last finished episode's kill-chain events per env: (events [num_envs, KC_MAX, 7] as t, kind, actor, subject,
+        weapon, side, range m; counts [num_envs]).  kind: 1 detect, 2 launch, 3 hit, 4 miss, 5 kill.  side: 0 blue jet,
+        1 red jet, 2 SAM, 255 unknown.  range -1 = unknown.  A count of KC_MAX means the log filled up."""
+        out = np.zeros((self.num_envs, vb.KC_MAX, 7), dtype=np.float32)
         n = np.zeros(self.num_envs, dtype=np.int32)
         vb.kill_chain(self._h, out, n)
         return out, n

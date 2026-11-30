@@ -21,7 +21,8 @@ typedef struct {
 int  viper_vmap_load(const char* path);                    /* 1 on success; replaces any terrain loaded before */
 int  viper_vmap_load_memory(const void* data, size_t size);
 const ViperVmap* viper_vmap(void);                         /* NULL until a terrain is loaded */
-/* put the loaded terrain into a world (no-op without one): heightmap, grid size and placement, sea level elsewhere */
+/* put the loaded terrain into a world (no-op without one): terrain_id VIPER_TERRAIN_REAL, grid size and placement, sea level
+ * elsewhere, and exact line of sight over a curved Earth (los_mode 1).  Same as viper_world_use_real. */
 void viper_world_use_vmap(ViperWorld* w);
 /* 1 if (x, y) NED is land on the loaded terrain */
 int  viper_vmap_is_land(const ViperWorld* w, float x, float y);

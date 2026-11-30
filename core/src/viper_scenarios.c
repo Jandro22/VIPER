@@ -5,15 +5,10 @@
 #include "viper_math.h"
 #include "viper_sim.h"
 
-/* real-world terrain (viper_vmap.h, host only): SAM sites, convoys and targets are moved onto land */
-#if !defined(__CUDACC__)
-#include "viper_vmap.h"
-#define VMAP_ON(e) ((e)->use_vmap && viper_vmap() && (e)->world.heightmap == viper_vmap()->h)
-#define VMAP_LAND(e, x, y) viper_vmap_is_land(&(e)->world, (x), (y))
-#else
-#define VMAP_ON(e) 0
-#define VMAP_LAND(e, x, y) 1
-#endif
+/* real-world terrain (viper_vmap.h loads it; the CUDA build has a device copy): SAM sites, convoys and targets go on land */
+#include "viper_dynamics.h"
+#define VMAP_ON(e) ((e)->world.terrain_id == VIPER_TERRAIN_REAL)
+#define VMAP_LAND(e, x, y) viper_real_is_land(&(e)->world, (x), (y))
 
 /* a random land point within `half` metres of (cx, cy) on the loaded terrain (falls back to the last draw) */
 static Vec3 land_point(ViperEnv* e, float cx, float cy, float half) {
@@ -203,7 +198,10 @@ static void gen_air_combat(ViperEnv* e, int wvr) {
     int nr = n; if (n + nr > VIPER_MAX_JETS) nr = VIPER_MAX_JETS - n;
     e->n_jets = (uint8_t)(n + nr);
     float L = vclampf((float)e->curriculum_level / 10.0f, 0.0f, 1.0f);
-    float sep = wvr ? viper_rndf(e, 1800.0f, 16000.0f) : viper_rndf(e, 8000.0f + 5000.0f * L, 30000.0f + 50000.0f * L);
+    const float s_lo = wvr ? 1800.0f : 8000.0f + 5000.0f * L, s_hi = wvr ? 16000.0f : 30000.0f + 50000.0f * L;
+    float sep = viper_rndf(e, s_lo, s_hi);
+    if (e->sep_max > 0.0f)                       /* opt-in start separation: the same draw mapped onto [sep_min, sep_max] */
+        sep = e->sep_min + (e->sep_max - e->sep_min) * (sep - s_lo) / (s_hi - s_lo);
     float bearing = viper_rndf(e, -3.14159265f, 3.14159265f);
     float bx = viper_rndf(e, -7000.0f, 7000.0f), by = viper_rndf(e, -7000.0f, 7000.0f);
     float ux = cosf(bearing), uy = sinf(bearing), px = -uy, py = ux;
@@ -422,19 +420,14 @@ void viper_scenario_generate(ViperEnv* e) {
     e->dr_eff = 0.0f;
     if (e->dr_scale >= 1.0f) e->dr_eff = 1.0f;
     else if (e->dr_scale > 0.0f && viper_rndf(e, 0.0f, 1.0f) < e->dr_scale) e->dr_eff = e->dr_scale;
-    e->world.terrain_id = 0; e->world.hm_scale = 1.0f;
-    int island = 0;
-#if !defined(__CUDACC__)
-    island = e->use_vmap && viper_vmap() && s != SCEN_TRAFFIC_OPS && !e->external_heightmap;
-#endif
+    e->world.terrain_id = 0; e->world.hm_scale = 1.0f; e->world.los_mode = e->terrain_los;
+    const int island = e->use_vmap && viper_real_terrain()->h && s != SCEN_TRAFFIC_OPS && !e->external_heightmap;
     if (e->external_heightmap) {
         e->heightmap = e->external_heightmap;
         e->world.heightmap = e->external_heightmap;
     } else if (island) {   /* the loaded real-world terrain (the Isle of Man): same weather draws as the procedural branch */
-#if !defined(__CUDACC__)
-        viper_world_use_vmap(&e->world);
+        viper_world_use_real(&e->world);
         e->heightmap = 0;
-#endif
         e->world.preset.density_mult = 1.0f;
         randomize_weather(e);
         if (s == SCEN_CAS) { e->world.wind_ned = v3scale(e->world.wind_ned, 0.1f); e->world.wind_shear_ned = v3scale(e->world.wind_shear_ned, 0.1f); }

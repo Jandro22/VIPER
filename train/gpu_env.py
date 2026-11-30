@@ -35,6 +35,8 @@ def _lib():
             "viper_cuda_env_red_obs": [P, I, P, P, P], "viper_cuda_env_red_act": [P, I, P, P], "viper_cuda_env_red_cfg": [P, I, P, P, P],
             "viper_cuda_env_debug": [P, I, P, P], "viper_cuda_env_debug_host": [P, I, P],
             "viper_cuda_terrain_query": [I, F, F, F, I, P, P, P],
+            "viper_cuda_env_load_vmap": [ctypes.c_char_p], "viper_cuda_env_set_vmap": [P, I, I, I, I, P],
+            "viper_cuda_env_set_separation": [P, I, F, F, P],
         }
         for name, args in sig.items():
             getattr(d, name).argtypes = args
@@ -202,6 +204,25 @@ class GpuVecEnv:
         assert 0 <= start and start + count <= self.n
         ptr = self._ptr() + int(start) * self.envs.shape[1]
         self._chk(_lib().viper_cuda_env_set_dr_scale(ptr, int(count), float(x), 1 if reset else 0, self.stream))
+
+    _vmap_loaded = None
+
+    def use_island(self, on=True, terrain_los=False, path=None):
+        """fly combat episodes over the Isle of Man (core/data/isle_of_man.vmap, or another .vmap; traffic ops excepted) and
+        restart every env.  The island always has exact, curved-Earth line of sight; terrain_los=True also gives it to
+        the other terrain."""
+        d = _lib()
+        p = path or os.path.join(ROOT, "core", "data", "isle_of_man.vmap")
+        if on and GpuVecEnv._vmap_loaded != p:
+            rc = d.viper_cuda_env_load_vmap(p.encode())
+            if rc != 0:
+                raise RuntimeError(f"viper_cuda_env_load_vmap failed ({rc}) for {p}")
+            GpuVecEnv._vmap_loaded = p
+        self._chk(d.viper_cuda_env_set_vmap(self._ptr(), self.n, 1 if on else 0, 1 if terrain_los else 0, 1, self.stream))
+
+    def set_separation(self, min_m=0.0, max_m=0.0):
+        """BVR / WVR start separation, m, from the next episode of each env (max 0 = the scenario's own range)"""
+        self._chk(_lib().viper_cuda_env_set_separation(self._ptr(), self.n, float(min_m), float(max_m), self.stream))
 
     def set_substeps(self, sub):
         """physics ticks per brain decision: 20 = 5 Hz (default), 10 = 10 Hz."""

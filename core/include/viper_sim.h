@@ -1,6 +1,7 @@
 /* viper_sim.h - internal interfaces for traffic / sensors / weapons / scenarios (M2). */
 #ifndef VIPER_SIM_H
 #define VIPER_SIM_H
+#include <math.h>
 #include "viper_types.h"
 #include "viper_env.h"
 #include "viper_iface.h"
@@ -18,12 +19,28 @@ static inline float viper_rndf(ViperEnv* e, float lo, float hi) {
 }
 
 /* kill-chain telemetry: append one event to this episode's log (silently full at VIPER_KC_MAX) */
+static inline int viper_kc_pos(const ViperEnv* e, int code, Vec3* p) {             /* entity code -> position */
+    if (code >= 0 && code < VIPER_MAX_JETS) { *p = e->jets[code].rb.pos; return 1; }
+    if (code >= ENT_SAM0 && code < ENT_SAM0 + VIPER_MAX_SAMS) { *p = e->sams[code - ENT_SAM0].pos; return 1; }
+    if (code >= ENT_GROUND0 && code < ENT_GROUND0 + VIPER_MAX_GROUND) { *p = e->ground[code - ENT_GROUND0].pos; return 1; }
+    return 0;
+}
 static inline void viper_kc_log(ViperEnv* e, int kind, int actor, int subject, int weapon) {
     if (e->kc_n >= VIPER_KC_MAX) return;
     ViperKcEvent* k = &e->kc[e->kc_n++];
     k->t = e->time_s; k->kind = (uint8_t)kind;
     k->actor = (uint8_t)(actor < 0 ? 255 : actor); k->subject = (uint8_t)(subject < 0 ? 255 : subject); k->weapon = (uint8_t)(weapon < 0 ? 255 : weapon);
     k->side = (uint8_t)(actor >= 0 && actor < VIPER_MAX_JETS ? (e->jets[actor].team ? 1 : 0) : actor >= VIPER_KC_SAM_ACTOR && actor < 255 ? 2 : 255);
+    /* range from the actor to the subject; a release with no target entity (bombs) measures to the actor's briefed point */
+    Vec3 a, b; int have = 0;
+    if (actor >= 0 && actor < VIPER_MAX_JETS) { a = e->jets[actor].rb.pos; have = 1; }
+    else if (actor >= VIPER_KC_SAM_ACTOR && actor < VIPER_KC_SAM_ACTOR + VIPER_MAX_SAMS) { a = e->sams[actor - VIPER_KC_SAM_ACTOR].pos; have = 1; }
+    if (have) {
+        if (viper_kc_pos(e, subject, &b)) have = 1;
+        else if (subject < 0 && actor < VIPER_MAX_JETS) { b = e->agent[actor].intent.wp; b.z = a.z; have = 1; }   /* horizontal */
+        else have = 0;
+    }
+    k->range = have ? sqrtf((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)) : -1.0f;
 }
 
 /* entity view (jets, SAMs, ground, traffic, missiles) */
