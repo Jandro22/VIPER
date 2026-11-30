@@ -9,6 +9,11 @@
   legal when student and script share the v2 observation (Ablation 1b onwards);
 * Monte-Carlo critic pre-training (--critic-pretrain-iters, initialisation only), PLR with a regret proxy, DR curriculum,
   mixed-threat arenas (--mixed-frac), PFSP league with scripted archetypes (--league) and exploiter training (--opponent).
+* amendment 6 (all off by default): --hidden-size / --blocks (larger GRU, residual pre-norm blocks before the heads),
+  --sysid-coef (the GRU state predicts the hidden domain-randomisation values), --mission-values (one critic value head per
+  --mix block), --dr-per-mission (each block's dr_scale climbs on its own success), --imitate-student-end (the student's share
+  of an imitation block's episodes ramps up over the run) and --imitate-rl-from (from that fraction of the run the imitation
+  blocks get the policy gradient too, the student flies all their episodes, and --imitate-rl-teacher anchors them to the script).
 
 usage: python train/train_gpu_ppo.py --config train/configs/v2_sead.yaml --out train/checkpoints/run.pt --minutes 20
 """
@@ -23,9 +28,9 @@ import torch
 from common import load_config, device, discount, ROOT
 from iface import OBS_DIM, MASK_DIM, NB, PRIV_DIM, AUX_DIM, SCHEMA_HASH, METRIC_NAMES, OWN_DIM, ENT_DIM, N_SLOTS, LEVELS
 from gpu_env import GpuVecEnv
-from models.entity_attention import ViperPolicy, Critic, symlog, symexp, save_policy, load_policy, table_kl
+from models.entity_attention import ViperPolicy, Critic, symlog, symexp, save_policy, load_policy, table_kl, SYSID_IDX
 from plr import PrioritizedLevelReplay
-from dr_curriculum import DrCurriculum, add_args as add_dr_args
+from dr_curriculum import DrCurriculum, MissionDrCurriculum, add_args as add_dr_args
 from fresh_eval import FreshEval
 from telemetry import JsonlLogger
 from fast import Recorded, no_cache_autocast
@@ -43,6 +48,15 @@ def parse_args(argv=None):
     ap.add_argument("--obs-mode", default="v2", choices=["v2", "legacy"])
     ap.add_argument("--width", type=float, default=1.0)
     ap.add_argument("--self-attn", type=int, default=0)
+    ap.add_argument("--hidden-size", type=int, default=0, help="GRU width (0 = 128 x width); the C99 runtime allows up to 512")
+    ap.add_argument("--blocks", type=int, default=0, help="residual pre-norm MLP blocks between the GRU and the heads (0-4)")
+    ap.add_argument("--sysid-coef", type=float, default=0.0, help="> 0: train the GRU to predict the hidden DR values (training-only head)")
+    ap.add_argument("--mission-values", type=int, default=0, help="with --mix: one critic value head per mission block")
+    ap.add_argument("--dr-per-mission", type=int, default=0, help="with --mix: a separate dr_scale curriculum per block (uses --dr-* settings)")
+    ap.add_argument("--dr-force-by", type=float, default=-1.0, help="with --dr-per-mission: fraction of the run by which every block is put at --dr-end")
+    ap.add_argument("--imitate-student-end", type=float, default=-1.0, help=">= 0: the student's episode share ramps linearly to this")
+    ap.add_argument("--imitate-rl-from", type=float, default=-1.0, help="fraction of the run after which imitation blocks also get the policy gradient")
+    ap.add_argument("--imitate-rl-teacher", type=float, default=0.3, help="teacher weight kept on imitation blocks once they get the policy gradient")
     ap.add_argument("--hz", type=int, default=5, choices=[5, 10])
     ap.add_argument("--frame", type=int, default=1, help="0 LIFT, 1 HORIZON_BLEND (Sprint 1 winner)")
     ap.add_argument("--smooth-tau", type=float, default=0.0, help="command smoothing time constant, s (Ablation 1c)")
@@ -124,19 +138,39 @@ def main(argv=None):
     if a.noise > 0:
         env.set_noise(wind=3.0 * a.noise, mass=0.05 * a.noise, pos_per_km=8.0 * a.noise, vel=6.0 * a.noise, gimbal_drop=0.05 * a.noise,
                       latency=min(2, int(round(2 * a.noise))))
-    drc = DrCurriculum.from_args(a)
+    if a.dr_per_mission and not mix:
+        raise SystemExit("--dr-per-mission needs --mix")
+    mdr = MissionDrCurriculum.from_args(a, env.blocks) if mix else None
+    drc = None if mdr is not None else DrCurriculum.from_args(a)
     dr = drc.scale if drc is not None else a.dr_scale
     env.set_dr_scale(dr, reset=True)
     env.set_dr_scale_slice(0, int(a.dr0_frac * N), 0.0, reset=True)
+    if mdr is not None:
+        for (name, _, lo, hi), c in zip(env.blocks, mdr.cur):
+            env.set_dr_scale_slice(lo, hi - lo, c.scale, reset=True)
+        dr = a.dr_end                                               # the selection evaluation flies at the target randomisation
+    mission_env = torch.zeros(N, dtype=torch.long, device=dev)      # each env's --mix block (critic value head)
+    for k, (_, _, lo, hi) in enumerate(env.blocks if mix else []):
+        mission_env[lo:hi] = k
+    heads = len(env.blocks) if (mix and a.mission_values) else 1
 
     if a.init:
         net, ck = load_policy(a.init, dev)
-        critic = Critic(net.own_dim).to(dev)
+        if (a.blocks and not net.blocks) or (a.sysid_coef > 0 and not net.sysid):
+            if a.hidden_size and a.hidden_size != net.hidden:
+                raise SystemExit("--init: the hidden size of a warm start cannot change")
+            grown = ViperPolicy.from_config({**net.config(), "blocks": max(a.blocks, net.blocks), "sysid": a.sysid_coef > 0 or net.sysid}).to(dev)
+            missing, unexpected = grown.load_state_dict(net.state_dict(), strict=False)
+            assert not unexpected and all(k.startswith(("trunk_blocks.", "sysid_head.")) for k in missing), (missing, unexpected)
+            grown.radar_head, grown.commit_head = net.radar_head, net.commit_head
+            net = grown                                             # new residual blocks start as the identity
+        critic = Critic(net.own_dim, heads=heads).to(dev)
         if ck.get("critic") is not None:
-            critic.load_state_dict(ck["critic"])
+            critic.load_from(ck["critic"])
     else:
-        net = ViperPolicy(a.arch, a.obs_mode, width=a.width, self_attn=bool(a.self_attn)).to(dev)
-        critic = Critic(net.own_dim).to(dev)
+        net = ViperPolicy(a.arch, a.obs_mode, width=a.width, self_attn=bool(a.self_attn), hidden_size=a.hidden_size or None,
+                          blocks=a.blocks, sysid=a.sysid_coef > 0).to(dev)
+        critic = Critic(net.own_dim, heads=heads).to(dev)
     net.commit_head = bool(a.commit_head)
     H = net.hidden
     # The brain's update has fixed shapes, so it is recorded too; the legacy one skips empty entity slots (data-dependent).
@@ -196,7 +230,7 @@ def main(argv=None):
           f"scenario {a.scenario} level {a.level} dr {dr:g}", flush=True)
 
     def critic_value(o, p):
-        return symexp(critic(o, p).float())
+        return symexp(critic(o, p, mission_env).float())
 
     # per-decision network work, recorded once and replayed (fast.py): it reads the env's buffers, h and dp, all fixed tensors
     out_act = torch.zeros(N, NB, dtype=torch.long, device=dev)
@@ -261,7 +295,9 @@ def main(argv=None):
     any_imit = bool(imit.any())
     reinforce = (~imit).float()                                      # 1 where the policy gradient applies
     burn = torch.ones(T, 1, device=dev); burn[:min(a.burn_in, T - 1)] = 0.0
-    st = {k: torch.zeros((), device=dev) for k in ("vl", "pg", "ent", "kl", "clipfrac", "bc", "aux")}
+    st = {k: torch.zeros((), device=dev) for k in ("vl", "pg", "ent", "kl", "clipfrac", "bc", "aux", "sysid")}
+    sysid_idx = torch.tensor(SYSID_IDX, device=dev)
+    rl_on = False                                                   # --imitate-rl-from has switched the imitation blocks to RL
 
     def update_work(mb, value_only, bc_phase, use_teacher):
         B = len(mb)
@@ -272,7 +308,7 @@ def main(argv=None):
             Hs, E = net.unroll(o, h0_b[mb], dprev_b[:, mb])
             flat = Hs.reshape(T * B, H)
             mk = mask_b[:, mb].reshape(T * B, MASK_DIM)
-            v = critic(o, priv_b[:, mb].float()).float().reshape(-1)
+            v = critic(o, priv_b[:, mb].float(), mission_env[mb].expand(T, B)).float().reshape(-1)
             vl = (w * (v - symlog(ret_b[:, mb].reshape(-1))).square()).sum() / wsum
             loss = 0.5 * vl
             st["vl"].copy_(vl.detach())
@@ -300,6 +336,12 @@ def main(argv=None):
                 al = (w.unsqueeze(-1) * (aux - aux_b[:, mb].reshape(T * B, AUX_DIM).float()).square()).sum() / (wsum * AUX_DIM)
                 loss = loss + a.aux_coef * al
                 st["aux"].copy_(al.detach())
+                if net.sysid and a.sysid_coef > 0:                   # online system identification of the hidden DR values
+                    sid = net.sysid_head(flat).float()
+                    tgt = priv_b[:, mb].reshape(T * B, -1).index_select(-1, sysid_idx).float()
+                    sl = (w.unsqueeze(-1) * (sid - tgt).square()).sum() / (wsum * len(SYSID_IDX))
+                    loss = loss + a.sysid_coef * sl
+                    st["sysid"].copy_(sl.detach())
                 if net.balance is not None:
                     loss = loss + a.balance_coef * net.balance
         opt.zero_grad(set_to_none=True)
@@ -366,6 +408,11 @@ def main(argv=None):
             recorded.clear()
             print(f"  >>> learning rates x {mult:g}", flush=True)
         beta = min(a.bc_beta_end, a.bc_beta_end * it / max(1, a.bc_iters)) if bc_phase else 1.0
+        share = a.imitate_student if a.imitate_student_end < 0 else a.imitate_student + (a.imitate_student_end - a.imitate_student) * min(1.0, progress)
+        if any_imit and not rl_on and 0 <= a.imitate_rl_from <= progress:
+            rl_on = True                                           # the imitation blocks join the policy gradient
+            reinforce.fill_(1.0)
+            print(f"  >>> imitation blocks now also learn from reward (teacher weight {a.imitate_rl_teacher:g})", flush=True)
         if plr is not None:
             seeds, levels = plr.sample(N, a.level, a.level)
             env.set_episode_samples(seeds, levels)
@@ -379,9 +426,9 @@ def main(argv=None):
                 priv_b[t].copy_(env.privileged()); aux_b[t].copy_(env.auxiliary())
                 policy()
                 val_b[t] = out_val; act_b[t] = out_act; logp_b[t] = out_logp
-                if bc_phase or any_imit:      # DAgger: the teacher flies except for a share of whole student episodes
-                    share = beta if bc_phase else a.imitate_student                                 # (mixing single decisions
-                    student = torch.where(dp > 0, torch.rand(N, device=dev) < share, student)       # broke multi-step weapon runs)
+                if bc_phase or (any_imit and not rl_on):  # DAgger: the teacher flies except for a share of whole student episodes
+                    flip = beta if bc_phase else share                                                 # (mixing single decisions
+                    student = torch.where(dp > 0, torch.rand(N, device=dev) < flip, student)          # broke multi-step weapon runs)
                     flown = student if bc_phase else student | ~imit
                     env.act.copy_(torch.where(flown.unsqueeze(-1), out_act, teach_b[t]).int())
                 else:
@@ -438,10 +485,11 @@ def main(argv=None):
             torch.maximum(teach_env, floors, out=teach_env)
         taught = teach_w > 0 or (any_floor and not bc_phase)
         if any_imit and not bc_phase:
-            torch.maximum(teach_env, imit.float(), out=teach_env); taught = True
+            torch.maximum(teach_env, imit.float() * (a.imitate_rl_teacher if rl_on else 1.0), out=teach_env); taught = True
         ret_b.copy_(ret); adv_b.copy_(adv); h0_b.copy_(h0)
         variant = (value_only, bc_phase, taught)                     # which loss terms exist: one recorded graph per variant
-        terms = ["vl"] + ([] if value_only else (["aux"] + (["bc"] if taught else []) + ([] if bc_phase else ["pg", "ent", "kl", "clipfrac"])))
+        terms = ["vl"] + ([] if value_only else (["aux"] + (["sysid"] if net.sysid and a.sysid_coef > 0 else []) + (["bc"] if taught else [])
+                                                 + ([] if bc_phase else ["pg", "ent", "kl", "clipfrac"])))
         stop = False
         if graph_update:
             fit_slot_buffer()
@@ -482,6 +530,16 @@ def main(argv=None):
         ev_rate = None
         if drc is not None and fe is None:
             drc.observe(dE, dS)
+        if mdr is not None:                                          # per-mission randomisation curriculum
+            mdr.observe(env.episode_info()[0])
+            for name, lo, cnt, nd in mdr.maybe_advance(it):
+                env.set_dr_scale_slice(lo, cnt, nd)
+                print(f"  >>> {name} dr_scale -> {nd:.2f}", flush=True)
+            if 0 <= a.dr_force_by <= progress:                     # deadline: the gates are measured at full randomisation
+                for (name, _, lo, hi), c in zip(env.blocks, mdr.cur):
+                    if c.scale < a.dr_end - 1e-9:
+                        c.scale = a.dr_end; env.set_dr_scale_slice(lo, hi - lo, c.scale)
+                        print(f"  >>> {name} dr_scale -> {c.scale:.2f} (deadline)", flush=True)
         if fe is not None and it % a.eval_every == 0 and (a.patience <= 0 or it > a.bc_iters + a.critic_pretrain_iters):
             at_dr = drc.scale if drc is not None else a.dr_scale
             if eval_mix:
@@ -518,7 +576,8 @@ def main(argv=None):
             if tel.f is not None:
                 tel.log(it=it, steps=steps, elapsed_s=time.time() - t0, sps=N * T / (t_roll + t_upd), level=a.level, dr_scale=drc.scale if drc else a.dr_scale,
                         succ_rate=rate, ent=stats.get("ent"), kl=stats.get("kl"), aux_loss=stats.get("aux"), lr=a.lr,
-                        plr_size=plr.size if plr else None, eval_rate=ev_rate, explained_var=ev)
+                        plr_size=plr.size if plr else None, eval_rate=ev_rate, explained_var=ev, sysid_loss=stats.get("sysid"),
+                        mission_dr=mdr.scales() if mdr else None, imitation_student_share=share if any_imit else None, imitation_rl=rl_on)
         if a.patience > 0 and flat >= a.patience:
             print(f"early stop at iteration {it} ({steps / 1e6:.2f}M decisions): {flat} evaluations without a gain of {a.min_gain:.0%}", flush=True)
             break

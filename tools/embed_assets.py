@@ -41,8 +41,8 @@ def main():
     if pilot is None:
         sys.exit("embed_assets: no pilot weights; expected " + " or ".join(str(p.relative_to(ROOT)) for p in PILOTS))
     payload = pilot.read_bytes()
-    if payload[:4] != b"VNN3":
-        sys.exit(f"embed_assets: {pilot} is not a VNN3 brain file")
+    if payload[:4] not in (b"VNN3", b"VNN4"):
+        sys.exit(f"embed_assets: {pilot} is not a VNN3/VNN4 brain file")
     write("viper_pilot_data.h", array("g_viper_pilot", payload) + f"\n#define VIPER_PILOT_SIZE {len(payload)}")
     print(f"pilot  {pilot.relative_to(ROOT)}  {len(payload):,} bytes")
 

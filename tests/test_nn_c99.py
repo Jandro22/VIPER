@@ -19,15 +19,22 @@ from export_c99 import export  # noqa: E402
 from viper_puffer import ViperVecEnv  # noqa: E402
 
 tmp = tempfile.mkdtemp(prefix="vnn_")
-dll_path = os.path.join(ROOT, "build", "viper_nn.dll")
+dll_path = os.path.join(ROOT, "build", "viper_nn.dll" if os.name == "nt" else "libviper_nn.so")
 os.makedirs(os.path.join(ROOT, "build", "o_nn"), exist_ok=True)
+if os.name != "nt":                                   # Linux (ARC): the same library with the system C compiler
+    srcs = [os.path.join(ROOT, "core", "src", f) for f in sorted(os.listdir(os.path.join(ROOT, "core", "src"))) if f.endswith(".c")]
+    cc = os.environ.get("CC", "cc")
+    r = subprocess.run([cc, "-O2", "-std=c11", "-mavx2", "-mfma", "-shared", "-fPIC", "-I", os.path.join(ROOT, "core", "include")] + srcs + ["-lm", "-o", dll_path],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stderr[-3000:]); raise SystemExit("shared library build failed")
 bat = os.path.join(tmp, "b.bat")
 with open(bat, "w") as f:
     f.write(f'@echo off\ncall "{os.path.join(ROOT, "tools", "vcvars.bat")}" || exit /b 1\n')
     srcs = " ".join(f"core\\src\\viper_{n}.c" for n in "acmi aero autopilot campaign dlz env fcc flcs fpec gear live mouseaim nn physics scenarios sensors terrain traffic weapons".split())
     f.write(f'cl /nologo /LD /std:c11 /O2 /fp:precise /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /Icore\\include {srcs} /Fobuild\\o_nn\\ /Fe:build\\viper_nn.dll '
             '/link /EXPORT:viper_nn_load /EXPORT:viper_nn_step /EXPORT:viper_nn_free /EXPORT:viper_nn_hidden\n')
-r = subprocess.run(["cmd", "/c", bat], cwd=ROOT, capture_output=True, text=True)
+r = subprocess.run(["cmd", "/c", bat], cwd=ROOT, capture_output=True, text=True) if os.name == "nt" else subprocess.CompletedProcess([], 0)
 if r.returncode != 0:
     print(r.stdout[-3000:]); raise SystemExit("DLL build failed")
 C = ctypes.CDLL(dll_path)
@@ -47,17 +54,27 @@ obs = np.concatenate([f[0] for f in frames]); mask = np.concatenate([f[1] for f 
 fails = 0
 torch.manual_seed(3)
 CHECKPOINT = sys.argv[1] if len(sys.argv) > 1 else None
-for width, sa in (((None, None),) if CHECKPOINT else ((1.0, False), (1.0, True), (0.5, False), (2.0, False))):
+import re
+_H = open(os.path.join(ROOT, "core", "include", "viper_nn.h")).read()
+MAX_O, MAX_H = (int(re.search(rf"#define {k} (\d+)", _H).group(1)) for k in ("VNN_MAX_O", "VNN_MAX_H"))
+# (width, self_attn, hidden_size, residual blocks, float16 file): the first four are the VNN3 shapes, the rest VNN4
+CASES = ((1.0, False, None, 0, False), (1.0, True, None, 0, False), (0.5, False, None, 0, False), (2.0, False, None, 0, False),
+         (1.0, False, 384, 2, False), (1.0, True, 256, 1, True), (2.0, True, 512, 2, True))
+for width, sa, hs, blocks, fp16 in (((None, None, None, 0, False),) if CHECKPOINT else CASES):
     if CHECKPOINT:
         net = load_policy(CHECKPOINT, "cpu")[0].eval()
-        width, sa = net.width, net.self_attn
+        width, sa, hs, blocks = net.width, net.self_attn, net.hidden, net.blocks
     else:
-        net = ViperPolicy("brain", width=width, self_attn=sa).eval()
+        net = ViperPolicy("brain", width=width, self_attn=sa, hidden_size=hs, blocks=blocks).eval()
         with torch.no_grad():
             for p in net.parameters():
                 p.add_(torch.randn_like(p) * 0.05)
+    if fp16:                                       # the reference uses the weights the file stores
+        with torch.no_grad():
+            for p in net.parameters():
+                p.copy_(p.half().float())
     path = os.path.join(tmp, "n.bin")
-    n = export(net, path)
+    n = export(net, path, fp16=fp16)
     nn = C.viper_nn_load(path.encode())
     assert nn, "load failed"
     N, T = 48, len(frames)
@@ -85,7 +102,7 @@ for width, sa in (((None, None),) if CHECKPOINT else ((1.0, False), (1.0, True),
             traced_act = np.empty_like(act)
             # ViperNetTrace: counts, observation, encoder, hidden, delta, probabilities, action.
             trace = ctypes.create_string_buffer(
-                4 * (2 + frames[t][0][i].size + 256 + 256 + 256 + N_LOGITS + NB))
+                4 * (2 + frames[t][0][i].size + MAX_O + MAX_H + MAX_H + N_LOGITS + NB))
             C.viper_nn_step_traced(nn, frames[t][0][i].ctypes.data, frames[t][1][i].ctypes.data,
                                    traced_h.ctypes.data, traced_logits.ctypes.data, traced_act.ctypes.data,
                                    ctypes.addressof(trace))
@@ -99,7 +116,8 @@ for width, sa in (((None, None),) if CHECKPOINT else ((1.0, False), (1.0, True),
     actions_match = same == total if CHECKPOINT else same >= 0.995 * total
     ok = maxerr < 2e-3 and actions_match
     fails += not ok
-    print(f"[{'PASS' if ok else 'FAIL'}] width {width} self_attn {sa}: {n:,} exported weights, max logit error {maxerr:.2e}, identical greedy actions {same}/{total}")
+    print(f"[{'PASS' if ok else 'FAIL'}] width {width} self_attn {sa} hidden {net.hidden} blocks {net.blocks} {'fp16' if fp16 else 'fp32'} "
+          f"({open(path, 'rb').read(4).decode()}, {os.path.getsize(path):,} B): {n:,} exported weights, max logit error {maxerr:.2e}, identical greedy actions {same}/{total}")
     print(f"  trace on/off: bit-identical actions, logits and recurrent state {total}/{total}")
     C.viper_nn_free(ctypes.c_void_p(nn))
 bad = bytearray(open(path, "rb").read()); bad[8] ^= 0xFF

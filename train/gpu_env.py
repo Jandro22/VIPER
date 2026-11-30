@@ -21,7 +21,7 @@ _dll = None
 def _lib():
     global _dll
     if _dll is None:
-        d = ctypes.CDLL(os.path.join(ROOT, "bindings", "cuda", "viper_cuda_env.dll"))
+        d = ctypes.CDLL(os.path.join(ROOT, "bindings", "cuda", "viper_cuda_env.dll" if os.name == "nt" else "viper_cuda_env.so"))
         P, I, U, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_float
         sig = {
             "viper_cuda_env_setup": [ctypes.c_char_p], "viper_cuda_env_init_host": [P, I, U, I, I],
@@ -43,7 +43,7 @@ def _lib():
         if rc != 0:
             raise RuntimeError(f"viper_cuda_env_setup failed ({rc}): -2 = DLZ table missing (tools/build_dlz.ps1)")
         if d.viper_cuda_env_schema() != SCHEMA_HASH:
-            raise RuntimeError(f"SCHEMA MISMATCH: dll {d.viper_cuda_env_schema():08x} python {SCHEMA_HASH:08x} - rebuild bindings/cuda/build_env.ps1")
+            raise RuntimeError(f"SCHEMA MISMATCH: library {d.viper_cuda_env_schema():08x} python {SCHEMA_HASH:08x} - rebuild bindings/cuda/build_env.ps1 (Linux: build_env.sh)")
         _dll = d
     return _dll
 

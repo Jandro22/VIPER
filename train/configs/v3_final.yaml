@@ -1,0 +1,52 @@
+# v3 (amendment 6 of train/prereg.yaml): the amendment-5 recipe plus a twice-as-large brain that still meets the brain budget,
+# online system identification, per-mission value heads and randomisation curricula, and a ground-attack student that is
+# gradually handed the controls and then learns from reward.  One run per training seed (--seed 0..4); the budget is in
+# decisions per seed (amendment 4, rule 1); --minutes is only a safety cap.
+#   python train/train_gpu_ppo.py --config train/configs/v3_final.yaml --seed 0 --out train/checkpoints/v3/v3_s0.pt
+name: v3_final
+seed: 0
+envs: 4096
+horizon: 64
+burn_in: 8
+minutes: 720
+total_steps: 1000000000
+epochs: 2
+minibatches: 8
+lr: 0.00025
+tau_h: 40.0
+tau_lambda: 5.0
+plr: 0
+eval_every: 40
+eval_envs: 768          # 128 per scenario, flown in one pass
+scenario: a2a           # label only: the blocks below are what is flown
+mix: a2a:0.30,bvr:0.14,wvr:0.14,sead:0.12,cas:0.16,mixed:0.12,traffic:0.02
+eval_scenarios: sead,cas,bvr,wvr,mixed,traffic
+arch: brain
+obs_mode: v2
+hz: 5
+league: 1
+snapshot_every: 20
+bc_iters: 60
+bc_beta_end: 0.3
+critic_pretrain_iters: 5
+teacher_coef: 0.5
+teacher_decay_iters: 250
+teacher_floor: mixed:0.15
+lr_drops: 0.65:0.4,0.85:0.15
+# ---- amendment 6 ----
+hidden_size: 192        # 499,776 exported weights; p99 0.078 ms per decision (budget 0.125 ms, unchanged)
+blocks: 1               # one residual pre-norm block between the GRU and the heads
+sysid_coef: 0.1         # the GRU state predicts wind, mass, air density and the DR scale (training only)
+mission_values: 1       # one critic value head per mission block
+dr_per_mission: 1       # each mission's dr_scale climbs on its own success ...
+dr_start: 0.5
+dr_step: 0.1
+dr_thresh: 0.5
+dr_window: 400
+dr_cooldown: 10
+dr_force_by: 0.5        # ... and every mission flies at dr_scale 1 for the second half of the run
+imitate: cas            # ground attack: imitation first ...
+imitate_student: 0.35
+imitate_student_end: 0.8
+imitate_rl_from: 0.6    # ... then also the policy gradient, anchored to the script with teacher weight 0.3
+imitate_rl_teacher: 0.3

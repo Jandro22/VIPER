@@ -254,6 +254,43 @@ unified_report: mixed_dr1.objective_completion
 final_model_config: train/configs/v2_final.yaml
 final_model_seeds: 1
 
+# ===================================================================================================================
+# AMENDMENT 6 - 2026-11-30.  Made AFTER the final model of amendment 5 and BEFORE any v3 training run.  Requested by the
+# project owner.  No gate, reference, threshold or evaluation setting changed.
+#
+# Starting point (results/final_eval.json, one seed): unified_primary passed; unified_and_cas failed (S 0.389 against
+# 0.532: ground attack 100 % at DR 0, 36.6 % at DR 1 against the script's 94.0 %); unified_and_bvr failed (S 0.714 against
+# 0.810); and the protocol's five training seeds were never run.
+#
+# The v3 arm (train/configs/v3_final.yaml) keeps every amendment-5 setting and adds:
+#   * a larger brain: GRU 192 wide (was 128) and one residual pre-norm MLP block between the GRU and the heads; 499,776
+#     exported weights (was 240,192).  Measured with tests/bench_step.c on the development laptop: p99 0.078 ms per
+#     decision, inside brain_budget_p99_ms 0.125, which is NOT changed.  Shapes measured above it and therefore excluded:
+#     GRU 256 + 1 block 0.132 ms, GRU 256 + 2 blocks + self-attention 0.32 ms, width 2 / GRU 512 + 2 blocks 2.4 ms;
+#   * a training-only head that predicts the hidden domain-randomisation values from the GRU state (wind, mass, air
+#     density, DR scale; weight 0.1), never exported;
+#   * one critic value head per mission block;
+#   * a dr_scale curriculum per mission (start 0.5, step 0.1 at 50 % rolling success over 400 episodes), with every mission
+#     at dr_scale 1 for the second half of the run whatever its progress;
+#   * ground attack: the student's share of the imitation episodes ramps from 0.35 to 0.80; from 60 % of the run the block
+#     also gets the policy gradient, the student flies all its episodes, and the teacher weight stays at 0.3.
+#
+# Protocol: five training seeds (protocol_gating_seeds), 1e9 decisions each (budget in decisions, amendment 4 rule 1),
+# checkpoint selected per seed on selection seeds as before; evaluation with train/eval_matrix.py at the pinned seed
+# base, 500 episodes per cell; the v3_* conditions below are the unified_* conditions verbatim.  The launch-zone table
+# core/data/dlz_lut.bin is NOT rebuilt: its drift test fails only on the source hash (numeric drift within limits), and a
+# rebuild would change the environment the reference values were measured in.  Development checks (short runs, one seed)
+# are not gate results.  The game keeps the amendment-5 pilot unless v3 passes.  If v3 fails, its result stands as reported.
+v3_config: train/configs/v3_final.yaml
+v3_seeds: 5
+v3_decisions_per_seed: 1000000000
+v3_primary: S(sead_dr1.sam_kill_frac) >= thr_1b_sead
+v3_and_cas: S(cas_dr1.win) >= thr_1b_cas
+v3_and_bvr: S(bvr_dr0.exchange_ratio) >= thr_1b_bvr
+v3_and_waste: sead_dr1.waste_rate == 0 and sead_dr1.dup_harm_per_ep == 0
+v3_nonregression: traffic_dr1.win >= rung1a-0.02 and bvr_dr1.win >= rung1a-0.02 and wvr_dr1.win >= rung1a-0.02
+v3_report: mixed_dr1.objective_completion
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000

@@ -71,3 +71,45 @@ class DrCurriculum:
 
     def load_state_dict(self, st):
         self.scale = float(st["scale"]); self._last_adv_it = int(st["last_adv_it"]); self.history = [tuple(h) for h in st["history"]]
+
+
+class MissionDrCurriculum:
+    """Amendment 6: one DrCurriculum per --mix block, so each mission's dr_scale rises only once THAT mission is doing well
+    (a hard mission no longer holds the others back, and an easy one no longer drags a hard one into full randomisation).
+    Results come from the env's per-env episode info (count, ..., won), so it needs no extra simulator counters."""
+
+    def __init__(self, blocks, start=0.0, end=1.0, step=0.1, thresh=0.85, window=400, cooldown=20):
+        """blocks: [(name, level, first env, one past the last), ...] as GpuVecEnv.blocks"""
+        self.blocks = list(blocks)
+        self.cur = [DrCurriculum(start, end, step, thresh, window, cooldown) for _ in self.blocks]
+        self._seen = None
+
+    @classmethod
+    def from_args(cls, a, blocks):
+        if not getattr(a, "dr_per_mission", 0):
+            return None
+        return cls(blocks, a.dr_start if a.dr_start is not None else 0.0, a.dr_end, a.dr_step, a.dr_thresh, a.dr_window, a.dr_cooldown)
+
+    def scales(self):
+        return {b[0]: c.scale for b, c in zip(self.blocks, self.cur)}
+
+    def observe(self, episode_info):
+        """episode_info: [N, >=4] array, column 0 = finished episodes, column 3 = whether the latest one was won"""
+        counts = episode_info[:, 0]
+        if self._seen is None:
+            self._seen = counts.copy()
+            return
+        for (name, _, lo, hi), c in zip(self.blocks, self.cur):
+            done = counts[lo:hi] != self._seen[lo:hi]
+            if done.any():
+                c.observe(int(done.sum()), int((episode_info[lo:hi, 3][done] > 0).sum()))
+        self._seen = counts.copy()
+
+    def maybe_advance(self, it):
+        """[(name, first env, count, new scale), ...] for the missions that stepped up"""
+        out = []
+        for (name, _, lo, hi), c in zip(self.blocks, self.cur):
+            nd = c.maybe_advance(it)
+            if nd is not None:
+                out.append((name, lo, hi - lo, nd))
+        return out

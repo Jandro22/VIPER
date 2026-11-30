@@ -44,9 +44,11 @@ int main(int argc, char** argv) {
         memcpy(sixteen + V2_OWN_DIM + k * V2_ENT_DIM, sixteen + V2_OWN_DIM, sizeof(float) * V2_ENT_DIM);   /* worst case: all 16 slots valid */
     printf("[gate i: brain micro-benchmark, single thread; worst case 16 valid entities (this scene has %d)]  budget p99 <= %.3f ms\n", nent, BUDGET_P99_MS);
     float* lat = (float*)malloc(sizeof(float) * (size_t)calls);
-    static const ViperNNShape SHAPES[4] = { { 24, 64, 128, 128, 0 }, { 24, 64, 128, 128, 1 }, { 12, 32, 64, 64, 0 }, { 48, 128, 256, 256, 0 } };
-    static const char* NM[4] = { "target (width 1)", "target + self-attention", "width 0.5", "width 2" };
-    for (int v = 0; v < 4; v++) {
+    static const ViperNNShape SHAPES[8] = { { 24, 64, 128, 128, 0, 0 }, { 24, 64, 128, 128, 1, 0 }, { 12, 32, 64, 64, 0, 0 }, { 48, 128, 256, 256, 0, 0 },
+                                            { 24, 64, 128, 192, 0, 1 }, { 24, 64, 128, 192, 1, 1 }, { 24, 64, 128, 256, 0, 1 }, { 24, 64, 128, 256, 1, 2 } };
+    static const char* NM[8] = { "target (width 1)", "target + self-attention", "width 0.5", "width 2",
+                                 "H192 + 1 block", "H192 + 1 block + self-att", "H256 + 1 block", "H256 + 2 blocks + self-att" };
+    for (int v = 0; v < 8; v++) {
         ViperNN* nn = viper_nn_random(SHAPES[v], 7u);
         float h[VNN_MAX_H]; memset(h, 0, sizeof(h)); int32_t act[VIPER_ACT_BRANCHES];
         int n = v == 0 ? calls : calls / 10; long sink = 0;

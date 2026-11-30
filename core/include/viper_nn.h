@@ -1,7 +1,9 @@
 /* viper_nn.h - dependency-free C99 forward pass of the exported tactical brain (design doc section 7):
  * type-specific entity projections -> shared MLP + type embedding -> [self-attention] -> ownship cross-attention -> GRU ->
- * pointer target head and autoregressive masked heads.  One policy, one .bin; the file carries the interface schema hash and
- * loading fails loudly on a mismatch. */
+ * [residual pre-norm MLP blocks] -> pointer target head and autoregressive masked heads.  One policy, one .bin; the file
+ * carries the interface schema hash and loading fails loudly on a mismatch.
+ * Files: VNN3 (float32, no residual blocks; every brain trained before amendment 6) and VNN4 (adds the number of residual
+ * blocks and the stored precision, float32 or float16; half weights are widened to float32 at load). */
 #ifndef VIPER_NN_H
 #define VIPER_NN_H
 #include <stddef.h>
@@ -11,11 +13,13 @@
 extern "C" {
 #endif
 #define VNN_VERSION 3
+#define VNN_VERSION4 4
+#define VNN_MAX_BLOCKS 4
 #define VNN_TYPES 8
 #define VNN_PREFIX (VIPER_N_LOGITS - VIPER_N_TGT - VIPER_N_COMMIT)      /* one-hot of earlier choices: 63 */
 #define VNN_HEAD_BINS (VIPER_N_LOGITS - VIPER_N_TGT)                    /* 66 */
 #define VNN_MAX_D 128
-#define VNN_MAX_H 256
+#define VNN_MAX_H 512
 #define VNN_MAX_O 256
 #ifdef _WIN32
 #define VNN_API __declspec(dllexport)
@@ -23,7 +27,7 @@ extern "C" {
 #define VNN_API
 #endif
 typedef struct ViperNN ViperNN;
-typedef struct { uint32_t d_in, d, o, h, self_attn; } ViperNNShape;
+typedef struct { uint32_t d_in, d, o, h, self_attn, blocks; } ViperNNShape;     /* blocks: residual MLP blocks after the GRU */
 typedef struct {
     int encoder_count, hidden_count;
     float obs[VIPER_OBS_DIM];

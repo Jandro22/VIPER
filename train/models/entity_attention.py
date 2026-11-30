@@ -5,7 +5,15 @@ ViperPolicy(arch="brain")   design-doc section 7: type-specific entity projectio
                             autoregressive masked heads.  Mirrors core/src/viper_nn.c exactly (train/export_c99.py).
 ViperPolicy(arch="legacy")  the previous token-MoE encoder + Soft-MoE trunk + GRU with factorised heads, re-sized for either the
                             legacy observation + mask bits (Ablation 1a) or the v2 observation (1b).  Masks stay conditional.
-Critic                      asymmetric, never exported: ownship observation + privileged truth state, symlog value.
+Critic                      asymmetric, never exported: ownship observation + privileged truth state, symlog value; optionally
+                            one value head per mission (--value-heads) so missions with different reward scales do not share one.
+
+Amendment 6 options of the brain (all default off, so every earlier checkpoint loads and exports unchanged):
+  hidden_size   GRU width independent of `width` (C99 runtime up to 512)
+  blocks        residual pre-norm MLP blocks between the GRU and the heads: z = h + W2 silu(W1 LayerNorm(h)), inner 2H; the
+                recurrent state stays h, so the hand-written recurrence (brain_recur.py) is untouched
+  sysid         training-only head predicting the hidden domain-randomisation values (wind, mass, air density, DR scale)
+                from the GRU state - online system identification; never exported
 
 Action sampling, log-probability and entropy always use the SAME masked distribution (masks live in the rollout buffer)."""
 import math
@@ -26,6 +34,23 @@ warnings.filterwarnings("ignore", message="RNN module weights are not part of si
 
 NEG = -1.0e4
 LEG_HEAD, LEG_SLOT = 65, 14
+# privileged-vector entries the system-ID head predicts (core/src/viper_env.c viper_env_privileged): wind north and east,
+# aircraft mass, air-density offset, effective DR scale - quantities the actor never observes directly
+SYSID_IDX = (0, 1, 2, 4, 11)
+
+
+class ResidualBlock(nn.Module):
+    """pre-norm residual MLP, inner width 2H; the output layer starts at zero so a new block begins as the identity."""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.ln = nn.LayerNorm(dim)
+        self.w1 = nn.Linear(dim, 2 * dim)
+        self.w2 = nn.Linear(2 * dim, dim)
+        nn.init.zeros_(self.w2.weight); nn.init.zeros_(self.w2.bias)
+
+    def forward(self, x):
+        return x + self.w2(silu(self.w1(self.ln(x))))
 
 
 def silu(x):
@@ -193,7 +218,8 @@ class SoftMoE(nn.Module):
 
 # ------------------------------------------------------------------ policy
 class ViperPolicy(nn.Module):
-    def __init__(self, arch="brain", obs_mode="v2", width=1.0, self_attn=False, hidden=128, d=64, ctx=128, trunk=256):
+    def __init__(self, arch="brain", obs_mode="v2", width=1.0, self_attn=False, hidden=128, d=64, ctx=128, trunk=256,
+                 hidden_size=None, blocks=0, sysid=False):
         super().__init__()
         assert arch in ("brain", "legacy") and obs_mode in ("v2", "legacy")
         assert not (arch == "brain" and obs_mode == "legacy"), "the typed-entity brain reads the v2 observation"
@@ -204,6 +230,8 @@ class ViperPolicy(nn.Module):
         self.occupied = None                                       # brain: set by the trainer around a training batch (encode)
         if arch == "brain":
             self.d_in, self.d, self.o, self.hidden = int(24 * width), int(64 * width), int(128 * width), int(128 * width)
+            if hidden_size:
+                self.hidden = int(hidden_size)
             d_, o_, H = self.d, self.o, self.hidden
             self.type_w = nn.Parameter(torch.empty(N_TYPES, self.d_in, ENT_DIM)); self.type_b = nn.Parameter(torch.zeros(N_TYPES, self.d_in))
             for t in range(N_TYPES):
@@ -239,13 +267,31 @@ class ViperPolicy(nn.Module):
             self.own_dim = OWN_DIM if obs_mode == "v2" else LEG_HEAD
         self.obs_dim = OBS_DIM if obs_mode == "v2" else LEGACY_OBS_DIM
         self.aux_head = nn.Linear(self.hidden, AUX_DIM)
+        self.blocks = int(blocks) if arch == "brain" else 0
+        self.trunk_blocks = nn.ModuleList(ResidualBlock(self.hidden) for _ in range(self.blocks))
+        self.sysid = bool(sysid)
+        if self.sysid:
+            self.sysid_head = nn.Linear(self.hidden, len(SYSID_IDX))
         self.balance = None
         pos, real = head_layout()
         self.register_buffer("head_pos", pos, persistent=False); self.register_buffer("head_real", real, persistent=False)
         self.register_buffer("head_off", torch.tensor([0] + [sum(ACT_BINS[1:b]) for b in range(1, NB)]), persistent=False)
 
     def config(self):
-        return dict(arch=self.arch, obs_mode=self.obs_mode, width=self.width, self_attn=self.self_attn, hidden=self.hidden)
+        c = dict(arch=self.arch, obs_mode=self.obs_mode, width=self.width, self_attn=self.self_attn, hidden=self.hidden)
+        if self.arch == "brain" and self.hidden != int(128 * self.width):
+            c["hidden_size"] = self.hidden
+        if self.blocks:
+            c["blocks"] = self.blocks
+        if self.sysid:
+            c["sysid"] = True
+        return c
+
+    def trunk(self, h):
+        """the residual blocks between the recurrent state and the heads (identity when there are none)."""
+        for blk in self.trunk_blocks:
+            h = blk(h)
+        return h
 
     @classmethod
     def from_config(cls, c):
@@ -324,7 +370,7 @@ class ViperPolicy(nn.Module):
     def step(self, obs, h):
         f = self.encode(obs)
         h2 = self.recur(f, h)
-        return (h2, f.get("E")), h2
+        return (self.trunk(h2), f.get("E")), h2
 
     def unroll(self, obs, h0, done_prev):
         """obs [T,B,obs_dim], h0 [B,H], done_prev [T,B] (1 = hidden reset before step t) -> (H [T,B,H], E [T*B,16,d] or None)."""
@@ -336,7 +382,7 @@ class ViperPolicy(nn.Module):
             seq = lambda v: v.reshape(T, B, *v.shape[1:])
             H = BrainUnroll.apply(seq(f["o"]), seq(f["K"]), seq(f["V"]), seq(f["valid"]), h0, done_prev, self.wq.weight, self.wq.bias,
                                   self.wo.weight, self.wo.bias, self.gru.weight_ih, self.gru.weight_hh, self.gru.bias_ih, self.gru.bias_hh)
-            return H, f["E"]
+            return self.trunk(H), f["E"]
         per_t = {k: v.reshape(T, B, *v.shape[1:]) for k, v in f.items()}
         h = h0
         out = []
@@ -344,7 +390,7 @@ class ViperPolicy(nn.Module):
             h = h * (1.0 - done_prev[t]).unsqueeze(-1).to(h.dtype)
             h = self.recur({k: v[t] for k, v in per_t.items()}, h)
             out.append(h)
-        return torch.stack(out), f.get("E")
+        return self.trunk(torch.stack(out)), f.get("E")
 
     # ---- heads ----
     def _tgt_logits(self, h, E):
@@ -442,16 +488,28 @@ def table_kl(ref, cur):
 
 
 class Critic(nn.Module):
-    """Asymmetric critic (training only): ownship observation + privileged truth state -> symlog(value)."""
+    """Asymmetric critic (training only): ownship observation + privileged truth state -> symlog(value).
+    heads > 1: one value per mission; forward() then takes each row's mission index."""
 
-    def __init__(self, own_dim, width=256):
+    def __init__(self, own_dim, width=256, heads=1):
         super().__init__()
-        self.own_dim = own_dim
-        self.net = nn.Sequential(nn.Linear(own_dim + PRIV_DIM, width), nn.SiLU(), nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 1))
+        self.own_dim, self.heads = own_dim, int(heads)
+        self.net = nn.Sequential(nn.Linear(own_dim + PRIV_DIM, width), nn.SiLU(), nn.Linear(width, width), nn.SiLU(), nn.Linear(width, self.heads))
         nn.init.zeros_(self.net[-1].weight); nn.init.zeros_(self.net[-1].bias)
 
-    def forward(self, obs, priv):
-        return self.net(torch.cat([obs[..., :self.own_dim], priv], dim=-1)).squeeze(-1)
+    def forward(self, obs, priv, mission=None):
+        v = self.net(torch.cat([obs[..., :self.own_dim], priv], dim=-1))
+        if self.heads == 1:
+            return v.squeeze(-1)
+        return torch.gather(v, -1, mission.unsqueeze(-1).long()).squeeze(-1)
+
+    def load_from(self, state):
+        """a checkpoint's critic, widened if it had fewer value heads (each new head starts as a copy of head 0)."""
+        w, b = state["net.4.weight"], state["net.4.bias"]
+        if w.shape[0] != self.heads:
+            state = dict(state)
+            state["net.4.weight"] = w[:1].repeat(self.heads, 1); state["net.4.bias"] = b[:1].repeat(self.heads)
+        self.load_state_dict(state)
 
 
 def symlog(x):

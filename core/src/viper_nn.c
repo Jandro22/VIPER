@@ -17,6 +17,8 @@ struct ViperNN {
     float* mem; long n;
     float *tw, *tb, *l1w, *l1b, *l2w, *l2b, *temb, *sqw, *skw, *svw, *sow, *sob, *o1w, *o1b, *o2w, *o2b, *qw, *qb, *kw, *vw, *ow, *ob,
           *gih, *ghh, *gbih, *gbhh, *pw, *nullw, *nulle, *hw, *hb;
+    /* residual pre-norm MLP blocks on the GRU output (VNN4): z += W2 silu(W1 LayerNorm(z)), inner width 2H */
+    float *lng[VNN_MAX_BLOCKS], *lnb[VNN_MAX_BLOCKS], *b1w[VNN_MAX_BLOCKS], *b1b[VNN_MAX_BLOCKS], *b2w[VNN_MAX_BLOCKS], *b2b[VNN_MAX_BLOCKS];
 };
 
 static long layout(ViperNN* nn, float* base) {
@@ -31,12 +33,16 @@ static long layout(ViperNN* nn, float* base) {
     TAKE(gih, 3 * H * (o + d)); TAKE(ghh, 3 * H * H); TAKE(gbih, 3 * H); TAKE(gbhh, 3 * H);
     TAKE(pw, d * H); TAKE(nullw, H); TAKE(nulle, d);
     TAKE(hw, (long)VNN_HEAD_BINS * (H + d + VNN_PREFIX)); TAKE(hb, VNN_HEAD_BINS);
+    for (uint32_t k = 0; k < nn->s.blocks; k++) {             /* after the heads: a VNN3 layout is a prefix of this one */
+        TAKE(lng[k], H); TAKE(lnb[k], H); TAKE(b1w[k], 2 * H * H); TAKE(b1b[k], 2 * H); TAKE(b2w[k], H * 2 * H); TAKE(b2b[k], H);
+    }
 #undef TAKE
     return at;
 }
 
 static int shape_ok(ViperNNShape s) {
-    return s.d_in > 0 && s.d_in <= VNN_MAX_D && s.d >= 4 && s.d <= VNN_MAX_D && s.d % 4 == 0 && s.o > 0 && s.o <= VNN_MAX_O && s.h > 0 && s.h <= VNN_MAX_H;
+    return s.d_in > 0 && s.d_in <= VNN_MAX_D && s.d >= 4 && s.d <= VNN_MAX_D && s.d % 4 == 0 && s.o > 0 && s.o <= VNN_MAX_O && s.h > 0 && s.h <= VNN_MAX_H
+           && s.blocks <= VNN_MAX_BLOCKS;
 }
 
 static ViperNN* alloc_nn(ViperNNShape s) {
@@ -51,42 +57,57 @@ static ViperNN* alloc_nn(ViperNNShape s) {
     return nn;
 }
 
+/* IEEE half -> float, exact for every half value (no F16C instructions needed) */
+static float half_to_float(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, exp = (h >> 10) & 31u, man = h & 1023u, bits;
+    if (exp == 0) {
+        if (!man) bits = sign;
+        else { exp = 113; while (!(man & 1024u)) { man <<= 1; exp--; } bits = sign | (exp << 23) | ((man & 1023u) << 13); }
+    } else if (exp == 31) bits = sign | 0x7F800000u | (man << 13);
+    else bits = sign | ((exp + 112u) << 23) | (man << 13);
+    float f; memcpy(&f, &bits, 4); return f;
+}
+
+/* one parser for files and memory images: VNN3 = magic + 9 header words + float32 weights; VNN4 = magic + 11 header words
+ * (the 9, the number of residual blocks, the stored precision: 0 float32, 1 float16) + weights */
+static ViperNN* parse_brain(const unsigned char* p, size_t size, const char* what) {
+    uint32_t hdr[11] = { 0 };
+    int v4 = size >= 4 && !memcmp(p, "VNN4", 4), words = v4 ? 11 : 9;
+    if (size < 4 + 4u * (size_t)words || (!v4 && memcmp(p, "VNN3", 4))) { fprintf(stderr, "viper_nn: %s is not a VNN3/VNN4 brain\n", what); return 0; }
+    memcpy(hdr, p + 4, 4u * (size_t)words);
+    if (hdr[0] != (uint32_t)(v4 ? VNN_VERSION4 : VNN_VERSION)) { fprintf(stderr, "viper_nn: %s has an unknown version %u\n", what, hdr[0]); return 0; }
+    if (hdr[1] != viper_schema_hash() || hdr[7] != V2_OWN_DIM || hdr[8] != V2_ENT_DIM) {
+        fprintf(stderr, "viper_nn: SCHEMA MISMATCH in %s (file %08x own %u ent %u, library %08x own %d ent %d)\n", what, hdr[1], hdr[7], hdr[8], viper_schema_hash(), V2_OWN_DIM, V2_ENT_DIM);
+        return 0;
+    }
+    ViperNNShape s; s.d_in = hdr[2]; s.d = hdr[3]; s.o = hdr[4]; s.h = hdr[5]; s.self_attn = hdr[6] & 1u; s.blocks = v4 ? hdr[9] : 0;
+    uint32_t half = v4 ? hdr[10] : 0;
+    if (half > 1) { fprintf(stderr, "viper_nn: %s has an unknown weight precision %u\n", what, half); return 0; }
+    ViperNN* nn = alloc_nn(s);
+    if (!nn) { fprintf(stderr, "viper_nn: %s has an unsupported shape\n", what); return 0; }
+    nn->flags = hdr[6];
+    size_t at = 4 + 4u * (size_t)words, need = (half ? 2u : 4u) * (size_t)nn->n;
+    if (size - at != need) { fprintf(stderr, "viper_nn: %s has the wrong size\n", what); viper_nn_free(nn); return 0; }
+    if (half) for (long i = 0; i < nn->n; i++) { uint16_t v; memcpy(&v, p + at + 2 * (size_t)i, 2); nn->mem[i] = half_to_float(v); }
+    else memcpy(nn->mem, p + at, need);
+    return nn;
+}
+
 ViperNN* viper_nn_load(const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "viper_nn: cannot open %s\n", path); return 0; }
-    char magic[4]; uint32_t hdr[9];
-    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "VNN3", 4) || fread(hdr, 4, 9, f) != 9 || hdr[0] != VNN_VERSION) {
-        fprintf(stderr, "viper_nn: %s is not a VNN3 brain file\n", path); fclose(f); return 0;
-    }
-    if (hdr[1] != viper_schema_hash() || hdr[7] != V2_OWN_DIM || hdr[8] != V2_ENT_DIM) {
-        fprintf(stderr, "viper_nn: SCHEMA MISMATCH in %s (file %08x own %u ent %u, library %08x own %d ent %d)\n", path, hdr[1], hdr[7], hdr[8], viper_schema_hash(), V2_OWN_DIM, V2_ENT_DIM);
-        fclose(f); return 0;
-    }
-    ViperNNShape s; s.d_in = hdr[2]; s.d = hdr[3]; s.o = hdr[4]; s.h = hdr[5]; s.self_attn = hdr[6] & 1u;
-    ViperNN* nn = alloc_nn(s);
-    if (nn) nn->flags = hdr[6];
-    if (!nn || fread(nn->mem, sizeof(float), (size_t)nn->n, f) != (size_t)nn->n || fgetc(f) != EOF) {
-        fprintf(stderr, "viper_nn: %s has the wrong size\n", path); viper_nn_free(nn); fclose(f); return 0;
-    }
+    fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char* buf = size > 0 ? (unsigned char*)malloc((size_t)size) : 0;
+    if (!buf || fread(buf, 1, (size_t)size, f) != (size_t)size) { fprintf(stderr, "viper_nn: cannot read %s\n", path); free(buf); fclose(f); return 0; }
     fclose(f);
+    ViperNN* nn = parse_brain(buf, (size_t)size, path);
+    free(buf);
     return nn;
 }
 
 ViperNN* viper_nn_load_memory(const void* data, size_t size) {
-    const unsigned char* p = (const unsigned char*)data;
-    uint32_t hdr[9];
-    if (!p || size < 40 || memcmp(p, "VNN3", 4)) { fprintf(stderr, "viper_nn: embedded data is not a VNN3 brain\n"); return 0; }
-    memcpy(hdr, p + 4, sizeof hdr);
-    if (hdr[0] != VNN_VERSION || hdr[1] != viper_schema_hash() || hdr[7] != V2_OWN_DIM || hdr[8] != V2_ENT_DIM) {
-        fprintf(stderr, "viper_nn: SCHEMA MISMATCH in the embedded brain\n"); return 0;
-    }
-    ViperNNShape s; s.d_in = hdr[2]; s.d = hdr[3]; s.o = hdr[4]; s.h = hdr[5]; s.self_attn = hdr[6] & 1u;
-    ViperNN* nn = alloc_nn(s);
-    if (!nn) return 0;
-    nn->flags = hdr[6];
-    if (size - 40 != sizeof(float) * (size_t)nn->n) { fprintf(stderr, "viper_nn: the embedded brain has the wrong size\n"); viper_nn_free(nn); return 0; }
-    memcpy(nn->mem, p + 40, size - 40);
-    return nn;
+    if (!data) return 0;
+    return parse_brain((const unsigned char*)data, size, "the embedded brain");
 }
 
 ViperNN* viper_nn_random(ViperNNShape s, uint32_t seed) {
@@ -106,6 +127,7 @@ long viper_nn_macs(const ViperNN* nn) {
     if (nn->s.self_attn) m += N * 4 * d * d + 2 * N * N * d;
     m += o * V2_OWN_DIM + o * o + d * (o + H) + 2 * N * d * d + d * d + N * d;
     m += 3 * H * (o + d + H) + d * H + N * d + H + VNN_HEAD_BINS * (H + d) + VNN_HEAD_BINS * VNN_PREFIX / 2;
+    m += (long)nn->s.blocks * 4 * H * H;
     return m;
 }
 
@@ -214,12 +236,32 @@ void viper_nn_step_traced(const ViperNN* nn, const float* obs, const unsigned ch
     }
     memcpy(h, hn, sizeof(float) * (size_t)H);
 
+    /* residual blocks: the heads read z; the recurrent state stays hn */
+    float zbuf[VNN_MAX_H];
+    const float* zv = hn;
+    if (nn->s.blocks) {
+        float y[VNN_MAX_H], t[2 * VNN_MAX_H], r[VNN_MAX_H];
+        memcpy(zbuf, hn, sizeof(float) * (size_t)H);
+        for (uint32_t k = 0; k < nn->s.blocks; k++) {
+            float mean = 0.0f, var = 0.0f;
+            for (int i = 0; i < H; i++) mean += zbuf[i];
+            mean /= (float)H;
+            for (int i = 0; i < H; i++) { float dv = zbuf[i] - mean; var += dv * dv; }
+            float inv = 1.0f / sqrtf(var / (float)H + 1e-5f);
+            for (int i = 0; i < H; i++) y[i] = (zbuf[i] - mean) * inv * nn->lng[k][i] + nn->lnb[k][i];
+            matvec(nn->b1w[k], nn->b1b[k], y, t, 2 * H, H); silu(t, 2 * H);
+            matvec(nn->b2w[k], nn->b2b[k], t, r, H, 2 * H);
+            for (int i = 0; i < H; i++) zbuf[i] += r[i];
+        }
+        zv = zbuf;
+    }
+
     /* pointer target head, then the autoregressive heads */
     float logits[VIPER_N_LOGITS];
     float ptr[VNN_MAX_D];
-    matvec(nn->pw, 0, hn, ptr, d, H);
+    matvec(nn->pw, 0, zv, ptr, d, H);
     for (int s = 0; s < VIPER_N_SLOTS; s++) logits[s] = dotf(ptr, E[s], d) / sqrtf((float)d);
-    logits[VIPER_NONE_SLOT] = dotf(nn->nullw, hn, H);
+    logits[VIPER_NONE_SLOT] = dotf(nn->nullw, zv, H);
     int32_t act[VIPER_ACT_BRANCHES];
     int tgt = VIPER_NONE_SLOT; float best = -1e30f;
     for (int s = 0; s < VIPER_N_TGT; s++) if (mask[VM_TGT + s] && logits[s] > best) { best = logits[s]; tgt = s; }
@@ -231,7 +273,7 @@ void viper_nn_step_traced(const ViperNN* nn, const float* obs, const unsigned ch
         softmax_masked(trace->probability, legal, VIPER_N_TGT);
     }
     float u[VNN_MAX_H + VNN_MAX_D + VNN_PREFIX];
-    memcpy(u, hn, sizeof(float) * (size_t)H);
+    memcpy(u, zv, sizeof(float) * (size_t)H);
     memcpy(u + H, tgt < VIPER_N_SLOTS ? E[tgt] : nn->nulle, sizeof(float) * (size_t)d);
     float* pre = u + H + d;
     memset(pre, 0, sizeof(float) * VNN_PREFIX);

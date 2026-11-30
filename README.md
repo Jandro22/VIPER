@@ -57,6 +57,17 @@ Reprint the table and gate outcomes from the raw results (needs the Python exten
 python train\eval_matrix.py --load results\final_eval.json --prereg train\prereg.yaml --rung unified
 ```
 
+### Next run (registered, not yet trained)
+
+Amendment 6 in [`train/prereg.yaml`](train/prereg.yaml) registers a v3 pilot to retry the failed gates. It uses five training seeds of 10⁹ decisions each, with the same gates and evaluation as before. Its configuration is [`train/configs/v3_final.yaml`](train/configs/v3_final.yaml):
+
+- **Larger pilot:** a GRU 192 wide (was 128) and one residual LayerNorm block before the action heads, about 500,000 weights in total. That takes 0.078 ms per decision at p99, inside the 0.125 ms budget. Larger shapes were measured and miss it.
+- **DR prediction:** a training-only head that predicts the hidden randomisation (wind, mass, air density) from the pilot's memory.
+- **Per-mission critic:** one value head per mission, and a randomisation curriculum per mission that reaches full DR by halfway through the run.
+- **Ground attack:** the student flies a growing share of the episodes, then also learns from reward from 60% of the run onward.
+
+The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wide, optional float16 weights) and still loads every earlier file unchanged. `tests/test_nn_c99.py` checks both formats against PyTorch.
+
 ## Showcase
 
 | Spectate with live neural brain graphs | Hologram replay of a 2v2 furball |
@@ -107,7 +118,7 @@ Missile cam, held with Space, following an AIM-9X:
 ## Under the hood
 
 - **Simulation:** `core/` is `libviper`, a C99 library with the six-degree-of-freedom flight model, weapons, sensors and terrain. The viewer and the tests build on it directly.
-- **Pilot:** a 5 Hz GRU network with weights stored as `train/checkpoints/final/viper_pilot.bin`. The C99 implementation matches the trained model exactly on all 480 parity test cases.
+- **Pilot:** a 5 Hz GRU network with weights stored as `train/checkpoints/final/viper_pilot.bin`. The C99 implementation picks the same actions as the trained model in all 480 parity test cases (largest logit difference about 1e-5).
 - **Flight control:** the FPEC and the flight control system live in `core/`, with envelope limits on dynamic pressure, angle of attack and G.
 - **Performance:** on the development machine (RTX 5060), uncapped frame time at 1440×810 was under 4.5 ms across the duel, spectate and replay views.
 
