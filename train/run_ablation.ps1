@@ -32,7 +32,7 @@ function Initialize-V1 {
     if ($LASTEXITCODE -ne 0) { throw "v1 instrumentation failed" }
     & (Join-Path $wt "bindings\cuda\build_env.ps1")
     Set-Location (Join-Path $wt "bindings\puffer")
-    cmd /c 'call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 && python setup.py build_ext --inplace --force'
+    cmd /c "call `"$root\tools\vcvars.bat`" && python setup.py build_ext --inplace --force"
     if ($LASTEXITCODE -ne 0) { throw "v1 extension build failed" }
     Set-Location $root
 }

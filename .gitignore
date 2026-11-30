@@ -8,7 +8,12 @@ build/
 *.lib
 __pycache__/
 bindings/puffer/build/
-train/checkpoints/
+# training checkpoints stay local, except the shipped pilot (weights for the build, .pt for the parity test)
+train/checkpoints/*
+!train/checkpoints/final/
+train/checkpoints/final/*
+!train/checkpoints/final/viper_pilot.bin
+!train/checkpoints/final/viper_pilot.pt
 train/acmi/
 train/runs/
 tmp/

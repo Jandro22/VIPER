@@ -120,8 +120,8 @@ int main(int argc,char** argv) {
 }
 """
 (D / 'audit.c').write_text(h.replace('HARNESS', (R / 'tests/test_opponent.c').as_posix()))
-vc = 'C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat'
-cmd = f'''call "{vc}" >nul 2>&1 && cl /nologo /O2 /std:c11 /fp:precise /arch:AVX2 /openmp /Icore/include /Fo:build/diagnostic/ /Fe:build/diagnostic/audit.exe "{D / 'audit.c'}" ''' + ' '.join((f'"{s}"' for s in src))
+vc = R / 'tools' / 'vcvars.bat'
+cmd = f'''call "{vc}" && cl /nologo /O2 /std:c11 /fp:precise /arch:AVX2 /openmp /Icore/include /Fo:build/diagnostic/ /Fe:build/diagnostic/audit.exe "{D / 'audit.c'}" ''' + ' '.join((f'"{s}"' for s in src))
 (D / 'compile.bat').write_text('@echo off\n' + cmd + '\n')
 subprocess.run(['cmd', '/c', str(D / 'compile.bat')], cwd=R, check=True)
 subprocess.run([str(D / 'audit.exe'), 'train/checkpoints/final/viper_pilot.bin'], cwd=R, check=True, env=os.environ | {'OMP_NUM_THREADS': '8'})

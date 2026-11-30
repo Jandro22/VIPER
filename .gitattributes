@@ -1,0 +1,4 @@
+# cmd.exe mis-parses labels in batch files with bare LF line endings
+*.bat text eol=crlf
+*.bin binary
+*.pt binary

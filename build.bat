@@ -1,6 +1,6 @@
 @echo off
 rem Builds libviper tests with MSVC.  Usage: build.bat [asan]
-call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
+call "%~dp0tools\vcvars.bat" || exit /b 1
 if not exist build mkdir build
 set FLAGS=/nologo /std:c11 /O2 /fp:precise /arch:AVX2 /W3 /D_CRT_SECURE_NO_WARNINGS /Icore\include
 set OUT=build

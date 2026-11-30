@@ -23,7 +23,7 @@ dll_path = os.path.join(ROOT, "build", "viper_nn.dll")
 os.makedirs(os.path.join(ROOT, "build", "o_nn"), exist_ok=True)
 bat = os.path.join(tmp, "b.bat")
 with open(bat, "w") as f:
-    f.write('@echo off\ncall "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul 2>&1\n')
+    f.write(f'@echo off\ncall "{os.path.join(ROOT, "tools", "vcvars.bat")}" || exit /b 1\n')
     srcs = " ".join(f"core\\src\\viper_{n}.c" for n in "acmi aero autopilot campaign dlz env fcc flcs fpec gear live mouseaim nn physics scenarios sensors terrain traffic weapons".split())
     f.write(f'cl /nologo /LD /std:c11 /O2 /fp:precise /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /Icore\\include {srcs} /Fobuild\\o_nn\\ /Fe:build\\viper_nn.dll '
             '/link /EXPORT:viper_nn_load /EXPORT:viper_nn_step /EXPORT:viper_nn_free /EXPORT:viper_nn_hidden\n')

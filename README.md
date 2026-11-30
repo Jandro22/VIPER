@@ -1,5 +1,7 @@
 # VIPER
 
+[![CI](https://github.com/Jandro22/VIPER/actions/workflows/ci.yml/badge.svg)](https://github.com/Jandro22/VIPER/actions/workflows/ci.yml)
+
 A standalone C99 six-degree-of-freedom air-combat sim with a neural fighter pilot. The pilot is a 960 KB GRU network that flies the AI jets; you fly with War Thunder-style mouse aim, and the replay theater is inspired by Ace Combat.
 
 ![VIPER duel over the alpine cloud sea](docs/media/hero.jpg)
@@ -14,6 +16,45 @@ Windows SmartScreen may warn on first launch because the executable is not code-
 
 ```powershell
 Get-FileHash .\VIPER.exe -Algorithm SHA256
+```
+
+## Results
+
+One network flies all six missions. The final model was trained once (one seed, 130.9 million decisions in 29 minutes) and evaluated greedily on 500 fixed seeds per cell. DR is the domain-randomisation scale: 0 is the nominal world, 1 is fully randomised. Figures are win or success rate in percent, with 95 % Wilson intervals on the network.
+
+| Mission | Network, DR 0 | Script, DR 0 | Network, DR 1 | Script, DR 1 | Random, DR 1 |
+|---|---|---|---|---|---|
+| Beyond visual range | 37.4 [33.3, 41.7] | 37.0 | **49.8** [45.4, 54.2] | 22.6 | 1.4 |
+| Within visual range | 59.2 [54.8, 63.4] | 58.4 | **42.6** [38.3, 47.0] | 31.8 | 1.0 |
+| Mixed | 77.2 [73.3, 80.7] | 75.4 | **69.8** [65.6, 73.7] | 62.6 | 10.8 |
+| Air-defence suppression | 94.8 [92.5, 96.4] | 97.0 | 95.4 [93.2, 96.9] | 96.8 | 54.8 |
+| Ground attack | 100.0 [99.2, 100.0] | 100.0 | 36.6 [32.5, 40.9] | **94.0** | 0.0 |
+| Traffic and landing | 100.0 [99.2, 100.0] | 100.0 | 96.0 [93.9, 97.4] | 96.0 | 0.0 |
+
+"Script" is the hand-written pilot on the same interface and seeds; "Random" is a policy picking uniformly among the legal actions.
+
+**The pre-registered gates were not passed.** The gates were fixed in [`train/prereg.yaml`](train/prereg.yaml), where later amendments are recorded alongside the lines they replace.
+
+| Gate | Result | Threshold | Outcome |
+|---|---|---|---|
+| Air-defence suppression, normalised score, DR 1 | 0.976 | at least 0.864 | Pass |
+| No wasted or duplicate anti-radiation shots | 0 | 0 | Pass |
+| No regression, DR 1 win rate (traffic, BVR, WVR) | 96.0, 49.8, 42.6 % | at least 7.4, 5.6, 9.6 % | Pass |
+| Ground attack, normalised score, DR 1 | 0.389 | at least 0.532 | **Fail** |
+| BVR exchange ratio, normalised score, DR 0 | 0.714 | at least 0.810 | **Fail** |
+| Training seeds | 1 | 5 | **Fail** |
+
+Limits on what these numbers show:
+
+- Robust ground attack was not learned. The network matches the script in the nominal world and falls far behind it under randomisation.
+- With one training seed there is no estimate of seed-to-seed variation.
+- Traffic scores equal the script's exactly, so they don't separate the network from the script.
+- The table was measured on 26 November 2026. The simulator has changed since, including added aircraft collision avoidance. Raw results are in [`results/final_eval.json`](results/final_eval.json).
+
+Reprint the table and gate outcomes from the raw results (needs the Python extension, NumPy and PyTorch):
+
+```powershell
+python train\eval_matrix.py --load results\final_eval.json --prereg train\prereg.yaml --rung unified
 ```
 
 ## Showcase
@@ -72,7 +113,9 @@ Missile cam, held with Space, following an AIM-9X:
 
 ## Build from source
 
-You need Windows, Visual Studio 2022 with the C++ tools, and Python 3 on your `PATH` (used to pack the weights and sounds into the executable).
+You need Windows, Visual Studio or the Build Tools with the C++ x64 tools, and Python 3 on your `PATH` (used to pack the weights and sounds into the executable). The scripts find Visual Studio with `vswhere`; to use a specific install, set `VIPER_VCVARS` to its `vcvars64.bat`.
+
+A clone has everything the build needs, including the pilot weights in `train/checkpoints/final/`.
 
 Development viewer (console build, downloads raylib 6.2 on first run):
 
@@ -86,6 +129,14 @@ Single-file release build, written to `build\VIPER.exe`:
 .\build_release.ps1
 ```
 
+C tests:
+
+```powershell
+.\build.bat
+```
+
+This writes the test programs to `build\`. CI builds them on every push, runs the physics, weapons, flight controller, mouse aim and collision avoidance tests, builds both executables, and checks the C99 pilot against PyTorch.
+
 ## Layout
 
 - `core/`: `libviper`, the C99 simulation
@@ -94,6 +145,6 @@ Single-file release build, written to `build\VIPER.exe`:
 - `tests/`: physics, weapons, flight controller and parity tests
 - `assets/`: sounds and fonts
 
-## Credits
+## License
 
-See [CREDITS.txt](CREDITS.txt) for the raylib, Michroma and Aldrich attributions.
+The project's code, sounds and pilot weights are released under the [MIT License](LICENSE). The Michroma and Aldrich fonts keep their SIL Open Font License, and raylib keeps its zlib/libpng license; see [CREDITS.txt](CREDITS.txt).
