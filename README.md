@@ -135,7 +135,9 @@ C tests:
 .\build.bat
 ```
 
-This writes the test programs to `build\`. CI builds them on every push, runs the physics, weapons, flight controller, mouse aim and collision avoidance tests, builds both executables, and checks the C99 pilot against PyTorch.
+This writes the test programs to `build\`. CI runs on pushes to `master` and on pull requests: it runs the C tests (the slow flight controller gates in their own job), builds both executables, and checks the C99 pilot against PyTorch.
+
+One test is known to fail and CI leaves it out: `test_dlz_drift` rejects the committed launch-zone table because `viper_weapons.c` has changed since the table was built. Its numerical comparison is within limits (mean difference in kill probability 0.014 against a limit of 0.05, largest 0.093 against 0.15). Rebuilding the table needs a CUDA GPU (`tools\build_dlz.ps1`).
 
 ## Layout
 

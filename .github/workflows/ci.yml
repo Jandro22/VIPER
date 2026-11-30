@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows:
     name: Build and test (Windows, MSVC)
@@ -28,7 +32,10 @@ jobs:
       - name: Run C tests
         shell: pwsh
         run: |
-          $tests = "test_physics_sanity", "test_weapons", "test_fpec", "test_mouseaim", "test_acas"
+          # test_fpec has its own job below. test_dlz_drift is left out: it fails until core/data/dlz_lut.bin is
+          # rebuilt on a CUDA machine (tools/build_dlz.ps1) from the current viper_weapons.c.
+          $tests = "test_physics_sanity", "test_weapons", "test_mouseaim", "test_acas", "test_campaign", "test_scenarios",
+                   "test_live_harness", "test_fcc", "test_l0_golden", "test_express", "test_missions", "test_a2a_smoke"
           $failed = @()
           foreach ($t in $tests) {
             Write-Host "::group::$t"
@@ -68,3 +75,18 @@ jobs:
           name: VIPER-exe
           path: build/VIPER.exe
           if-no-files-found: error
+
+  flight-controller:
+    name: Flight controller gates (slow)
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build C tests
+        shell: cmd
+        run: .\build.bat
+
+      - name: Run the FPEC gates
+        shell: cmd
+        run: .\build\test_fpec.exe

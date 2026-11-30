@@ -3,8 +3,11 @@ rem Puts the MSVC x64 toolchain on PATH for the calling script. Order of prefere
 rem   1. VIPER_VCVARS, the full path of a vcvars64.bat
 rem   2. the current shell, if it is already an x64 developer prompt
 rem   3. the newest Visual Studio or Build Tools install, located with vswhere
+if /i "%VSCMD_ARG_TGT_ARCH%"=="x64" if not defined VIPER_VCVARS exit /b 0
+
+rem vcvars64.bat itself calls vswhere by name and prints an error when it is not on PATH
+set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
 if defined VIPER_VCVARS goto :explicit
-if /i "%VSCMD_ARG_TGT_ARCH%"=="x64" exit /b 0
 
 set "VIPER_VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VIPER_VSWHERE%" goto :novs
