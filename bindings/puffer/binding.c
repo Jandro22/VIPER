@@ -678,6 +678,15 @@ static PyObject* py_set_separation(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+/* set_sam_doctrine(handle, d): 0 the original batteries, 1 no emission blink while guiding a missile and launches only inside
+ * the measured kinematic envelope (viper_weapons.c sam_in_envelope); applies at once */
+static PyObject* py_set_sam_doctrine(PyObject* self, PyObject* args) {
+    PyObject* cap; int d; if (!PyArg_ParseTuple(args, "Oi", &cap, &d)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) v->envs[i].sam_doctrine = (uint8_t)d;
+    Py_RETURN_NONE;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -722,6 +731,7 @@ static PyMethodDef methods[] = {
     { "set_vmap", py_set_vmap, METH_VARARGS, "set_vmap(handle, on)" },
     { "set_terrain_los", py_set_terrain_los, METH_VARARGS, "set_terrain_los(handle, on)" },
     { "set_separation", py_set_separation, METH_VARARGS, "set_separation(handle, min_m, max_m)" },
+    { "set_sam_doctrine", py_set_sam_doctrine, METH_VARARGS, "set_sam_doctrine(handle, d)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }
 };

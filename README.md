@@ -84,6 +84,7 @@ Either pilot can fly the blue jet: the scripted tactician, or the shipped neural
 ```powershell
 python train\uq_sweep.py screen --scenario cas --pilot both --seeds 512
 python train\uq_sweep.py screen --scenario bvr --seeds 512 --island --sep-km 60 90
+python train\uq_sweep.py screen --scenario sead --pilot both --seeds 512 --sam-doctrine 1
 python train\uq_sweep.py sweep --scenario bvr --n 64 --seeds 32 --out build\uq\uq_bvr.json
 python train\uq_sweep.py reference --scenario bvr --n 2048 --seeds 16 --out build\uq\ref_bvr.json
 python train\uq_sweep.py recover --sweep build\uq\ref_bvr.json --truths 20 --episodes 128 --stats killchain
@@ -110,11 +111,45 @@ Results from the laptop (512 seeds per screen; red flown by the tactician):
   - Over the island (`--island`), terrain masking delays the first detection by about 2 s on average. The effects are otherwise the same.
 - **Why the CAS gap and the SAM result** (instrumented, nothing rebalanced):
   - The scripted CAS pilot bombs the briefed strike point by CCRP and never needs to see the convoy. 39% of its releases at 0.6 times visual range come before any sighting.
-  - The neural pilot commits only after it has seen the convoy. At 1.0 times it sights at 12 km, 24 s before its 7.2 km release, and still releases in only 39% of episodes. At 0.6 times the first sighting comes at its release distance, and it almost never releases or sets up another pass.
-  - Of 529 SAM missiles in 512 SEAD episodes, 5 reached the fuze. 57% lost guidance because their own battery went dark: 157 shut down for an inbound HARM and 94 followed their emission-blink schedule. Most of the rest ran out of energy after launches near the edge of their reach (27.5 km on average).
-- **Recovery:** with 2048 reference draws, posteriors are calibrated (the truth falls inside the 90% interval 75–100% of the time) but no narrower than the priors, whether the outcomes alone or the kill-chain statistics are used.
+  - The neural pilot releases in only 39% of episodes, although at 1.0 times it sights the convoy at 12 km. The next section traces why.
+  - Of 529 SAM missiles in 512 SEAD episodes, 6 reached the fuze. 57% lost guidance because their own battery went dark: 157 shut down for an inbound HARM and 94 followed their emission-blink schedule. Most of the rest ran out of energy after launches near the edge of their reach (27.5 km on average).
+- **Recovery at the default start range:** with 2048 reference draws, posteriors are calibrated (the truth falls inside the 90% interval 75–100% of the time) but no narrower than the priors, whether the outcomes alone or the kill-chain statistics are used.
   - A linear fit across the draws explains at most 12% of any statistic's variance, and 0–3% for the hit rates and timings.
   - These BVR fights barely respond to the parameters, so no choice of statistic can recover them. The 5–35% narrowing of earlier small runs (64 reference samples) was sampling noise.
+- **Recovery from 60–90 km** (1024 reference draws, 20 hidden parameter sets of 128 episodes each): the kill-chain statistics now identify blue radar range.
+  - Its posterior is 56% narrower than the prior, on the procedural terrain and over the island, and holds the truth in all 20 cases.
+  - From the outcomes alone it narrows by 1–2%. No other parameter narrows by more than 6% either way.
+
+### Why the neural pilot misses its ground attacks
+
+Measured on 384 CAS episodes, with the scripted tactician asked what it would do at every decision of the neural pilot:
+
+- **It rarely starts anything new.** When the tactician would start a bomb request and the pilot has not, the pilot agrees on 3.0% of decisions (0.1% at 0.6 times visual range). Once it is requesting, it agrees on 100%. Starting an extension away from the target: 4.9%. Staying in one: 100%.
+- **It never sets up a second pass.** While extending, the tactician would turn back on 262,023 decisions, and the pilot did so on none. All 209 episodes without a release request ended at the 150 s time limit, still extending, 82 km away on average.
+- **Low starts decide it.** 216 of the 384 episodes start less than 2,000 m above the target. The pilot wins 12% of those (the tactician 92% of the same starts) and 81% of those starting above 3,600 m.
+- **With shorter visual range it asks too late.** At 0.6 times, the bomb's impact point was already past the target in 37 of the 49 episodes that armed it, and none of those released.
+
+How the shipped weights were trained ([`train/configs/v2_final.yaml`](train/configs/v2_final.yaml)) fits this. Ground attack was learnt by imitation only, with no reward signal, so reward shaping played no part. The observation includes the previous weapon and steering choices, and in tactician-flown episodes a bomb request starts on only 0.18% of decisions and an extension on 0.26%. "Repeat the last choice" is then almost always right in training. These measurements do not separate the previous-choice inputs from the network's memory. No training code has been changed.
+
+### SAM doctrine 1 (optional)
+
+`set_sam_doctrine(1)` in Python, or `--sam-doctrine 1` in `uq_sweep.py`, changes two things. A battery skips its scheduled emission blink while one of its missiles is flying, and it launches only if the missile can reach the target within 35 s, allowing for how fast the target is closing or opening. Shutting down for an inbound HARM is unchanged. Doctrine 0, the default, behaves as before.
+
+512 SEAD episodes on the same seeds, scripted blue pilot:
+
+| | Doctrine 0 | Doctrine 1 |
+|---|---|---|
+| SAM missiles fired | 529 | 195 |
+| Mean launch range | 27.5 km | 24.4 km |
+| Reached the fuze | 6 | 2 |
+| Guidance lost to the battery's own blink | 94 | 0 |
+| Guidance lost to a HARM shutdown | 157 | 128 |
+| Win rate | 95.5% | 95.9% |
+| Blue jet lost | 1.0% | 0.2% |
+
+- **It does not make the SAMs more dangerous.** About 1% of missiles reach the fuze under both doctrines. SAM kill probability still has no effect on the win rate with either pilot.
+- **The HARM shutdown now dominates.** It ends guidance for 128 of the 195 missiles, and most of the rest run out of energy or are decoyed.
+- **The neural pilot** draws fewer SAM shots (0.12 per episode against 0.35), and a larger share of them hit (29% against 8%). Its win rate is 93.6% against 94.9%, a difference not tested for significance.
 
 These describe this simulator under these priors. They are not predictions about real systems.
 

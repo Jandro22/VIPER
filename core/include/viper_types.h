@@ -443,6 +443,8 @@ typedef struct ViperEnv {
     uint8_t  use_vmap;                             /* 1: episodes fly over the loaded real-world terrain (viper_vmap.h) */
     uint8_t  terrain_los;                          /* 1: exact, curved-Earth line of sight on any terrain (always on the island) */
     float    sep_min, sep_max;                     /* m, BVR / WVR start separation range; sep_max 0 = the scenario's own */
+    uint8_t  sam_doctrine;                         /* 0: original SAM batteries; 1: no emission blink while a missile of theirs is
+                                                      in flight, and launches only inside an aspect / closure envelope */
 } ViperEnv;
 
 #endif /* VIPER_TYPES_H */

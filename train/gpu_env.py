@@ -36,7 +36,7 @@ def _lib():
             "viper_cuda_env_debug": [P, I, P, P], "viper_cuda_env_debug_host": [P, I, P],
             "viper_cuda_terrain_query": [I, F, F, F, I, P, P, P],
             "viper_cuda_env_load_vmap": [ctypes.c_char_p], "viper_cuda_env_set_vmap": [P, I, I, I, I, P],
-            "viper_cuda_env_set_separation": [P, I, F, F, P],
+            "viper_cuda_env_set_separation": [P, I, F, F, P], "viper_cuda_env_set_sam_doctrine": [P, I, I, P],
         }
         for name, args in sig.items():
             getattr(d, name).argtypes = args
@@ -219,6 +219,10 @@ class GpuVecEnv:
                 raise RuntimeError(f"viper_cuda_env_load_vmap failed ({rc}) for {p}")
             GpuVecEnv._vmap_loaded = p
         self._chk(d.viper_cuda_env_set_vmap(self._ptr(), self.n, 1 if on else 0, 1 if terrain_los else 0, 1, self.stream))
+
+    def set_sam_doctrine(self, d=1):
+        """0 the original SAM batteries; 1 no emission blink while guiding a missile, launches only inside the kinematic envelope"""
+        self._chk(_lib().viper_cuda_env_set_sam_doctrine(self._ptr(), self.n, int(d), self.stream))
 
     def set_separation(self, min_m=0.0, max_m=0.0):
         """BVR / WVR start separation, m, from the next episode of each env (max 0 = the scenario's own range)"""

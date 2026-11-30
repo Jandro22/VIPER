@@ -396,6 +396,22 @@ void viper_weapons_step(ViperEnv* e, float dt) {
         }
 }
 
+/* doctrine 1 launch envelope: some flight time t up to 35 s must cover the range with the distance the missile flies by t
+ * plus the target's closing speed times t.  The distances (km at 0, 5, ..., 35 s) are rounded from SAM flights in scripted
+ * SEAD episodes under a first draft of this gate: the mean path length of the missiles still flying in each 5 s age bin,
+ * taken at the bin's end, so on the short side.  Later the missile is below about 480 m/s.  Head on at 250 m/s closing the
+ * gate reaches about 27 km, against a still target 19 km, against a jet opening at 250 m/s 10 km. */
+static const float SAM_PATH_KM[8] = { 0.0f, 0.5f, 2.6f, 6.0f, 9.6f, 12.9f, 16.0f, 18.9f };
+static int sam_in_envelope(const ViperEnv* e, const SamState* sm, const JetState* j, float r) {
+    (void)e;
+    float perf = sm->range_mult > 0.0f ? sm->range_mult : 1.0f;
+    Vec3 rel = v3sub(j->rb.pos, sm->pos);
+    float closing = -v3dot(j->rb.vel, rel) / fmaxf(r, 1.0f);           /* + : the jet comes towards the site */
+    for (int k = 1; k < 8; k++)
+        if (1000.0f * SAM_PATH_KM[k] * perf + closing * 5.0f * (float)k >= r) return 1;
+    return 0;
+}
+
 void viper_defenses_step(ViperEnv* e, float dt) {
     for (int s = 0; s < VIPER_MAX_SAMS; s++) {
         SamState* sm = &e->sams[s];
@@ -416,7 +432,11 @@ void viper_defenses_step(ViperEnv* e, float dt) {
             continue;
         }
         sm->blink_left -= dt;
-        if (sm->blink_left <= 0.0f && sm->blink_off > 0.0f) {
+        int guiding = 0;                         /* doctrine 1: keep emitting while one of this battery's missiles still flies */
+        if (e->sam_doctrine)
+            for (int m = 0; m < VIPER_MAX_MISSILES; m++)
+                if (e->missiles[m].active && e->missiles[m].type == MSL_SAM && e->missiles[m].owner == -s - 1) guiding = 1;
+        if (sm->blink_left <= 0.0f && sm->blink_off > 0.0f && !guiding) {
             sm->state = SAM_RADAR_OFF; sm->timer = sm->blink_off; sm->target = -1; sm->dwell = 0.0f;
             continue;
         }
@@ -431,7 +451,8 @@ void viper_defenses_step(ViperEnv* e, float dt) {
         sm->target = (int8_t)tgt; sm->dwell += dt;
         if (sm->state == SAM_SEARCH && sm->dwell > 2.0f) { sm->state = SAM_TRACK; sm->dwell = 0; }
         else if (sm->state == SAM_TRACK && sm->dwell > 2.0f) { sm->state = SAM_LAUNCH; sm->dwell = 0; }
-        else if (sm->state == SAM_LAUNCH && sm->missiles > 0 && sm->cool <= 0.0f && br < 35000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f)) {
+        else if (sm->state == SAM_LAUNCH && sm->missiles > 0 && sm->cool <= 0.0f && br < 35000.0f * (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) &&
+                 (!e->sam_doctrine || sam_in_envelope(e, sm, &e->jets[tgt], br))) {
             MissileState* m = alloc_missile(e);
             if (m) {
                 memset(m, 0, sizeof(*m));

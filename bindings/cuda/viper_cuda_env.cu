@@ -99,6 +99,13 @@ __global__ void k_vmap(ViperEnv* envs, int n, int on, int los, int reset) {
 VEXPORT int viper_cuda_env_set_vmap(void* envs, int n, int on, int los, int reset, void* stream) {
     k_vmap<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, on, los, reset); return (int)cudaGetLastError();
 }
+__global__ void k_sam_doctrine(ViperEnv* envs, int n, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) envs[i].sam_doctrine = (uint8_t)d;
+}
+VEXPORT int viper_cuda_env_set_sam_doctrine(void* envs, int n, int d, void* stream) {
+    k_sam_doctrine<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, d); return (int)cudaGetLastError();
+}
 __global__ void k_sep(ViperEnv* envs, int n, float lo, float hi) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { envs[i].sep_min = lo; envs[i].sep_max = hi; }

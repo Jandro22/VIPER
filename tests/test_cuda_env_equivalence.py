@@ -32,10 +32,14 @@ fails = 0
 dll = _lib()
 
 
-def run(scn, level=2, seed=11, island=False):
+def run(scn, level=2, seed=11, island=False, doctrine=0):
     gpu = GpuVecEnv(N, scn, level, seed=seed)
     cpu = ViperVecEnv(N, 1, SCENARIOS[scn], level, seed=seed, num_threads=8)
-    if island:                       # both restart every env over the Isle of Man, the same way (viper_env_reset)
+    if doctrine:
+        gpu.set_sam_doctrine(doctrine)
+        cpu.set_sam_doctrine(doctrine)
+        torch.cuda.synchronize()
+    if island:                      # both restart every env over the Isle of Man, the same way (viper_env_reset)
         gpu.use_island(True)
         cpu.use_island(True)
         cpu.set_dr_scale(1.0, reset=True)
@@ -99,13 +103,14 @@ def run(scn, level=2, seed=11, island=False):
     return worst_s, worst_o, worst_r, mask_bad, n_cmp, first_o
 
 
-cases = [(s, False) for s in ("traffic", "bvr", "wvr", "sead", "cas")] + [(s, True) for s in ("bvr", "sead", "cas")]
-for scn, island in cases:
-    ws, wo, wr, mb, nc, fo = run(scn, island=island)
+cases = [(s, False, 0) for s in ("traffic", "bvr", "wvr", "sead", "cas")] + [(s, True, 0) for s in ("bvr", "sead", "cas")]
+cases.append(("sead", False, 1))                       # SAM doctrine 1
+for scn, island, doctrine in cases:
+    ws, wo, wr, mb, nc, fo = run(scn, island=island, doctrine=doctrine)
     frac = nc[1] / max(1, nc[0])
     ok = frac <= 1e-3 and wo <= 3e-2 and mb == 0
     fails += 0 if ok else 1
-    scn = scn + ("+isle" if island else "")
+    scn = scn + ("+isle" if island else "") + ("+doc1" if doctrine else "")
     print(f"[{'PASS' if ok else 'FAIL'}] {scn:8s} same-state: {nc[0] - nc[1]}/{nc[0]} env-decisions within tolerance (outliers {frac:.2e}, limit 1e-3; worst {ws:.2f} x tol) | "
           f"free-running vs C core, first {CHECK}: obs diff {wo:.2e} (tol 3e-2), reward diff {wr:.2e}, mask bytes differing {mb}; first obs divergence at decision {fo} of {STEPS}")
 print("CPU/CUDA EQUIVALENCE:", "PASS" if not fails else f"FAIL ({fails})")

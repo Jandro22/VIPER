@@ -150,6 +150,10 @@ class ViperVecEnv:
         """BVR / WVR start separation, m, from the next reset (max 0 = the scenario's own range)"""
         vb.set_separation(self._h, float(min_m), float(max_m))
 
+    def set_sam_doctrine(self, d=1):
+        """0 the original SAM batteries; 1 no emission blink while guiding a missile, launches only inside the kinematic envelope"""
+        vb.set_sam_doctrine(self._h, int(d))
+
     def set_terrain_los(self, on=True):
         """exact, curved-Earth terrain line of sight on every terrain from the next reset (the island always has it)"""
         vb.set_terrain_los(self._h, bool(on))

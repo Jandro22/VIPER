@@ -125,7 +125,7 @@ def episode_outputs(metrics, events, n):
 
 
 def fly(theta, names, scenario, seeds, batch=2048, threads=None, max_steps=4000, pilot="scripted", red="scripted", island=False,
-        sep_km=None):
+        sep_km=None, sam_doctrine=0):
     """every parameter row flown on its seeds -> outputs [n_rows, n_seeds, n_outputs].
     seeds: [S] shared by every row, or [rows, S] one set per row.  island: over the Isle of Man (exact, curved-Earth line of
     sight); sep_km: (min, max) BVR / WVR start separation."""
@@ -148,6 +148,8 @@ def fly(theta, names, scenario, seeds, batch=2048, threads=None, max_steps=4000,
             env.use_island(True)
         if sep_km:
             env.set_separation(1000.0 * sep_km[0], 1000.0 * sep_km[1])
+        if sam_doctrine:
+            env.set_sam_doctrine(sam_doctrine)
         env.set_uq(params[[r for r, _ in chunk]])
         env.set_episodes(np.array([seeds[r, s] for r, s in chunk], np.uint32), level)
         done = np.zeros(n, bool)
@@ -168,8 +170,8 @@ def fly(theta, names, scenario, seeds, batch=2048, threads=None, max_steps=4000,
 
 
 def world(a):
-    """the world options of a command: over the island, and the start separation"""
-    return {"island": bool(a.island), "sep_km": list(a.sep_km) if a.sep_km else None}
+    """the world options of a command: over the island, the start separation and the SAM doctrine"""
+    return {"island": bool(a.island), "sep_km": list(a.sep_km) if a.sep_km else None, "sam_doctrine": int(a.sam_doctrine)}
 
 
 def sobol_indices(fA, fB, fAB, rng, boot=300):
@@ -361,7 +363,8 @@ def cmd_recover(a):
         warnings.simplefilter("ignore", RuntimeWarning)                     # all-NaN columns (no shot at all) become the fill
         obs = np.nanmean(fly(truths, names, rep["scenario"], seeds, batch=a.batch, threads=a.threads,
                              pilot=rep.get("pilot", "scripted"), red=rep.get("red", "scripted"),
-                             island=rep.get("island", False), sep_km=rep.get("sep_km")), axis=1)[:, use]
+                             island=rep.get("island", False), sep_km=rep.get("sep_km"),
+                             sam_doctrine=rep.get("sam_doctrine", 0)), axis=1)[:, use]
     obs = np.where(np.isfinite(obs), obs, fill)
     inside = np.zeros((a.truths, len(names)), bool); narrow = np.zeros((a.truths, len(names)))
     k = max(5, int(a.keep * len(theta)))
@@ -424,6 +427,8 @@ def main():
         p.add_argument("--island", action="store_true", help="over the Isle of Man (exact, curved-Earth terrain line of sight)")
         p.add_argument("--sep-km", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
                        help="BVR / WVR start separation range, km (default: the scenario's own, 8-31 km for BVR)")
+        p.add_argument("--sam-doctrine", type=int, default=0, choices=[0, 1],
+                       help="1: SAM batteries keep emitting while guiding and launch only inside their kinematic envelope")
     for p in (s, c, f, r):
         p.add_argument("--batch", type=int, default=2048)
         p.add_argument("--threads", type=int, default=None)
