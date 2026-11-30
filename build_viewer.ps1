@@ -1,4 +1,5 @@
 # build_viewer.ps1 - builds build\viper_viewer.exe (raylib + libviper, MSVC). Downloads raylib 6.2 (win64 msvc16) on first run.
+# This is the development build: VIPER_DEBUG adds the control protocol of tools\viewer_debug.inc (--ctl, --ctl-script).
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 $rl = Join-Path $PSScriptRoot "third_party\raylib\raylib-6.2_win64_msvc16"
@@ -14,7 +15,7 @@ python tools\embed_assets.py
 if ($LASTEXITCODE -ne 0) { throw "asset packing failed" }
 $vc = "`"$PSScriptRoot\tools\vcvars.bat`""
 $src = (Get-ChildItem core\src\*.c | ForEach-Object { $_.FullName }) -join '" "'
-$cmd = "call $vc && cl /nologo /std:c11 /O2 /fp:precise /arch:AVX2 /W3 /D_CRT_SECURE_NO_WARNINGS /Icore\include /I`"$rl\include`" tools\viper_viewer.c `"$src`" /Fo:build\viewer\ /Fe:build\viper_viewer.exe /link /LIBPATH:`"$rl\lib`" raylib.lib winmm.lib gdi32.lib opengl32.lib user32.lib shell32.lib /NODEFAULTLIB:libcmt"
+$cmd = "call $vc && cl /nologo /std:c11 /O2 /fp:precise /arch:AVX2 /W3 /D_CRT_SECURE_NO_WARNINGS /DVIPER_DEBUG /Icore\include /I`"$rl\include`" tools\viper_viewer.c `"$src`" /Fo:build\viewer\ /Fe:build\viper_viewer.exe /link /LIBPATH:`"$rl\lib`" raylib.lib winmm.lib gdi32.lib opengl32.lib user32.lib shell32.lib /NODEFAULTLIB:libcmt"
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "viewer build failed" }
 Write-Host "built build\viper_viewer.exe"

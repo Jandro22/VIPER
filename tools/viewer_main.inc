@@ -256,7 +256,13 @@ static void impact_vignette(void) {
     DrawRectangle(0, 0, W, H, (Color){ 150, 0, 0, (unsigned char)(46 * g_impact) });
 }
 
+#ifdef VIPER_DEBUG
+static void dbg_frame_begin(void);
+#else
+#define dbg_frame_begin() ((void)0)
+#endif
 static void render(void) {
+    dbg_frame_begin();
     if (g_state == ST_REPLAY) { replay_render(); return; }
     int aftermath = aftermath_valid && (g_state == ST_KILLCAM || g_state == ST_DEBRIEF);
     Vector3 wreck = aftermath ? wreck_position() : (Vector3){0};
@@ -337,6 +343,23 @@ static void render(void) {
     viewer_end_frame();
 }
 
+/* the keys handled outside any screen, then the player's flight controls: one frame of input */
+static void viewer_frame_input(float dt) {
+    if (IsKeyPressed(KEY_F9)) g_debug ^= 1;
+    if (IsKeyPressed(KEY_F11) || (viewer_alt_down() && IsKeyPressed(KEY_ENTER))) viewer_toggle_fullscreen();
+    if (IsKeyPressed(KEY_F1)) { if (g_controls) controls_close(); else controls_open(CONTROLS_REFERENCE); }
+    g_esc_used = IsKeyPressed(KEY_ESCAPE) && g_controls;
+    if (g_esc_used) controls_close();
+    else if (IsKeyPressed(KEY_ESCAPE)) {
+        if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) { g_state = ST_PAUSED; viewer_cursor(1); }
+        else if (g_state == ST_PAUSED) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) viewer_cursor(0); }
+        else if (g_state == ST_MENU && g_menu_page) g_menu_page = 0;
+    }
+    if (g_state != ST_MENU && g_state != ST_REPLAY && (IsKeyPressed(KEY_G) || IsKeyPressed(KEY_T))) { g_tele ^= 1; g_tele_user_override = 1; }
+    if (g_spectate && g_state != ST_MENU && g_state != ST_REPLAY && IsKeyPressed(KEY_TAB)) spectate_cycle();
+    if (!g_spectate && !g_controls && (g_state == ST_PLAYING || g_state == ST_COUNTDOWN)) player_input(&g_cam, dt);
+}
+
 /* one frame of everything that advances with time outside the simulation itself */
 static void frame_advance(float dt) {
     if (g_state != ST_PAUSED) { update_viewer_effects(dt); g_impact *= expf(-dt * 3.2f); }
@@ -350,11 +373,15 @@ static void frame_advance(float dt) {
 #include "viewer_assets.inc"
 #include "viewer_test.inc"
 #include "viewer_verify.inc"
+#ifdef VIPER_DEBUG
+#include "viewer_debug.inc"
+#endif
 
 int main(int argc, char** argv) {
     const char* weights = NULL; const char* selftest = NULL; int smoke = 0;
     const char* shot = NULL; const char* shot_state = "menu"; float shot_s = 8.0f;
     int mode = MODE_WVR, diff = DIFF_ACE, test_tr = 0, shot_view = RV_DIRECTOR, shot_w = 0, shot_h = 0; float stress_s = 0;
+    int ctl = 0, ctl_visible = 0; const char* ctl_script = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
         else if (!strcmp(argv[i], "--smoke") && i + 1 < argc) smoke = atoi(argv[++i]);
@@ -369,6 +396,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--view") && i + 1 < argc) shot_view = atoi(argv[++i]) % RV_COUNT;
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = (unsigned)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &shot_w, &shot_h);
+#ifdef VIPER_DEBUG
+        else if (!strcmp(argv[i], "--ctl")) ctl = 1;
+        else if (!strcmp(argv[i], "--ctl-script") && i + 1 < argc) { ctl = 1; ctl_script = argv[++i]; }
+        else if (!strcmp(argv[i], "--visible")) ctl_visible = 1;
+#endif
         else if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
             const char* m = argv[++i];
             mode = !strcmp(m, "bvr") ? MODE_BVR : !strcmp(m, "gauntlet") ? MODE_GAUNTLET : !strcmp(m, "2v2") ? MODE_FURBALL : MODE_WVR;
@@ -380,12 +412,15 @@ int main(int argc, char** argv) {
     if (!nn) fprintf(stderr, "no brain weights at '%s': every pilot is the scripted tactician\n", g_pilot_source);
     else printf("pilot weights: %s | launch zones: %s\n", g_pilot_source, g_dlz_source);
     if (smoke) { sim_reset(); int bad = smoke_test(smoke); viper_nn_free(nn); return bad ? 1 : 0; }
-    int automated = shot || test_tr || stress_s > 0 || selftest;
+#ifdef VIPER_DEBUG
+    if (ctl) dbg_ctl_prepare();                                      /* protocol lines own stdout: raylib logs go to stderr */
+#endif
+    int automated = shot || test_tr || stress_s > 0 || selftest || ctl;
     g_profile_writable = !automated;
     profile_load();
 
     unsigned int window_flags = FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE;
-    if (automated) window_flags |= FLAG_WINDOW_HIDDEN | FLAG_WINDOW_UNFOCUSED;
+    if (automated && !ctl_visible) window_flags |= FLAG_WINDOW_HIDDEN | FLAG_WINDOW_UNFOCUSED;
     if (!getenv("VIPER_NOVSYNC") && !automated) window_flags |= FLAG_VSYNC_HINT;
     SetConfigFlags(window_flags);
     InitWindow(1440, 810, "VIPER - Neural Dogfight");
@@ -403,7 +438,7 @@ int main(int argc, char** argv) {
     renderer_init();
     fx_init();
     ui_init();
-    if (shot && shot_w >= 1024 && shot_h >= 640) { SetWindowSize(shot_w, shot_h); BeginDrawing(); EndDrawing(); }
+    if ((shot || ctl) && shot_w >= 1024 && shot_h >= 640) { SetWindowSize(shot_w, shot_h); BeginDrawing(); EndDrawing(); }
     if (!automated || selftest) audio_init();
     SetTargetFPS(selftest ? 60 : automated ? 0 : 144);
     g_cam.up = (Vector3){ 0, 1, 0 }; g_cam.fovy = g_fov; g_cam.projection = CAMERA_PERSPECTIVE;
@@ -413,6 +448,10 @@ int main(int argc, char** argv) {
     viper_showcase_flares = 1;                                       /* showcase-only flare model (core default off) */
     viper_showcase_envelope = 1;                                     /* one launch envelope for the player and the AI */
     int status = 0;
+#ifdef VIPER_DEBUG
+    if (ctl) status = dbg_ctl_run(ctl_script);
+    else
+#endif
     if (selftest) status = run_selftest(selftest);
     else if (test_tr) status = run_transition_test();
     else if (stress_s > 0) status = run_stress_test(stress_s);
@@ -421,19 +460,7 @@ int main(int argc, char** argv) {
         viewer_reset_match(mode, DIFF_ACE, 1, ST_MENU);
         while (!WindowShouldClose() && !g_quit) {
             float dt = fminf(GetFrameTime(), 0.05f);
-            if (IsKeyPressed(KEY_F9)) g_debug ^= 1;
-            if (IsKeyPressed(KEY_F11) || (viewer_alt_down() && IsKeyPressed(KEY_ENTER))) viewer_toggle_fullscreen();
-            if (IsKeyPressed(KEY_F1)) { if (g_controls) controls_close(); else controls_open(CONTROLS_REFERENCE); }
-            g_esc_used = IsKeyPressed(KEY_ESCAPE) && g_controls;
-            if (g_esc_used) controls_close();
-            else if (IsKeyPressed(KEY_ESCAPE)) {
-                if (g_state == ST_PLAYING || g_state == ST_COUNTDOWN) { g_state = ST_PAUSED; viewer_cursor(1); }
-                else if (g_state == ST_PAUSED) { g_state = g_count > 0 ? ST_COUNTDOWN : ST_PLAYING; if (!g_spectate) viewer_cursor(0); }
-                else if (g_state == ST_MENU && g_menu_page) g_menu_page = 0;
-            }
-            if (g_state != ST_MENU && g_state != ST_REPLAY && (IsKeyPressed(KEY_G) || IsKeyPressed(KEY_T))) { g_tele ^= 1; g_tele_user_override = 1; }
-            if (g_spectate && g_state != ST_MENU && g_state != ST_REPLAY && IsKeyPressed(KEY_TAB)) spectate_cycle();
-            if (!g_spectate && !g_controls && (g_state == ST_PLAYING || g_state == ST_COUNTDOWN)) player_input(&g_cam, dt);
+            viewer_frame_input(dt);
             step_state(dt);
             frame_advance(dt);
             Camera3D view = g_state == ST_REPLAY ? replay.cam : g_cam;

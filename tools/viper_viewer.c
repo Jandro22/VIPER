@@ -23,6 +23,29 @@
 #include "viper_live.h"
 #include "viper_font_data.h"
 
+/* Development builds (VIPER_DEBUG, build_viewer.ps1) route input through the control protocol of viewer_debug.inc, so a
+ * script or an agent can press keys and click widgets in a hidden window.  Release builds compile none of it. */
+#ifdef VIPER_DEBUG
+static bool dbg_key_down(int key); static bool dbg_key_pressed(int key);
+static bool dbg_mouse_button_down(int button); static bool dbg_mouse_button_pressed(int button);
+static Vector2 dbg_mouse_delta(void); static float dbg_wheel_move(void); static bool dbg_window_focused(void);
+static float dbg_frame_time(void);
+static void dbg_text(const char* text, int x, int y, int size);
+static void dbg_ui(const char* label, int type, Rectangle area, int size, int text_x, int text_room);
+#define IsKeyDown(k) dbg_key_down(k)
+#define IsKeyPressed(k) dbg_key_pressed(k)
+#define IsMouseButtonDown(b) dbg_mouse_button_down(b)
+#define IsMouseButtonPressed(b) dbg_mouse_button_pressed(b)
+#define GetMouseDelta() dbg_mouse_delta()
+#define GetMouseWheelMove() dbg_wheel_move()
+#define IsWindowFocused() dbg_window_focused()
+#define GetFrameTime() dbg_frame_time()
+#else
+#define dbg_text(text, x, y, size) ((void)0)
+#define dbg_ui(label, type, area, size, text_x, text_room) ((void)0)
+#endif
+enum { DBG_BUTTON = 0, DBG_ROW, DBG_TOGGLE, DBG_SLIDER, DBG_TAB, DBG_CHECKBOX, DBG_TRACK };
+
 /* Native tactical sizes share the same face and spacing policy. */
 static Font g_ui_fonts[2][3];
 static int g_font_ok, g_mono, g_display_face, g_fonts_embedded;
@@ -80,6 +103,7 @@ static Font ui_font(int size) {
 static float ui_spacing(int size) { return g_mono ? 0.0f : size * .035f; }
 
 static void ui_text(const char* t, int x, int y, int size, Color c) {
+    dbg_text(t, x, y, size);
     if (!g_font_ok) { (DrawText)(t,x,y,size,c); return; }
     Color glow = {c.r,c.g,c.b,(unsigned char)(c.a*.15f)};
     DrawTextEx(ui_font(size),t,(Vector2){(float)x,(float)y+1},(float)size,ui_spacing(size),glow);
@@ -290,6 +314,7 @@ static Blast blasts[32];
 #define SHOWCASE_HM_N 384
 #define SHOWCASE_HM_CELL 200.0f
 static float showcase_hm[SHOWCASE_HM_N * SHOWCASE_HM_N];
+static unsigned g_terrain_gen;                 /* bumped whenever showcase_hm is regenerated */
 
 static float showcase_hash(int x, int y, unsigned s) {
     unsigned h = s ^ (unsigned)x * 0x9E3779B9u ^ (unsigned)y * 0x85EBCA6Bu;
@@ -333,6 +358,7 @@ static void showcase_terrain_apply(void) {
     env.world.terrain_id = 0; env.world.heightmap = showcase_hm; env.heightmap = showcase_hm;
     env.world.hm_n = SHOWCASE_HM_N; env.world.hm_cell = SHOWCASE_HM_CELL;
     env.world.hm_x0 = x0; env.world.hm_y0 = y0; env.world.hm_scale = 1.0f; env.world.ground_elev = 0.0f;
+    g_terrain_gen++;
     for (int i = 0; i < VIPER_MAX_SAMS; i++) if (env.sams[i].alive)
         env.sams[i].pos.z = -viper_ground_height(&env.world, env.sams[i].pos.x, env.sams[i].pos.y);
     for (int i = 0; i < VIPER_MAX_GROUND; i++) if (env.ground[i].alive)

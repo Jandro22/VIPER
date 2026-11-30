@@ -569,6 +569,7 @@ static void tactical_radio_update(float dt) {
 /* ------------------------------------------------------------------ camera rig */
 static float cam_roll, recenter_t, orbit_y = 0.6f, orbit_p = 0.25f, orbit_d = 90.0f;
 static int prev_pitch_ovr, prev_free;
+static Vector2 g_mouse_smooth;                 /* ~20 ms mouse smoothing (player_input) */
 
 static void rig_chase(Camera3D* cam, int jet, Vector3 want_dir, float dt, int with_roll) {
     const JetState* j = &env.jets[jet];
@@ -608,8 +609,9 @@ static void player_input(Camera3D* cam, float dt) {
     ViperMouseAim* m = &env.player_aim;
     JetState* j = &env.jets[0];
     Vector2 raw = IsWindowFocused() ? GetMouseDelta() : (Vector2){ 0, 0 };
-    static Vector2 md_f; float k = 1.0f - expf(-dt / 0.020f);                  /* ~20 ms smoothing against DPI jitter */
+    Vector2 md_f = g_mouse_smooth; float k = 1.0f - expf(-dt / 0.020f);                  /* ~20 ms smoothing against DPI jitter */
     md_f.x += (raw.x - md_f.x) * k; md_f.y += (raw.y - md_f.y) * k;
+    g_mouse_smooth = md_f;
     Vector2 md = md_f;
     int free_look = IsKeyDown(KEY_C), padlock = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
     Vec3 nose = qrot(j->rb.q, v3(1, 0, 0));
@@ -1019,6 +1021,17 @@ typedef struct {
     float age;
 } GraphDisplay;
 static GraphDisplay graph_display[VIPER_MAX_JETS];
+/* the ten decisions the graph shows, as probability ranges of the policy heads (also read by the debug inspector) */
+enum { GD_WPN = 0, GD_REF = VIPER_N_WPN, GD_EL = GD_REF+VIPER_N_REF+VIPER_N_DAZ,
+       GD_SPEED = GD_EL+VIPER_N_DEL+VIPER_N_GFRAC, GD_CM = GD_SPEED+VIPER_N_SPEED+VIPER_N_FLOOR };
+typedef struct { const char* label; int first, last, alternate; } GraphDecision;
+static const GraphDecision GRAPH_DECISIONS[GRAPH_OUT] = {
+    {"LEAD",GD_REF+REF_LEAD,GD_REF+REF_LEAD,-1},{"NOTCH L",GD_REF+REF_NOTCH_L,GD_REF+REF_NOTCH_L,-1},
+    {"NOTCH R",GD_REF+REF_NOTCH_R,GD_REF+REF_NOTCH_R,-1},{"CRANK",GD_REF+REF_CRANK_L,GD_REF+REF_CRANK_R,-1},
+    {"PUMP",GD_REF+REF_PUMP,GD_REF+REF_PUMP,-1},{"CLIMB",GD_EL+VIPER_DEL_ZERO+1,GD_EL+VIPER_N_DEL-1,-1},
+    {"DIVE",GD_EL,GD_EL+VIPER_DEL_ZERO-1,-1},{"FIRE",GD_WPN+1,GD_WPN+VIPER_N_WPN-1,-1},
+    {"FLARE",GD_CM+VCM_FLARE,GD_CM+VCM_FLARE,GD_CM+VCM_BOTH},{"MAX AB",GD_SPEED+SPD_MAXAB,GD_SPEED+SPD_MAXAB,-1}
+};
 static void graph_reset(void) {
     memset(graph_display, 0, sizeof graph_display);
 }
@@ -1077,15 +1090,7 @@ static void graph_panel(int jet, int x, int y) {
         {-1,-1,-1},{-1,-1,-1},{-1,-1,-1},{-1,-1,-1},{-1,-1,-1},{-1,-1,-1},
         {O_INV,O_INV+1,O_INV+4},{O_PREV_CM,-1,-1},{O_DWELL,O_SUPREQ,-1}
     };
-    enum { WPN = 0, REF = VIPER_N_WPN, EL = REF+VIPER_N_REF+VIPER_N_DAZ,
-           SPEED = EL+VIPER_N_DEL+VIPER_N_GFRAC, CM = SPEED+VIPER_N_SPEED+VIPER_N_FLOOR };
-    static const struct { const char* label; int first, last, alternate; } outputs[GRAPH_OUT] = {
-        {"LEAD",REF+REF_LEAD,REF+REF_LEAD,-1},{"NOTCH L",REF+REF_NOTCH_L,REF+REF_NOTCH_L,-1},
-        {"NOTCH R",REF+REF_NOTCH_R,REF+REF_NOTCH_R,-1},{"CRANK",REF+REF_CRANK_L,REF+REF_CRANK_R,-1},
-        {"PUMP",REF+REF_PUMP,REF+REF_PUMP,-1},{"CLIMB",EL+VIPER_DEL_ZERO+1,EL+VIPER_N_DEL-1,-1},
-        {"DIVE",EL,EL+VIPER_DEL_ZERO-1,-1},{"FIRE",WPN+1,WPN+VIPER_N_WPN-1,-1},
-        {"FLARE",CM+VCM_FLARE,CM+VCM_FLARE,CM+VCM_BOTH},{"MAX AB",SPEED+SPD_MAXAB,SPEED+SPD_MAXAB,-1}
-    };
+    const GraphDecision* outputs = GRAPH_DECISIONS;
     float f = 1.f-expf(-14.f*GetFrameTime()), lag = 1.f-expf(-8.f*GetFrameTime());
     float input[GRAPH_IN] = {0};
     for (int k = 0; k < GRAPH_IN; ++k)
@@ -1224,6 +1229,7 @@ static int ui_feedback(Rectangle r, int hover) {
 static int button(Rectangle r, const char* label, const char* sub, int selected) {
     Vector2 m = viewer_mouse();
     int hover = CheckCollisionPointRec(m, r);
+    dbg_ui(label, DBG_BUTTON, r, 20, 16, (int)r.width - 16);
     DrawRectangleRec(r, selected ? (Color){ 60, 120, 200, 200 } : hover ? (Color){ 40, 70, 110, 200 } : (Color){ 10, 20, 32, 190 });
     DrawRectangleLinesEx(r, 1, hover || selected ? (Color){ 150, 210, 255, 255 } : (Color){ 255, 255, 255, 50 });
     DrawText(label, (int)r.x + 16, (int)r.y + (sub ? 8 : (int)r.height / 2 - 10), 20, RAYWHITE);
@@ -1241,6 +1247,7 @@ static int slider(Rectangle r, const char* label, float* value) {
         *value = vclampf((m.x - (r.x + 270)) / (r.width - 290), 0.0f, 1.0f);
         if (!viewer_mouse_down()) { dragging = 0; released = 1; }
     }
+    dbg_ui(label, DBG_SLIDER, r, 17, 16, 254);
     DrawRectangleRec(r, (Color){ 10, 20, 32, 190 });
     DrawRectangleLinesEx(r, 1, hover || dragging == id ? (Color){ 150, 210, 255, 255 } : (Color){ 255, 255, 255, 50 });
     DrawText(TextFormat("%s  %d%%", label, (int)(*value * 100 + 0.5f)), (int)r.x + 16, (int)r.y + (int)r.height / 2 - 8, 17, RAYWHITE);
@@ -1258,6 +1265,7 @@ static int menu_action(Rectangle area, const char* label, int accent, float* sli
         *slide += (target - *slide) * (1.0f - expf(-18.0f * GetFrameTime()));
         target = *slide;
     }
+    dbg_ui(label, DBG_BUTTON, area, 20, 22, (int)area.width - 44);
     Color color = accent ? (Color){ 255, 186, 78, 255 } : (Color){ 117, 227, 246, 255 };
     DrawRectangleRec(area, (Color){ 8, 14, 22, (unsigned char)(hover || accent ? 184 : 130) });
     DrawRectangleLinesEx(area, 1, (Color){ 140, 195, 225, 64 });
@@ -1274,6 +1282,7 @@ static int menu_action(Rectangle area, const char* label, int accent, float* sli
 static int editorial_button(Rectangle area, const char* label, int selected, int size) {
     int hover = CheckCollisionPointRec(viewer_mouse(), area);
     while (size > 9 && MeasureText(label,size) > area.width-20) --size;
+    dbg_ui(label, DBG_BUTTON, area, size, 12, (int)area.width - 12);
     if (hover || selected) DrawRectangleRec(area, RAYWHITE);
     DrawText(label, (int)area.x + 12, (int)(area.y + (area.height - size) * .5f),
              size, hover || selected ? (Color){24,24,27,255} : RAYWHITE);
@@ -1324,6 +1333,7 @@ static void menu_screen(void) {
             Rectangle row = {(float)x, (float)(y + k*50), 206, 36};
             Color ink = fabsf(active_y-row.y) < 13 ? (Color){24,24,27,255} : RAYWHITE;
             DrawText(entries[k], x+12, (int)row.y+9, 18, ink);
+            dbg_ui(entries[k], DBG_ROW, row, 18, 12, 206 - 12);
             if (ui_feedback(row, CheckCollisionPointRec(viewer_mouse(),row)) ||
                 (focus == k && viewer_enter_pressed())) {
                 if (k == 4) g_quit = 1;

@@ -139,6 +139,37 @@ This writes the test programs to `build\`. CI runs on pushes to `master` and on 
 
 One test is known to fail and CI leaves it out: `test_dlz_drift` rejects the committed launch-zone table because `viper_weapons.c` has changed since the table was built. Its numerical comparison is within limits (mean difference in kill probability 0.014 against a limit of 0.05, largest 0.093 against 0.15). Rebuilding the table needs a CUDA GPU (`tools\build_dlz.ps1`).
 
+## Driving the game from code
+
+The development build (`build_viewer.ps1`) can be run entirely through text, so a script or a coding agent can play, inspect and test it without looking at the screen. Screenshots are kept for questions that are really about pixels. `VIPER.exe` contains none of this.
+
+```powershell
+python tools\viperctl.py launch
+python tools\viperctl.py load wvr seed 7 player countdown
+python tools\viperctl.py step 600
+python tools\viperctl.py describe
+python tools\viperctl.py click pause.main_menu
+python tools\viperctl.py stop
+```
+
+`launch` keeps one hidden game process alive between commands. It steps at a fixed 1/60 s, so the same commands always give the same result. `help` lists every command:
+
+- **`describe`** gives the screen as text: which screen, the IDs that can be clicked, the visible text, the aircraft in view and where, and layout problems.
+- **`inspect`** dumps one subsystem as JSON: `ui`, `camera`, `physics`, `neural`, `audio`, `input`, `animation`, `match`, `renderer`, `performance` or `timeline`.
+- **`click`** takes a widget ID such as `main_menu.settings` or `settings.bloom`; `key`, `hold` and `mouse` queue input; `set` changes a setting.
+- **`assert`** checks the UI (overlapping, off-screen or overflowing widgets), the state, non-finite physics, and the rendered frame (black frame, NaN or Inf in the HDR buffer).
+- **`render-report`** reads the frame back: luminance and clipping, NaN/Inf, and which aircraft and missiles are on screen, in front of the camera and not behind terrain.
+- **`rewind`**, **`goto`** and **`replay-check`** restore a snapshot (one is taken every second) and replay the recorded input, comparing every tick with the first run.
+- **`repro save`** writes the session's commands and per-tick fingerprints to a `.viper` file. Running it later with `--ctl-script` reports the first tick where the simulation diverges and which fields changed. A step that hits a non-finite value saves one by itself, in `build\repro\`.
+- **`fuzz`** clicks, types and flies at random, guided by which screens and transitions it has not yet seen. It saves every failure it finds, minimised, as a `.viper` file.
+- **`corpus`** replays every file in `tests\corpus`.
+
+```powershell
+.\build\viper_viewer.exe --ctl-script tests\corpus\menu_walk.viper
+```
+
+The same commands are available to coding agents as an MCP server, `tools\viper_mcp.py`, which `.mcp.json` registers for this folder. It provides `viper` (any command), `viper_screenshot` and `viper_restart`.
+
 ## Layout
 
 - `core/`: `libviper`, the C99 simulation

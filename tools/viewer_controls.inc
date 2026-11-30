@@ -77,6 +77,7 @@ static void controls_screen(void) {
         if (editorial_button(go, "LAUNCH SORTIE  [SPACE / ENTER]", 1, 20) || confirm) { controls_launch(); return; }
         Rectangle box = { (float)(W / 2 - 112), (float)(by + 62), 224, 24 };
         g_controls_box = box;
+        dbg_ui("SKIP ON NEXT LAUNCH", DBG_CHECKBOX, box, 13, 28, (int)box.width - 28);
         int hover = CheckCollisionPointRec(viewer_mouse(), box);
         DrawRectangleLines((int)box.x + 2, (int)box.y + 4, 15, 15, hover ? RAYWHITE : (Color){ 190, 205, 220, 255 });
         if (g_skip_brief) DrawRectangle((int)box.x + 5, (int)box.y + 7, 9, 9, RAYWHITE);
