@@ -96,7 +96,20 @@ The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wid
 
 The simulator now writes 15 extra inputs after the original 1,627: the mission, and for ground attack the bomb release geometry (fine along-track and cross-track error, time to release, whether the release point is past, and height against the 3,600 m floor). The original inputs, the actions and the shipped pilot are unchanged. A pilot trained with `--ext 1` reads the extra inputs and is exported as VNN5, whose header declares every input and output shape; the runtime refuses a file whose shapes differ from its own. `--init` with `--ext 1` widens an earlier pilot with zero weights, so it starts out choosing exactly the same actions.
 
-An exploratory candidate ("brain v2": these inputs, mission conditioning, a layer-normalised GRU and an HL-Gauss critic together) was trained on five seeds of 10⁹ decisions. On development seeds, not the registered ones, it was above v3 in win rate at DR 1 by 11.8 ± 6.1 points beyond visual range and 11.4 ± 9.8 within (paired over seeds, 95 %), with no mission measurably worse. Its shape (507,072 weights) takes 0.077 to 0.081 ms per decision at p99 in two runs, inside the 0.125 ms budget. Amendment 11 registers it as the arm `brain2` for one run on the registered seeds, made after training and after the development comparison; no result is recorded here yet. Because four things changed at once, the gain cannot be attributed to any one of them.
+An exploratory candidate ("brain v2": these inputs, mission conditioning, a layer-normalised GRU and an HL-Gauss critic together) was trained on five seeds of 10⁹ decisions. On development seeds, not the registered ones, it was above v3 in win rate at DR 1 by 11.8 ± 6.1 points beyond visual range and 11.4 ± 9.8 within (paired over seeds, 95 %), with no mission measurably worse. Its shape (507,072 weights) takes 0.077 to 0.081 ms per decision at p99 in two runs, inside the 0.125 ms budget. Because four things changed at once, the gain cannot be attributed to any one of them.
+
+Amendment 11 then registered it as the arm `brain2`, with the v3 conditions unchanged. That registration is weaker than v3's: it came after the five seeds had trained and after the development comparison. It was run once on the registered seeds (1 December 2026) and **passed every gate**: normalised scores 1.001 for air-defence suppression (at least 0.864), 1.018 for ground attack (at least 0.532) and 15.41 for the exchange ratio (at least 0.810), no wasted shots, and DR 1 win rates of 96.0, 77.2 and 72.7% in traffic, beyond and within visual range. Win or success rate in percent, mean over five seeds with the 95% interval over seeds:
+
+| Mission | `brain2`, DR 0 | `brain2`, DR 1 | v3, DR 1 (mean) | Script, DR 1 |
+|---|---|---|---|---|
+| Beyond visual range | 88.7 [82.4, 94.9] | 77.2 [73.0, 81.3] | 67.0 | 22.6 |
+| Within visual range | 68.9 [66.2, 71.6] | 72.7 [70.2, 75.1] | 63.6 | 31.8 |
+| Mixed | 83.4 [82.2, 84.7] | 75.8 [74.6, 77.1] | 74.8 | 62.6 |
+| Air-defence suppression | 97.0 | 96.9 [96.4, 97.3] | 96.8 | 96.8 |
+| Ground attack | 100.0 | 95.7 [95.0, 96.5] | 92.9 | 94.0 |
+| Traffic and landing | 100.0 | 96.0 | 94.4 | 96.0 |
+
+The game still ships the earlier pilot.
 
 `tests/test_nn_c99.py` checks every format against PyTorch, stage by stage: entity tokens, ownship encoding, attention result, memory, mission conditioning, each residual block and the outputs.
 
