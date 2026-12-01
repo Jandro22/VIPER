@@ -39,6 +39,19 @@ SAM_OBS_DIM = SAM_OWN_DIM + SAM_SLOTS * SAM_ENT_DIM       # 544
 SAM_MASK_DIM = 58
 SAM_VM_TGT, SAM_VM_RADAR, SAM_VM_LAUNCH, SAM_VM_SHUT = 0, 17, 20, 54      # launch: two flags per target
 SAM_O_ALIVE = 30                                          # ownship input: the site is alive
+
+# the helicopter (viper_helo_env.h): own interface and schema hash, 5 decisions a second, with an egocentric patch
+HELO_SCHEMA_HASH = 0x7E718C5A
+HELO_IFACE_VERSION = 1
+HELO_ACT_BINS = (17, 7, 5, 7, 9, 2)                       # target, forward, sideways, height mode, turn, fire
+HELO_ACT_NAMES = ("tgt", "fwd", "lat", "alt", "turn", "fire")
+HELO_OWN_DIM, HELO_ENT_DIM, HELO_SLOTS = 32, 24, 16
+HELO_PATCH, HELO_CHANNELS = 11, 3
+HELO_PATCH_DIM = HELO_CHANNELS * HELO_PATCH * HELO_PATCH  # 363
+HELO_OBS_DIM = HELO_OWN_DIM + HELO_SLOTS * HELO_ENT_DIM + HELO_PATCH_DIM  # 779
+HELO_CONV1, HELO_CONV2, HELO_PATCH_FEAT = 16, 32, 64      # the patch encoder
+HELO_MASK_DIM = 51
+HELO_VM_TGT, HELO_VM_FIRE = 0, 17                         # fire: two flags per target
 # the previous-choice inputs [first, past last) that training can drop: steering = reference, angle offsets and load factor
 PREV_INPUTS = {"steer": (128, 144), "weapon": (152, 158), "all": (128, 160)}
 METRIC_NAMES = ("success", "survived", "crash_reason", "gcas", "shots", "waste", "dup_harm", "fallback", "aam_kills", "msl_in",

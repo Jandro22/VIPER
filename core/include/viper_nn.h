@@ -36,7 +36,7 @@ typedef struct ViperNN ViperNN;
  * film: the mission one-hot of the extension scales and shifts the GRU output (needs ext).  ln_gru: each gate
  * pre-activation of the GRU is layer-normalised.  Both are declared by flag bits that only VNN5 files may set.  sam: a
  * ground-defence operator (the sizes and heads of viper_iface.h's VIPER_SAM_*). */
-typedef struct { uint32_t d_in, d, o, h, self_attn, blocks, ext, film, ln_gru, sam; } ViperNNShape;
+typedef struct { uint32_t d_in, d, o, h, self_attn, blocks, ext, film, ln_gru, sam, helo; } ViperNNShape;
 #define VNN_FLAG_FILM  8u
 #define VNN_FLAG_LNGRU 16u
 /* the output of each stage of one decision, for layer-by-layer comparison with the training network */
@@ -76,6 +76,9 @@ VNN_API int viper_nn_hidden(const ViperNN* nn);
 /* a ground-defence operator: obs[VIPER_SAM_OBS_DIM], mask[VIPER_SAM_MASK_DIM], VIPER_SAM_BRANCHES actions and
  * VIPER_SAM_N_LOGITS logits (viper_sam_think runs one for every site); the traced calls and trace weights are the pilot's */
 VNN_API int viper_nn_is_sam(const ViperNN* nn);
+/* a helicopter brain (viper_iface.h's VIPER_HELO_*): the operators' network with a two-layer convolutional encoder of the
+ * egocentric patch joining the ownship inputs (viper_helo_think) */
+VNN_API int viper_nn_is_helo(const ViperNN* nn);
 VNN_API long viper_nn_params(const ViperNN* nn);
 VNN_API long viper_nn_macs(const ViperNN* nn);
 /* One decision: obs[VIPER_OBS_DIM] (a brain without the extension reads only the first V2_OBS_DIM), mask[VIPER_MASK_DIM],

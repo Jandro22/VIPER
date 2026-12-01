@@ -106,7 +106,7 @@ int viper_vmap_load_memory(const void* data, size_t size) {
     g_vmap.road_count = road_count; g_vmap.roads = g_roads;
     ViperRealTerrain* R = &viper_real_terrain_host;
     R->h = g_heights; R->hmax = g_hmax; R->n = (int)n; R->mb = mb; R->mn = mn;
-    R->cell = cell; R->x0 = x0; R->y0 = y0; R->top = top;
+    R->cell = cell; R->x0 = x0; R->y0 = y0; R->top = top; R->surface = g_surface;
     g_loaded = 1;
     return 1;
 }

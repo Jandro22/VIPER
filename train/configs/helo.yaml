@@ -1,0 +1,15 @@
+# the anti-armour helicopter pilot (train/train_helo.py).  One decision every 0.2 s.  Exploratory: no registered gate yet.
+name: helo
+envs: 8192
+horizon: 128          # 25.6 s of flight per iteration
+levels: 2,3           # one block with one or two teams, one with one to three, both with the cueing radar
+island: 1
+hidden: 192           # about 340,000 weights, with the patch encoder
+blocks: 0
+ln_gru: 1
+bc_iters: 60          # imitate the scripted pop-up attack first
+bc_beta_end: 0.5
+tau_h: 90
+tau_lambda: 10
+total_decisions: 600000000
+minutes: 2800         # a stop in case the cluster is slow; both limits count over all sessions

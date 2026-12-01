@@ -107,6 +107,7 @@ typedef struct {
     const float* hmax;      /* mn x mn maxima over blocks of mb x mb cells (the corners included) */
     int   n, mb, mn;
     float cell, x0, y0, top;
+    const uint8_t* surface; /* n x n surface classes (viper_vmap.h, low nibble), NULL if the file has none */
 } ViperRealTerrain;
 
 /* ---- FLCS pilot command (physical units) ---- */

@@ -41,7 +41,7 @@ static float air_density(const ViperWorld* w, float alt) {
 
 float viper_helo_canopy(const ViperWorld* w, float x, float y) {
     if (w->terrain_id != VIPER_TERRAIN_REAL) return 0.0f;
-    const ViperVmap* m = viper_vmap();
+    const ViperRealTerrain* m = viper_real_terrain();
     if (!m || !m->surface) return 0.0f;
     const int i = (int)floorf((x - m->x0) / m->cell + 0.5f), j = (int)floorf((y - m->y0) / m->cell + 0.5f);
     if (i < 0 || j < 0 || i >= m->n || j >= m->n) return 0.0f;
@@ -191,13 +191,13 @@ void viper_helo_step(ViperHelo* h, const ViperHeloParams* p, const ViperWorld* w
     }
 }
 
-int viper_helo_canopy_clear(const ViperWorld* w, Vec3 a, Vec3 b) {
+static int canopy_march(const ViperWorld* w, Vec3 a, Vec3 b, float step) {
     if (w->terrain_id != VIPER_TERRAIN_REAL) return 1;
-    const ViperVmap* m = viper_vmap();
+    const ViperRealTerrain* m = viper_real_terrain();
     if (!m || !m->surface) return 1;
     const float dx = b.x - a.x, dy = b.y - a.y, D = sqrtf(dx * dx + dy * dy);
     if (D < 1.0f) return 1;
-    const float step = fminf(m->cell, 40.0f), curv = D * D / (2.0f * VIPER_K_RADAR * 6371000.0f);
+    const float curv = D * D / (2.0f * VIPER_K_RADAR * 6371000.0f);
     const int n = (int)(D / step) + 1;
     for (int i = 1; i < n; i++) {
         const float t = (float)i / (float)n;
@@ -207,6 +207,8 @@ int viper_helo_canopy_clear(const ViperWorld* w, Vec3 a, Vec3 b) {
     }
     return 1;
 }
+
+int viper_helo_canopy_clear(const ViperWorld* w, Vec3 a, Vec3 b) { return canopy_march(w, a, b, 40.0f); }
 
 int viper_helo_sight(const ViperWorld* w, Vec3 a, Vec3 b) { return viper_los_clear(w, a, b) && viper_helo_canopy_clear(w, a, b); }
 
@@ -225,7 +227,7 @@ float viper_helo_noe_climb(const ViperHelo* h, const ViperHeloParams* p, const V
     return vclampf(climb, -3.0f, 12.0f);
 }
 
-void viper_helo_radar_look(const ViperEnv* e, int team, Vec3 radar, float range_1m2, float lambda, const ViperHelo* h,
+void viper_helo_radar_look(const ViperWorld* w, const ViperRF* rf, Vec3 radar, float range_1m2, float lambda, const ViperHelo* h,
                            const ViperHeloParams* p, float dwell_s, ViperHeloLook* out) {
     memset(out, 0, sizeof(*out));
     const Vec3 up = qrot(h->rb.q, v3(0.0f, 0.0f, -1.0f)), hub = v3add(h->rb.pos, v3scale(up, p->hub_height));
@@ -234,11 +236,11 @@ void viper_helo_radar_look(const ViperEnv* e, int team, Vec3 radar, float range_
     const Vec3 u = qrot_inv(h->rb.q, v3scale(d, 1.0f / r));
     const float fore = fmaxf(u.x, 0.0f), aft = fminf(u.x, 0.0f);
     const float rcs = p->rcs_nose * fore * fore + p->rcs_tail * aft * aft + p->rcs_beam * (u.y * u.y + u.z * u.z);
-    out->body_db = viper_rf_radar_margin_db(e, team, radar, range_1m2, lambda, h->rb.pos, h->rb.vel, rcs);
-    out->rotor_db = viper_rf_rotor_margin_db(e, team, radar, range_1m2, lambda, hub, up, p->tip_speed, p->rcs_flash);
+    out->body_db = viper_rf_world_margin_db(w, rf, radar, range_1m2, lambda, h->rb.pos, h->rb.vel, rcs);
+    out->rotor_db = viper_rf_rotor_margin_db(w, rf, radar, range_1m2, lambda, hub, up, p->tip_speed, p->rcs_flash);
     out->flash_share = viper_rf_rotor_flash_share(dwell_s, p->blades, p->tip_speed, p->radius);
-    out->body = out->body_db >= 0.0f && viper_helo_canopy_clear(&e->world, radar, h->rb.pos);
-    out->rotor = !h->on_ground && out->rotor_db >= 0.0f && out->flash_share >= 1.0f && viper_helo_canopy_clear(&e->world, radar, hub);
+    out->body = out->body_db >= 0.0f && viper_helo_canopy_clear(w, radar, h->rb.pos);
+    out->rotor = !h->on_ground && out->rotor_db >= 0.0f && out->flash_share >= 1.0f && viper_helo_canopy_clear(w, radar, hub);
 }
 
 void viper_helo_patch(const ViperWorld* w, const ViperHelo* h, const ViperHeloParams* p, const Vec3* emitters, int n_emitters,
@@ -256,7 +258,11 @@ void viper_helo_patch(const ViperWorld* w, const ViperHelo* h, const ViperHeloPa
             out[(1 * N + i) * N + j] = vclampf(c / 30.0f, 0.0f, 1.0f);
             const Vec3 probe = v3(x, y, -(g + fmaxf(hub, c + 3.0f)));      /* there, at the same height (over any trees) */
             int seen = 0;
-            for (int k = 0; k < n_emitters; k++) seen += viper_helo_sight(w, emitters[k], probe);
+            for (int k = 0; k < n_emitters; k++) {
+                const float ex = emitters[k].x - x, ey = emitters[k].y - y;
+                if (ex * ex + ey * ey > VIPER_HELO_PATCH_REACH * VIPER_HELO_PATCH_REACH) continue;
+                seen += viper_los_clear(w, emitters[k], probe) && canopy_march(w, emitters[k], probe, 80.0f);
+            }
             out[(2 * N + i) * N + j] = n_emitters > 0 ? (float)seen / (float)n_emitters : 0.0f;
         }
 }

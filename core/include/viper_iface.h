@@ -167,6 +167,40 @@ enum {
 #define VIPER_AUX_PER_SLOT 5          /* true body-frame position 2 s ahead (3), alive (1), emitting (1) */
 #define VIPER_AUX_DIM (VIPER_N_SLOTS * VIPER_AUX_PER_SLOT + 2)                                            /* 82 */
 
+/* ---- helicopter interface (viper_helo_env.h): 5 decisions a second.  Observation = ownship inputs, entity slots, then the
+ * egocentric terrain / canopy / exposure patch (viper_helo.h), which a small convolutional encoder reads.  Own schema
+ * hash (viper_helo_schema_hash). */
+#define VIPER_HELO_IFACE_VERSION 1
+#define VIPER_HELO_OWN_DIM   32                  /* [30] alive */
+#define VIPER_HELO_ENT_DIM   24                  /* [0] valid, [1..8] type one-hot */
+#define VIPER_HELO_SLOTS     16
+#define VIPER_HELO_PATCH     11                  /* cells per side of the patch */
+#define VIPER_HELO_CHANNELS  3
+#define VIPER_HELO_PATCH_DIM (VIPER_HELO_CHANNELS * VIPER_HELO_PATCH * VIPER_HELO_PATCH)       /* 363 */
+#define VIPER_HELO_OBS_DIM   (VIPER_HELO_OWN_DIM + VIPER_HELO_SLOTS * VIPER_HELO_ENT_DIM + VIPER_HELO_PATCH_DIM)   /* 779 */
+/* the patch encoder: two 3 x 3 convolutions of stride 2 and padding 1 (11 -> 6 -> 3 cells), then a linear layer; its
+ * output joins the ownship inputs */
+#define VIPER_HELO_CONV1     16
+#define VIPER_HELO_CONV2     32
+#define VIPER_HELO_PATCH_FEAT 64
+#define VIPER_HELO_SLOT_ARMOUR 0   /* 4 */
+#define VIPER_HELO_SLOT_SHORAD 4   /* 3 */
+#define VIPER_HELO_SLOT_RADAR  7   /* 1 */
+#define VIPER_HELO_SLOT_MINE   8   /* 2: own missiles in flight */
+#define VIPER_HELO_SLOT_INBOUND 10 /* 2: missiles coming in */
+enum { HT_ARMOUR = 0, HT_SHORAD, HT_RADAR, HT_MINE, HT_INBOUND };
+enum { HA_TGT = 0, HA_FWD, HA_LAT, HA_ALT, HA_TURN, HA_FIRE, VIPER_HELO_BRANCHES };
+#define VIPER_HELO_N_TGT  17
+#define VIPER_HELO_N_FWD  7
+#define VIPER_HELO_N_LAT  5
+#define VIPER_HELO_N_ALT  7
+#define VIPER_HELO_N_TURN 9
+#define VIPER_HELO_N_FIRE 2
+#define VIPER_HELO_N_LOGITS (VIPER_HELO_N_TGT + VIPER_HELO_N_FWD + VIPER_HELO_N_LAT + VIPER_HELO_N_ALT + VIPER_HELO_N_TURN + VIPER_HELO_N_FIRE)  /* 47 */
+#define VIPER_HELO_VM_TGT  0
+#define VIPER_HELO_VM_FIRE 17    /* per target: 17 x 2 */
+#define VIPER_HELO_MASK_DIM 51
+
 /* ---- ground-defence operator interface (viper_sam.h): one decision per site per second.  A brain for it uses the same
  * network and file format as the pilot, with its own schema hash, so neither can be loaded as the other. ---- */
 #define VIPER_SAM_IFACE_VERSION 2   /* 2: the optical tracker's inputs (ownship 31, entity 30) */
@@ -198,6 +232,7 @@ enum { SAMR_OFF = 0, SAMR_SEARCH, SAMR_TRACK };
 extern "C" {
 #endif
 uint32_t viper_sam_schema_hash(void);
+uint32_t viper_helo_schema_hash(void);
 uint32_t viper_schema_hash(void);
 #ifdef __cplusplus
 }

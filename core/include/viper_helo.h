@@ -11,6 +11,7 @@
 #define VIPER_HELO_H
 
 #include "viper_types.h"
+#include "viper_iface.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,14 +76,15 @@ typedef struct {
     float flash_share;                          /* chance a dwell of that length holds a blade flash, 0..1 */
     uint8_t body, rotor;                        /* detected: margin >= 0, canopy clear (rotor: and the dwell holds a flash) */
 } ViperHeloLook;
-/* one radar dwell on the helicopter from `radar`; range_1m2 is the radar's range against 1 m^2, `team` the radar's side
- * (for jamming), e the environment holding the world and the sensor-physics settings */
-void  viper_helo_radar_look(const ViperEnv* e, int team, Vec3 radar, float range_1m2, float lambda, const ViperHelo* h,
+/* one radar dwell on the helicopter from `radar`; range_1m2 is the radar's range against 1 m^2, rf the sensor-physics
+ * settings (terrain diffraction, notch width and clutter depth; no jamming here) */
+void  viper_helo_radar_look(const ViperWorld* w, const ViperRF* rf, Vec3 radar, float range_1m2, float lambda, const ViperHelo* h,
                             const ViperHeloParams* p, float dwell_s, ViperHeloLook* out);
 
-#define VIPER_HELO_PATCH    11                  /* cells per side */
-#define VIPER_HELO_CHANNELS 3                   /* ground height relative to below the helicopter / 200 m; canopy / 30 m;
-                                                   share of the emitters that would see it there at its present height */
+/* VIPER_HELO_PATCH (11) cells per side, VIPER_HELO_CHANNELS (3), from viper_iface.h: ground height relative to below the
+ * helicopter / 200 m; canopy / 30 m; share of the emitters that would see it there at its present height (an emitter
+ * farther than VIPER_HELO_PATCH_REACH sees nothing; the canopy is sampled every 80 m for this channel). */
+#define VIPER_HELO_PATCH_REACH 12000.0f
 /* out[channel][row][column], row 0 farthest behind and row 10 farthest ahead, column 0 farthest left, cells `spacing` m
  * apart and aligned with the heading */
 void  viper_helo_patch(const ViperWorld* w, const ViperHelo* h, const ViperHeloParams* p, const Vec3* emitters, int n_emitters,

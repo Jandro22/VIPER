@@ -88,7 +88,7 @@ VEXPORT int viper_cuda_env_load_vmap(const char* path) {
     if (cudaMalloc(&g_real_h_dev, nh * sizeof(float)) != cudaSuccess || cudaMalloc(&g_real_max_dev, nm * sizeof(float)) != cudaSuccess) return -2;
     if (cudaMemcpy(g_real_h_dev, R->h, nh * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -3;
     if (cudaMemcpy(g_real_max_dev, R->hmax, nm * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -3;
-    ViperRealTerrain D = *R; D.h = g_real_h_dev; D.hmax = g_real_max_dev;
+    ViperRealTerrain D = *R; D.h = g_real_h_dev; D.hmax = g_real_max_dev; D.surface = 0;   // no jet code reads the surface
     return cudaMemcpyToSymbol(viper_real_terrain_dev, &D, sizeof D) == cudaSuccess ? 0 : -4;
 }
 

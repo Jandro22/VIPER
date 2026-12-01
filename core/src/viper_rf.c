@@ -62,9 +62,13 @@ float viper_rf_diffraction_db(const ViperWorld* w, Vec3 a, Vec3 b, float lambda)
     return viper_rf_knife_edge_db(nu_max);
 }
 
+float viper_rf_world_path_db(const ViperWorld* w, const ViperRF* rf, Vec3 a, Vec3 b, float lambda) {
+    if (rf->flags & VIPER_RF_DIFFRACTION) return viper_rf_diffraction_db(w, a, b, lambda);
+    return viper_los_clear(w, a, b) ? 0.0f : VIPER_RF_BLOCKED_DB;
+}
+
 float viper_rf_path_db(const ViperEnv* e, Vec3 a, Vec3 b, float lambda) {
-    if (viper_rf_on(e, VIPER_RF_DIFFRACTION)) return viper_rf_diffraction_db(&e->world, a, b, lambda);
-    return viper_los_clear(&e->world, a, b) ? 0.0f : VIPER_RF_BLOCKED_DB;
+    return viper_rf_world_path_db(&e->world, &e->rf, a, b, lambda);
 }
 
 /* four smooth lobes weighted by the squared direction cosines of the view in body axes (top and bottom count as beam) */
@@ -79,11 +83,11 @@ float viper_rf_jet_rcs(const JetState* t, Vec3 from) {
 
 /* A pulse-Doppler radar removes returns near the ground's own Doppler shift: a target whose radial speed over the ground
  * is small is lost in that filter when the ground (or sea) is in the same beam behind it. */
-int viper_rf_in_clutter_notch(const ViperEnv* e, Vec3 radar, Vec3 target, Vec3 target_vel) {
+int viper_rf_world_notch(const ViperWorld* w, const ViperRF* rf, Vec3 radar, Vec3 target, Vec3 target_vel) {
     const Vec3 rel = v3sub(target, radar);
     const float r = v3len(rel);
     if (r < 1.0f) return 0;
-    const float notch = e->rf.notch_ms > 0.0f ? e->rf.notch_ms : VIPER_RF_NOTCH_MS;
+    const float notch = rf->notch_ms > 0.0f ? rf->notch_ms : VIPER_RF_NOTCH_MS;
     if (fabsf(v3dot(target_vel, rel)) / r >= notch) return 0;
     const float dx = rel.x, dy = rel.y, D = sqrtf(dx * dx + dy * dy);
     const float ha = -radar.z, hb = -target.z;
@@ -92,10 +96,14 @@ int viper_rf_in_clutter_notch(const ViperEnv* e, Vec3 radar, Vec3 target, Vec3 t
     for (int i = 1; i <= (int)(VIPER_RF_CLUTTER_REACH / 200.0f); i++) {
         const float s = D + 200.0f * (float)i, t = s / D;
         const float h = ha + (hb - ha) * t - s * (D - s) * inv2kr;
-        if (h <= viper_ground_height(&e->world, radar.x + dx * t, radar.y + dy * t)) return 1;
+        if (h <= viper_ground_height(w, radar.x + dx * t, radar.y + dy * t)) return 1;
         if (h > 9000.0f && (hb - ha) / D - (D - 2.0f * s) * inv2kr > 0.0f) return 0;      /* climbing above all terrain */
     }
     return 0;
+}
+
+int viper_rf_in_clutter_notch(const ViperEnv* e, Vec3 radar, Vec3 target, Vec3 target_vel) {
+    return viper_rf_world_notch(&e->world, &e->rf, radar, target, target_vel);
 }
 
 float viper_rf_jam_to_noise(const ViperEnv* e, int team, Vec3 radar, Vec3 target) {
@@ -142,24 +150,32 @@ float viper_rf_radar_margin_db(const ViperEnv* e, int team, Vec3 radar, float ra
     return m;
 }
 
-float viper_rf_rotor_margin_db(const ViperEnv* e, int team, Vec3 radar, float range_1m2, float lambda, Vec3 hub, Vec3 axis,
-                               float tip_speed, float rcs) {
+float viper_rf_world_margin_db(const ViperWorld* w, const ViperRF* rf, Vec3 radar, float range_1m2, float lambda, Vec3 target,
+                               Vec3 target_vel, float rcs) {
+    const float r = v3len(v3sub(target, radar));
+    if (r < 1.0f) return 100.0f;
+    float m = 40.0f * log10f(range_1m2 / r) + 10.0f * log10f(fmaxf(rcs, 1.0e-6f));
+    if (m < 0.0f) return m;
+    m -= 2.0f * viper_rf_world_path_db(w, rf, radar, target, lambda);
+    if (m < 0.0f) return m;
+    if (viper_rf_world_notch(w, rf, radar, target, target_vel)) m -= rf->clutter_db > 0.0f ? rf->clutter_db : VIPER_RF_CLUTTER_DB;
+    return m;
+}
+
+float viper_rf_rotor_margin_db(const ViperWorld* w, const ViperRF* rf, Vec3 radar, float range_1m2, float lambda, Vec3 hub,
+                               Vec3 axis, float tip_speed, float rcs) {
     const Vec3 d = v3sub(hub, radar);
     const float r = v3len(d);
     if (r < 1.0f) return 100.0f;
     float m = 40.0f * log10f(range_1m2 / r) + 10.0f * log10f(fmaxf(rcs, 1.0e-6f));
     if (m < 0.0f) return m;
-    m -= 2.0f * viper_rf_path_db(e, radar, hub, lambda);
+    m -= 2.0f * viper_rf_world_path_db(w, rf, radar, hub, lambda);
     if (m < 0.0f) return m;
     const float along = v3dot(axis, d) / (r * fmaxf(v3len(axis), 1.0e-6f));
     const float spread = tip_speed * sqrtf(fmaxf(1.0f - along * along, 0.0f));
-    const float notch = e->rf.notch_ms > 0.0f ? e->rf.notch_ms : VIPER_RF_NOTCH_MS;
-    if (spread < notch && viper_rf_in_clutter_notch(e, radar, hub, v3(0, 0, 0)))
-        m -= e->rf.clutter_db > 0.0f ? e->rf.clutter_db : VIPER_RF_CLUTTER_DB;
-    if (m >= 0.0f && lambda < 0.5f * VIPER_RF_LAMBDA_VHF) {
-        const float jn = viper_rf_jam_to_noise(e, team, radar, hub);
-        if (jn > 0.0f) m -= 10.0f * log10f(1.0f + jn);
-    }
+    const float notch = rf->notch_ms > 0.0f ? rf->notch_ms : VIPER_RF_NOTCH_MS;
+    if (spread < notch && viper_rf_world_notch(w, rf, radar, hub, v3(0, 0, 0)))
+        m -= rf->clutter_db > 0.0f ? rf->clutter_db : VIPER_RF_CLUTTER_DB;
     return m;
 }
 

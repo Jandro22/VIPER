@@ -18,6 +18,7 @@
 #include "viper_live.h"
 #include "viper_nn.h"
 #include "viper_sam.h"
+#include "viper_helo_env.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -762,6 +763,139 @@ static PyObject* py_sam_brain_actions(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+/* ---------------------------------------------------------------- the helicopter mission (viper_helo_env.h): its own handle */
+typedef struct {
+    int n;
+    ViperHeloEnv* envs;
+    Py_buffer b_obs, b_mask, b_act, b_rew, b_term, b_trunc;
+    float* h; uint32_t* ep;                 /* helo_brain_actions: memory [n, hidden] and the episode it belongs to */
+} Helos;
+static ViperNN* g_helo;                     /* load_helo_brain */
+#define HELO_RESULT_N 11
+
+static void helos_free(PyObject* cap) {
+    Helos* v = (Helos*)PyCapsule_GetPointer(cap, "viper.helo");
+    if (!v) return;
+    viper_free64(v->envs); free(v->h); free(v->ep);
+    Py_buffer* b[6] = { &v->b_obs, &v->b_mask, &v->b_act, &v->b_rew, &v->b_term, &v->b_trunc };
+    for (int k = 0; k < 6; k++) if (b[k]->obj) PyBuffer_Release(b[k]);
+    free(v);
+}
+static Helos* get_helos(PyObject* cap) { return (Helos*)PyCapsule_GetPointer(cap, "viper.helo"); }
+
+/* helo_create(n, level, island, seed, obs, masks, actions, rewards, terminals, truncations); island needs load_vmap */
+static PyObject* py_helo_create(PyObject* self, PyObject* args) {
+    int n, level, island; unsigned seed; PyObject* o[6];
+    if (!PyArg_ParseTuple(args, "iipIOOOOOO", &n, &level, &island, &seed, &o[0], &o[1], &o[2], &o[3], &o[4], &o[5])) return 0;
+    if (n < 1 || level < 0 || level > 3) { PyErr_SetString(PyExc_ValueError, "bad helicopter env count or level"); return 0; }
+    if (island && !viper_vmap()) { PyErr_SetString(PyExc_RuntimeError, "load_vmap first"); return 0; }
+    Helos* v = (Helos*)calloc(1, sizeof(Helos));
+    v->n = n;
+    PyObject* cap = PyCapsule_New(v, "viper.helo", helos_free);
+    Py_buffer* b[6] = { &v->b_obs, &v->b_mask, &v->b_act, &v->b_rew, &v->b_term, &v->b_trunc };
+    const size_t need[6] = { (size_t)n * VIPER_HELO_OBS_DIM * sizeof(float), (size_t)n * VIPER_HELO_MASK_DIM,
+                             (size_t)n * VIPER_HELO_BRANCHES * sizeof(int32_t), (size_t)n * sizeof(float), (size_t)n, (size_t)n };
+    for (int k = 0; k < 6; k++) {
+        if (PyObject_GetBuffer(o[k], b[k], PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) { Py_DECREF(cap); return 0; }
+        if ((size_t)b[k]->len != need[k]) { Py_DECREF(cap); PyErr_SetString(PyExc_ValueError, "bad helicopter buffer size"); return 0; }
+    }
+    v->envs = (ViperHeloEnv*)viper_calloc64((size_t)n, sizeof(ViperHeloEnv));
+    if (!v->envs) { Py_DECREF(cap); return PyErr_NoMemory(); }
+    for (int i = 0; i < n; i++) {
+        ViperHeloEnv* e = &v->envs[i];
+        e->observations = (float*)v->b_obs.buf + (size_t)i * VIPER_HELO_OBS_DIM;
+        e->masks = (unsigned char*)v->b_mask.buf + (size_t)i * VIPER_HELO_MASK_DIM;
+        e->actions = (int32_t*)v->b_act.buf + (size_t)i * VIPER_HELO_BRANCHES;
+        e->rewards = (float*)v->b_rew.buf + i;
+        e->terminals = (unsigned char*)v->b_term.buf + i;
+        e->truncations = (unsigned char*)v->b_trunc.buf + i;
+        viper_helo_env_init(e, seed * 2654435761u + (unsigned)i * 40503u + 1u, level, island);
+    }
+    return cap;
+}
+
+/* helo_set_episodes(handle, seeds uint32[n]): restart every env on its seed */
+static PyObject* py_helo_set_episodes(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b; if (!PyArg_ParseTuple(args, "Oy*", &cap, &b)) return 0;
+    Helos* v = get_helos(cap);
+    if (!v || (size_t)b.len != (size_t)v->n * 4) { PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "bad seed buffer size"); return 0; }
+    for (int i = 0; i < v->n; i++) {
+        const uint32_t s = ((const uint32_t*)b.buf)[i];
+        v->envs[i].rng = s ? s : 1u; v->envs[i].episodes = 0;
+        viper_helo_env_reset(&v->envs[i]);
+    }
+    if (v->ep) memset(v->ep, 0xFF, (size_t)v->n * sizeof(uint32_t));
+    PyBuffer_Release(&b);
+    Py_RETURN_NONE;
+}
+
+static PyObject* py_helo_step(PyObject* self, PyObject* args) {
+    PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
+    Helos* v = get_helos(cap); if (!v) return 0;
+    Py_BEGIN_ALLOW_THREADS
+    for (int i = 0; i < v->n; i++) viper_helo_env_step(&v->envs[i]);
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+/* helo_script(handle, kind): a scripted baseline's decisions into the action buffer */
+static PyObject* py_helo_script(PyObject* self, PyObject* args) {
+    PyObject* cap; int kind; if (!PyArg_ParseTuple(args, "Oi", &cap, &kind)) return 0;
+    Helos* v = get_helos(cap); if (!v) return 0;
+    for (int i = 0; i < v->n; i++) viper_helo_env_script(&v->envs[i], kind, v->envs[i].actions);
+    Py_RETURN_NONE;
+}
+
+/* helo_results(handle, out float32[n, 11], episodes int32[n]): each env's last finished episode (HeloResult) */
+static PyObject* py_helo_results(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b, c; if (!PyArg_ParseTuple(args, "Ow*w*", &cap, &b, &c)) return 0;
+    Helos* v = get_helos(cap);
+    if (!v || (size_t)b.len != (size_t)v->n * HELO_RESULT_N * sizeof(float) || (size_t)c.len != (size_t)v->n * sizeof(int32_t)) {
+        PyBuffer_Release(&b); PyBuffer_Release(&c); PyErr_SetString(PyExc_ValueError, "bad result buffer size"); return 0;
+    }
+    for (int i = 0; i < v->n; i++) {
+        const HeloResult* r = &v->envs[i].last;
+        float* o = (float*)b.buf + (size_t)i * HELO_RESULT_N;
+        const float row[HELO_RESULT_N] = { r->time_s, r->ret, r->min_range, r->exposed_s, r->end, r->armour, r->teams, r->fired,
+                                           r->hits, r->seekers, r->success };
+        memcpy(o, row, sizeof row);
+        ((int32_t*)c.buf)[i] = (int32_t)v->envs[i].episodes;
+    }
+    PyBuffer_Release(&b); PyBuffer_Release(&c);
+    Py_RETURN_NONE;
+}
+
+static PyObject* py_load_helo_brain(PyObject* self, PyObject* args) {
+    const char* path; if (!PyArg_ParseTuple(args, "s", &path)) return 0;
+    ViperNN* nn = viper_nn_load(path);
+    if (!nn) Py_RETURN_FALSE;
+    if (!viper_nn_is_helo(nn)) { viper_nn_free(nn); Py_RETURN_FALSE; }
+    if (g_helo) viper_nn_free(g_helo);
+    g_helo = nn;
+    Py_RETURN_TRUE;
+}
+
+/* helo_brain_actions(handle): the loaded brain's greedy decision for every env (fresh memory for a new episode) */
+static PyObject* py_helo_brain_actions(PyObject* self, PyObject* args) {
+    PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
+    Helos* v = get_helos(cap); if (!v) return 0;
+    if (!g_helo) { PyErr_SetString(PyExc_RuntimeError, "load_helo_brain first"); return 0; }
+    const size_t H = (size_t)viper_nn_hidden(g_helo);
+    if (!v->h) {
+        v->h = (float*)calloc((size_t)v->n * VNN_MAX_H, sizeof(float)); v->ep = (uint32_t*)malloc((size_t)v->n * sizeof(uint32_t));
+        if (!v->h || !v->ep) return PyErr_NoMemory();
+        memset(v->ep, 0xFF, (size_t)v->n * sizeof(uint32_t));
+    }
+    Py_BEGIN_ALLOW_THREADS
+    for (int i = 0; i < v->n; i++) {
+        float* h = v->h + (size_t)i * H;
+        if (v->envs[i].episodes != v->ep[i]) { memset(h, 0, H * sizeof(float)); v->ep[i] = v->envs[i].episodes; }
+        viper_helo_think(&v->envs[i], g_helo, h);
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
 /* set_uq(handle, params float32[n_envs, 15]): per-env epistemic parameters for uncertainty sweeps, in this order:
  * blue_jet_pk_mult, red_jet_pk_mult, sam_pk_mult, blue_radar_range_mult, red_radar_range_mult, sam_radar_range_mult,
  * blue_ir_range_mult, red_ir_range_mult, datalink_drop, wind_err, mass_err, pos_per_km, vel_noise, gimbal_drop, latency.
@@ -933,6 +1067,13 @@ static PyMethodDef methods[] = {
     { "privileged_ext", py_privileged_ext, METH_VARARGS, "privileged_ext(handle, out)" },
     { "set_sam_doctrine", py_set_sam_doctrine, METH_VARARGS, "set_sam_doctrine(handle, bits, coast_s=0)" },
     { "set_rf", py_set_rf, METH_VARARGS, "set_rf(handle, flags, notch, clutter, jam_blue, jam_red, sidelobe, base, top, beta, eccm)" },
+    { "helo_create", py_helo_create, METH_VARARGS, "helo_create(n, level, island, seed, obs, masks, actions, rewards, terminals, truncations)" },
+    { "helo_set_episodes", py_helo_set_episodes, METH_VARARGS, "helo_set_episodes(handle, seeds)" },
+    { "helo_step", py_helo_step, METH_VARARGS, "helo_step(handle)" },
+    { "helo_script", py_helo_script, METH_VARARGS, "helo_script(handle, kind): 0 idle, 1 high, 2 pop-up" },
+    { "helo_results", py_helo_results, METH_VARARGS, "helo_results(handle, out, episodes)" },
+    { "load_helo_brain", py_load_helo_brain, METH_VARARGS, "load_helo_brain(path) -> bool" },
+    { "helo_brain_actions", py_helo_brain_actions, METH_VARARGS, "helo_brain_actions(handle)" },
     { "set_sam_external", py_set_sam_external, METH_VARARGS, "set_sam_external(handle, on)" },
     { "set_defended_strike", py_set_defended_strike, METH_VARARGS, "set_defended_strike(handle, sites, harms)" },
     { "set_sam_optics", py_set_sam_optics, METH_VARARGS, "set_sam_optics(handle, range_m)" },
@@ -972,6 +1113,12 @@ PyMODINIT_FUNC PyInit_viper_binding(void) {
     PyModule_AddIntConstant(m, "ACT_BRANCHES", VIPER_ACT_BRANCHES);
     PyModule_AddIntConstant(m, "E_TYPE", E_TYPE);
     PyModule_AddIntConstant(m, "KC_MAX", VIPER_KC_MAX);
+    PyModule_AddIntConstant(m, "HELO_OBS_DIM", VIPER_HELO_OBS_DIM);   /* the helicopter interface */
+    PyModule_AddIntConstant(m, "HELO_MASK_DIM", VIPER_HELO_MASK_DIM);
+    PyModule_AddIntConstant(m, "HELO_BRANCHES", VIPER_HELO_BRANCHES);
+    PyModule_AddIntConstant(m, "HELO_PRIV_DIM", VIPER_HELO_PRIV_DIM);
+    PyModule_AddIntConstant(m, "HELO_RESULT_N", HELO_RESULT_N);
+    PyModule_AddObject(m, "HELO_SCHEMA_HASH", PyLong_FromUnsignedLong(viper_helo_schema_hash()));
     PyModule_AddIntConstant(m, "SAM_AGENTS", VIPER_SAM_AGENTS);       /* the ground-defence interface (viper_iface.h) */
     PyModule_AddIntConstant(m, "SAM_OWN_DIM", VIPER_SAM_OWN_DIM);
     PyModule_AddIntConstant(m, "SAM_ENT_DIM", VIPER_SAM_ENT_DIM);

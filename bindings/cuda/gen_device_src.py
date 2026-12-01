@@ -16,9 +16,10 @@ os.makedirs(OUT, exist_ok=True)
 
 SRC = ["viper_aero.c", "viper_gear.c", "viper_flcs.c", "viper_physics.c", "viper_terrain.c",
        "viper_traffic.c", "viper_rf.c", "viper_sensors.c", "viper_weapons.c", "viper_sam.c", "viper_dlz.c", "viper_fpec.c", "viper_fcc.c",
-       "viper_scenarios.c", "viper_autopilot.c", "viper_env.c"]
+       "viper_scenarios.c", "viper_autopilot.c", "viper_env.c",
+       "viper_helo.c", "viper_helo_env.c"]                          # the helicopter library (viper_cuda_helo.cu)
 HDR = ["viper_math.h", "viper_f16_tables.h", "viper_dynamics.h", "viper_iface.h", "viper_env.h", "viper_sim.h", "viper_fpec.h",
-       "viper_fcc.h", "viper_dlz_lut.h", "viper_dlz_params.h", "viper_rf.h", "viper_sam.h"]
+       "viper_fcc.h", "viper_dlz_lut.h", "viper_dlz_params.h", "viper_rf.h", "viper_sam.h", "viper_helo.h", "viper_helo_env.h"]
 DECL = re.compile(r"^((?:float|void|int)\s+viper_\w+\s*\()", re.M)
 
 # function definition at column 0:  [static] [inline] <type tokens> name( ... ) {

@@ -37,6 +37,57 @@ METRIC_NAMES = ("success", "survived", "crash_reason", "gcas", "shots", "waste",
                 "armor_kills", "armor_total", "red_shot", "blue_lost", "harm_shots", "depart", "nz_hold", "nz_peak")
 
 
+HELO_OBS_DIM, HELO_MASK_DIM, HELO_BRANCHES = vb.HELO_OBS_DIM, vb.HELO_MASK_DIM, vb.HELO_BRANCHES
+HELO_SCHEMA_HASH = vb.HELO_SCHEMA_HASH
+HELO_RESULTS = ("time_s", "ret", "min_range", "exposed_s", "end", "armour", "teams", "fired", "hits", "seekers", "success")
+HELO_ENDS = ("running", "shot down", "crashed", "success", "out of missiles", "time")
+
+
+class HeloVecEnv:
+    """the anti-armour helicopter mission (core/include/viper_helo_env.h) on the CPU; island=True flies over the Isle of Man"""
+
+    def __init__(self, num_envs=64, level=2, island=True, seed=0):
+        if island and vb.load_vmap(os.path.join(ROOT, "core", "data", "isle_of_man.vmap")) is None:
+            raise FileNotFoundError("core/data/isle_of_man.vmap")
+        n = self.num_envs = int(num_envs)
+        self.observations = np.zeros((n, HELO_OBS_DIM), dtype=np.float32)
+        self.masks = np.zeros((n, HELO_MASK_DIM), dtype=np.uint8)
+        self.actions = np.zeros((n, HELO_BRANCHES), dtype=np.int32)
+        self.rewards = np.zeros(n, dtype=np.float32)
+        self.terminals = np.zeros(n, dtype=np.uint8)
+        self.truncations = np.zeros(n, dtype=np.uint8)
+        self._h = vb.helo_create(n, int(level), bool(island), int(seed) & 0xFFFFFFFF, self.observations, self.masks, self.actions,
+                                 self.rewards, self.terminals, self.truncations)
+
+    def set_episodes(self, seeds):
+        vb.helo_set_episodes(self._h, np.ascontiguousarray(seeds, dtype=np.uint32))
+
+    def step(self, actions=None):
+        if actions is not None:
+            np.copyto(self.actions, actions, casting="unsafe")
+        vb.helo_step(self._h)
+        return self.observations, self.rewards, self.terminals, self.truncations
+
+    def script(self, kind):
+        """a scripted baseline's actions (0 idle, 1 fly in high, 2 pop-up), also left in self.actions"""
+        vb.helo_script(self._h, int(kind))
+        return self.actions
+
+    def load_brain(self, path):
+        if not vb.load_helo_brain(str(path)):
+            raise ValueError(f"not a helicopter brain: {path}")
+
+    def brain_actions(self):
+        vb.helo_brain_actions(self._h)
+        return self.actions
+
+    def results(self):
+        """(last finished episode per env [num_envs, 11] in HELO_RESULTS order, episodes finished [num_envs])"""
+        out = np.zeros((self.num_envs, vb.HELO_RESULT_N), np.float32); n = np.zeros(self.num_envs, np.int32)
+        vb.helo_results(self._h, out, n)
+        return out, n
+
+
 class ViperVecEnv:
     def __init__(self, num_envs=64, num_agents=1, scenario="mixed", curriculum=0, seed=0, num_threads=None):
         self.num_envs, self.num_agents = int(num_envs), int(num_agents)

@@ -20,7 +20,7 @@ Get-FileHash .\VIPER.exe -Algorithm SHA256
 
 ## Results
 
-One network flies all six missions. The final model was trained once (one seed, 130.9 million decisions in 29 minutes) and evaluated greedily on 500 fixed seeds per cell. DR is the domain-randomisation scale: 0 is the nominal world, 1 is fully randomised. Figures are win or success rate in percent, with 95 % Wilson intervals on the network.
+One network flies all six missions. The table below is the pilot that ships with the game: it was trained once (one seed, 130.9 million decisions in 29 minutes) and evaluated greedily on 500 fixed seeds per cell. A later pilot that [passes the gates](#v3-the-registered-retry-passed) is not in the game. DR is the domain-randomisation scale: 0 is the nominal world, 1 is fully randomised. Figures are win or success rate in percent, with 95 % Wilson intervals on the network.
 
 | Mission | Network, DR 0 | Script, DR 0 | Network, DR 1 | Script, DR 1 | Random, DR 1 |
 |---|---|---|---|---|---|
@@ -33,7 +33,7 @@ One network flies all six missions. The final model was trained once (one seed, 
 
 "Script" is the hand-written pilot on the same interface and seeds; "Random" is a policy picking uniformly among the legal actions.
 
-**The pre-registered gates were not passed.** The gates were fixed in [`train/prereg.yaml`](train/prereg.yaml), where later amendments are recorded alongside the lines they replace.
+**The shipped pilot did not pass the pre-registered gates.** The gates were fixed in [`train/prereg.yaml`](train/prereg.yaml), where later amendments are recorded alongside the lines they replace.
 
 | Gate | Result | Threshold | Outcome |
 |---|---|---|---|
@@ -57,9 +57,33 @@ Reprint the table and gate outcomes from the raw results (needs the Python exten
 python train\eval_matrix.py --load results\final_eval.json --prereg train\prereg.yaml --rung unified
 ```
 
-### Next run (registered, not yet trained)
+### v3: the registered retry passed
 
-Amendment 6 in [`train/prereg.yaml`](train/prereg.yaml) registers a v3 pilot to retry the failed gates. It uses five training seeds of 10⁹ decisions each, with the same gates and evaluation as before. Its configuration is [`train/configs/v3_final.yaml`](train/configs/v3_final.yaml):
+Amendment 6 in [`train/prereg.yaml`](train/prereg.yaml) registered a v3 pilot to retry the failed gates, with the same gates and evaluation as before. Five seeds of 10⁹ decisions each were trained, one checkpoint per seed was selected on separate selection seeds, and all five were evaluated once on the registered seeds (500 episodes per cell, 1 December 2026). Win or success rate in percent, mean over the five seeds with the lowest and highest seed:
+
+| Mission | v3, DR 0 | Script, DR 0 | v3, DR 1 | Script, DR 1 |
+|---|---|---|---|---|
+| Beyond visual range | 81.9 (71.2 to 92.4) | 37.0 | 67.0 (59.2 to 72.8) | 22.6 |
+| Within visual range | 63.9 (59.8 to 72.2) | 58.4 | 63.6 (57.2 to 70.4) | 31.8 |
+| Mixed | 83.4 (80.8 to 85.6) | 75.4 | 74.8 (74.0 to 75.8) | 62.6 |
+| Air-defence suppression | 97.0 (all 97.0) | 97.0 | 96.8 (96.6 to 97.0) | 96.8 |
+| Ground attack | 99.9 (99.4 to 100.0) | 100.0 | 92.9 (86.6 to 95.8) | 94.0 |
+| Traffic and landing | 97.5 (88.0 to 100.0) | 100.0 | 94.4 (88.0 to 96.2) | 96.0 |
+
+| Gate | Result | Threshold | Outcome |
+|---|---|---|---|
+| Air-defence suppression, normalised score, DR 1 | 1.001 | at least 0.864 | Pass |
+| No wasted or duplicate anti-radiation shots | 0 | 0 | Pass |
+| No regression, DR 1 win rate (traffic, BVR, WVR) | 94.4, 67.0, 63.6 % | at least 7.4, 5.6, 9.6 % | Pass |
+| Ground attack, normalised score, DR 1 | 0.988 | at least 0.532 | Pass |
+| BVR exchange ratio, normalised score, DR 0 | 9.92 | at least 0.810 | Pass |
+| Training seeds | 5 | 5 | Pass |
+
+- A normalised score is 0 for the random policy and 1 for the script. The exchange ratio's score is large because the script's own ratio is low (0.89); by seed the pilot's is 19.3, 9.5, 2.7, 9.9 and 3.0, so it varies widely between seeds.
+- It is well above the script beyond visual range, in the mixed mission and, under randomisation, within visual range (about 5 points above it there at DR 0). It matches the script in air-defence suppression and is slightly below it in ground attack at DR 1 and in traffic.
+- The game still ships the earlier pilot. The raw v3 results are not in the repository yet.
+
+The configuration is [`train/configs/v3_final.yaml`](train/configs/v3_final.yaml):
 
 - **Larger pilot:** a GRU 192 wide (was 128) and one residual LayerNorm block before the action heads, about 500,000 weights in total. That takes 0.078 ms per decision at p99, inside the 0.125 ms budget. Larger shapes were measured and miss it.
 - **DR prediction:** a training-only head that predicts the hidden randomisation (wind, mass, air density) from the pilot's memory.
@@ -70,7 +94,9 @@ The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wid
 
 ### Interface extension (optional)
 
-The simulator now writes 15 extra inputs after the original 1,627: the mission, and for ground attack the bomb release geometry (fine along-track and cross-track error, time to release, whether the release point is past, and height against the 3,600 m floor). The original inputs, the actions and the shipped pilot are unchanged. A pilot trained with `--ext 1` reads the extra inputs and is exported as VNN5, whose header declares every input and output shape; the runtime refuses a file whose shapes differ from its own. `--init` with `--ext 1` widens an earlier pilot with zero weights, so it starts out choosing exactly the same actions. No pilot has been trained on these inputs yet.
+The simulator now writes 15 extra inputs after the original 1,627: the mission, and for ground attack the bomb release geometry (fine along-track and cross-track error, time to release, whether the release point is past, and height against the 3,600 m floor). The original inputs, the actions and the shipped pilot are unchanged. A pilot trained with `--ext 1` reads the extra inputs and is exported as VNN5, whose header declares every input and output shape; the runtime refuses a file whose shapes differ from its own. `--init` with `--ext 1` widens an earlier pilot with zero weights, so it starts out choosing exactly the same actions.
+
+An exploratory candidate ("brain v2": these inputs, mission conditioning, a layer-normalised GRU and an HL-Gauss critic together) was trained on five seeds of 10⁹ decisions. On development seeds, not the registered ones, it was above v3 in win rate at DR 1 by 11.8 ± 6.1 points beyond visual range and 11.4 ± 9.8 within (paired over seeds, 95 %), with no mission measurably worse. It has passed no registered gate, its decision time has not been measured against the 0.125 ms budget, and because four things changed at once the gain cannot be attributed to any one of them.
 
 `tests/test_nn_c99.py` checks every format against PyTorch, stage by stage: entity tokens, ownship encoding, attention result, memory, mission conditioning, each residual block and the outputs.
 
@@ -239,7 +265,7 @@ python train\uq_sweep.py screen --scenario sead --pilot scripted --seeds 128 --i
 
 Against a 1 kW self-protection jammer, a site's fire-control radar burns through at about 16 km (42 km without jamming). That comes from an anti-jamming margin of 20 dB that was set to give this distance, so vary it along with the jammer power. Over the island with all the physics on and the longer-reach interceptor, the jammer cuts site launches from 281 to 45 in 128 episodes. `tests/test_rf.c` checks each effect.
 
-### Neural ground-defence operator (optional, not yet trained)
+### Neural ground-defence operator (optional, exploratory)
 
 `env.set_sam_external(True)` hands the sites to an outside decision maker, the way opposing jets can already be flown from outside. Once a second each site sees its own state, the aircraft it can place (by its own radar, a neighbour's, or its optical tracker; otherwise only a bearing, if the aircraft is transmitting), inbound anti-radiation missiles, the other sites and its own interceptors. It answers with a target, a radar mode (off, search, track), hold or launch, and an optional 5, 10 or 20 s shutdown ([`core/include/viper_sam.h`](core/include/viper_sam.h)). The built-in doctrine can answer in the same actions. The default sites and the pilot's interface are unchanged.
 
@@ -252,7 +278,7 @@ The operator:
 
 - **Reward:** health taken from attacking aircraft, plus 0.5 per aircraft brought down, minus 1 per site lost, 0.05 per interceptor, and up to 3 for the convoy's four armoured vehicles, shared by the episode's sites.
 - **Network:** the pilot's design at about 300,000 weights ([`train/models/sam_policy.py`](train/models/sam_policy.py)). It exports as a VNN5 `.bin` with its own schema hash, and `libviper` runs it (`viper_sam_think`).
-- **Training:** [`train/train_sam.py`](train/train_sam.py) imitates the doctrine first, then runs PPO on the defended convoy against the scripted tactician, with the longer-reach interceptor, coast, handoff, the sensor physics and jammers in half the episodes. **No operator has been trained.**
+- **Training:** [`train/train_sam.py`](train/train_sam.py) imitates the doctrine first, then runs PPO on the defended convoy against the scripted tactician, with the longer-reach interceptor, coast, handoff, the sensor physics and jammers in half the episodes. Three seeds of about 300 million decisions have been trained (results below).
 - **Checks:** `tests/test_sam.c` (observation, actions, rewards, defended convoy), `tests/test_sam_nn.py` (PyTorch against C99), the external-action cases of `tests/test_cuda_env_equivalence.py`, and `tests/test_sam_train.py` (train, resume, export, evaluate).
 
 **Hand-written rules on the defended convoy.** The pop-up ambush ([`train/sam_rules.py`](train/sam_rules.py)) stays dark until an aircraft is within 16 km, then lights up, fires, and shuts down when an anti-radiation missile comes in. 128 episodes on the same seeds, scripted attacker:
@@ -273,16 +299,51 @@ The operator:
 python train\eval_sam.py --episodes 128
 ```
 
-### Helicopter (first piece, standalone)
+**The trained operators** on 1,024 episodes of the defended convoy, against the scripted attacker they trained on (evaluation seeds of their own; the three seeds shown as a range):
 
-[`core/include/viper_helo.h`](core/include/viper_helo.h) is a generic helicopter: a six-degree-of-freedom body with rotor thrust, ground effect, vortex-ring thrust loss and a power limit. An inner loop flies it, so a 5 Hz decision maker only asks for forward and sideways speed, climb rate and heading. With it come:
+| Sites | Reward per episode | Convoy destroyed | Episodes with a blue jet lost | Sites lost | Radar on |
+|---|---|---|---|---|---|
+| Every radar off | −2.96 | 99% | 0% | 0% | 0% |
+| Built-in logic | −1.49 | 40% | 46% | 40% | 54% |
+| Pop-up ambush, 16 km | −1.12 | 37% | 56% | 36% | 30% |
+| Neural operator | +0.91 to +1.00 | 4 to 7% | 90 to 92% | under 1% | 38 to 55% |
 
-- a nap-of-the-earth helper that holds a height above ground and trees along the track;
-- tree canopy over the Isle of Man, from the terrain file's surface classes;
-- the radar return of the airframe and of the rotor's blade flash, which shows a hovering helicopter that the airframe return loses in ground clutter;
-- an 11×11 patch around it: ground height, canopy, and how many given radars would see it in each cell.
+Paired against the ambush rule they gain 2.0 to 2.1 reward per episode. Losing almost no sites suggests they exploit habits of the scripted attacker, and the margin does not carry over to the neural attackers. One seed each of v3 and brain v2, neither trained on a defended convoy:
 
-It is not yet part of the environment, so nothing flies it in training or in the game, and it runs on the CPU only. The numbers are this simulator's assumptions ([docs/PHYSICS_SOURCES.md](docs/PHYSICS_SOURCES.md)). `tools\dev_test.ps1 test_helo` builds and checks it.
+| Attacker | Sites | Reward per episode | Convoy destroyed |
+|---|---|---|---|
+| v3 | Every radar off | −1.10 | 13% |
+| v3 | Built-in logic | −1.90 | 32% |
+| v3 | Neural operator | −1.04 to −1.37 | 18 to 25% |
+| Brain v2 | Every radar off | −0.76 | 8% |
+| Brain v2 | Built-in logic | −2.49 | 42% |
+| Brain v2 | Neural operator | −1.13 to −1.66 | 21 to 31% |
+
+The neural operators beat the built-in sites against both, but switching every radar off still does as well or better: these attackers destroy less of a convoy when nothing transmits. Two-sided training would need an attacker that learns on the defended convoy first, and there is no trainer for both sides together.
+
+### Helicopter mission (optional, no pilot trained yet)
+
+[`core/include/viper_helo.h`](core/include/viper_helo.h) is a generic helicopter: a six-degree-of-freedom body with rotor thrust, ground effect, vortex-ring thrust loss and a power limit, flown through an inner loop. [`core/include/viper_helo_env.h`](core/include/viper_helo_env.h) puts it in a mission of its own, on the CPU and the GPU, separate from the jet environment: fly in from 9 to 12 km over the Isle of Man and destroy a convoy of four vehicles.
+
+- **Weapon:** four generic anti-armour missiles with semi-active laser homing, 0.5 to 8 km. The helicopter has to keep sight of the target while the missile closes the last 2 km.
+- **Defence:** up to three passive optical and infrared teams that also hear a close helicopter, and from level 2 a radar that cues them with the return of the airframe or of the rotor's blade flash. Terrain and trees block sight.
+- **Pilot's view:** its own state, the contacts, and an 11×11 patch of ground height, canopy and exposure around it. Five times a second it picks a target, speeds, a height mode, a turn and whether to fire.
+- **Network:** two small strided convolutions read the patch into the jets' entity brain with a layer-normalised GRU, 342,214 weights ([`train/models/helo_policy.py`](train/models/helo_policy.py)). It exports as a VNN5 `.bin` that `libviper` runs (`viper_helo_think`).
+- **Training:** [`train/train_helo.py`](train/train_helo.py) imitates the scripted pop-up attack first (optional), then runs PPO. A 67 s smoke run checks the path; **no pilot has been trained.**
+- **Checks:** `tests/test_helo.c` and `tests/test_helo_env.c`, `tests/test_helo_nn.py` (PyTorch against C99), `tests/test_helo_equivalence.py` (CPU against GPU) and `tests/test_helo_train.py` (train, resume, export, evaluate).
+
+**Scripted baselines** on 128 episodes per level, same seeds (`python train\eval_helo.py --episodes 128 --seed 910003`):
+
+| Level | Script | Reward per episode | Vehicles destroyed (of 4) | Whole convoy | Shot down | Crashed |
+|---|---|---|---|---|---|---|
+| 2 | Do nothing | −2.99 | 0.00 | 0% | 0% | 0% |
+| 2 | Fly in high | −0.62 | 1.62 | 22% | 16% | 1% |
+| 2 | Nap-of-the-earth pop-up | +0.77 | 2.47 | 31% | 1% | 3% |
+| 3 | Do nothing | −2.99 | 0.00 | 0% | 0% | 0% |
+| 3 | Fly in high | −0.76 | 1.66 | 21% | 25% | 0% |
+| 3 | Nap-of-the-earth pop-up | +0.85 | 2.50 | 34% | 2% | 0% |
+
+The pop-up script's pop-up height and waiting time were tuned once, on a different set of level 2 seeds. On these seeds it beats flying in high by +1.39 ± 0.39 (level 2) and +1.61 ± 0.41 (level 3) reward per episode, paired. Air defence and missile numbers are game-balance assumptions ([docs/PHYSICS_SOURCES.md](docs/PHYSICS_SOURCES.md), section 7).
 
 ## Showcase
 
@@ -374,7 +435,7 @@ C tests:
 .\build.bat
 ```
 
-This writes the test programs to `build\`. CI runs on pushes to `master` and on pull requests: it runs the C tests (the slow flight controller gates in their own job), builds both executables, and checks the C99 pilot and the ground-defence runtime against PyTorch.
+This writes the test programs to `build\`. CI runs on pushes to `master` and on pull requests: it runs the C tests (the slow flight controller gates in their own job), builds both executables, and checks the C99 pilot, ground-defence and helicopter runtimes against PyTorch.
 
 While working on a feature, `tools\dev_test.ps1 test_sam` rebuilds only the changed core files and runs that one test, in a few seconds. The GPU simulator (`bindings\cuda\build_env.ps1`) takes about 100 s on the development laptop, most of it NVIDIA's assembler; `-Dev` assembles at a lower optimisation level and takes about 90 s.
 
@@ -406,6 +467,7 @@ scripts/arc/submit.sh l40s build_test    # build everything and run the checks
 scripts/arc/submit.sh l40s dlz           # a new launch-zone table
 scripts/arc/submit.sh l40s train         # one array task per seed, 0 to 4
 scripts/arc/submit.sh a30 sam_ew         # the ground-defence operator, seeds 0 to 2, then its evaluation
+scripts/arc/submit.sh a30 helo           # the helicopter pilot, seeds 0 to 2, then its evaluation
 ```
 
 Each job snapshots the tracked files at submission, builds them on the node's local disk, and writes logs and checkpoints under `/scratch/$USER/viper/runs/`. Scratch is purged after 90 days, so copy out what you keep. The modules loaded are `Miniforge3` and `CUDA`; set `VIPER_MODULES` if `module spider cuda` shows another name.

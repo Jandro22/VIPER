@@ -19,6 +19,7 @@ typedef struct {
     const int* bins;
     const int* mask_at;             /* per head: offset into the mask, -1 = every choice legal */
     const int* mask_per_target;     /* per head: mask stride per chosen target, 0 = the same for every target */
+    int patch;                      /* features of the patch encoder appended to the ownship inputs (0: no patch) */
 } Iface;
 
 static const int BINS[VIPER_ACT_BRANCHES] = { VIPER_N_TGT, VIPER_N_WPN, VIPER_N_REF, VIPER_N_DAZ, VIPER_N_DEL, VIPER_N_GFRAC, VIPER_N_SPEED,
@@ -26,18 +27,28 @@ static const int BINS[VIPER_ACT_BRANCHES] = { VIPER_N_TGT, VIPER_N_WPN, VIPER_N_
 static const int MASK_AT[VIPER_ACT_BRANCHES] = { VM_TGT, VM_WPN, VM_REF, -1, -1, -1, VM_SPEED, -1, VM_CM, -1, -1 };
 static const int MASK_PT[VIPER_ACT_BRANCHES] = { 0, VIPER_N_WPN, VIPER_N_REF, 0, 0, 0, 0, 0, 0, 0, 0 };
 static const Iface PILOT = { V2_OWN_DIM, V2_ENT_DIM, VIPER_N_SLOTS, V2_OBS_DIM, VIPER_MASK_DIM, VIPER_ACT_BRANCHES, VIPER_N_LOGITS,
-                             E_VALID, E_TYPE, BINS, MASK_AT, MASK_PT };
+                             E_VALID, E_TYPE, BINS, MASK_AT, MASK_PT, 0 };
 
 /* the ground-defence operator (viper_sam.h): a slot's valid flag is value 0, its type one-hot starts at value 1 */
 static const int SAM_BINS[VIPER_SAM_BRANCHES] = { VIPER_SAM_N_TGT, VIPER_SAM_N_RADAR, VIPER_SAM_N_LAUNCH, VIPER_SAM_N_SHUT };
 static const int SAM_MASK_AT[VIPER_SAM_BRANCHES] = { VIPER_SAM_VM_TGT, VIPER_SAM_VM_RADAR, VIPER_SAM_VM_LAUNCH, VIPER_SAM_VM_SHUT };
 static const int SAM_MASK_PT[VIPER_SAM_BRANCHES] = { 0, 0, VIPER_SAM_N_LAUNCH, 0 };
 static const Iface SITE = { VIPER_SAM_OWN_DIM, VIPER_SAM_ENT_DIM, VIPER_SAM_SLOTS, VIPER_SAM_OBS_DIM, VIPER_SAM_MASK_DIM, VIPER_SAM_BRANCHES,
-                            VIPER_SAM_N_LOGITS, 0, 1, SAM_BINS, SAM_MASK_AT, SAM_MASK_PT };
-/* the working arrays below are sized for the pilot's interface; the site interface has the same slots and fewer logits */
-typedef char viper_sam_slots_match[VIPER_SAM_SLOTS == VIPER_N_SLOTS && VIPER_SAM_N_TGT == VIPER_N_TGT && VIPER_SAM_N_LOGITS <= VIPER_N_LOGITS ? 1 : -1];
+                            VIPER_SAM_N_LOGITS, 0, 1, SAM_BINS, SAM_MASK_AT, SAM_MASK_PT, 0 };
 
-static const Iface* iface_of(ViperNNShape s) { return s.sam ? &SITE : &PILOT; }
+/* the helicopter (viper_helo_env.h): as the operators, plus the egocentric patch after the entity slots */
+static const int HELO_BINS[VIPER_HELO_BRANCHES] = { VIPER_HELO_N_TGT, VIPER_HELO_N_FWD, VIPER_HELO_N_LAT, VIPER_HELO_N_ALT,
+                                                    VIPER_HELO_N_TURN, VIPER_HELO_N_FIRE };
+static const int HELO_MASK_AT[VIPER_HELO_BRANCHES] = { VIPER_HELO_VM_TGT, -1, -1, -1, -1, VIPER_HELO_VM_FIRE };
+static const int HELO_MASK_PT[VIPER_HELO_BRANCHES] = { 0, 0, 0, 0, 0, VIPER_HELO_N_FIRE };
+static const Iface ROTOR = { VIPER_HELO_OWN_DIM, VIPER_HELO_ENT_DIM, VIPER_HELO_SLOTS, VIPER_HELO_OBS_DIM, VIPER_HELO_MASK_DIM,
+                             VIPER_HELO_BRANCHES, VIPER_HELO_N_LOGITS, 0, 1, HELO_BINS, HELO_MASK_AT, HELO_MASK_PT, VIPER_HELO_PATCH_FEAT };
+/* the working arrays below are sized for the pilot's interface; the others have the same slots and fewer logits and inputs */
+typedef char viper_sam_slots_match[VIPER_SAM_SLOTS == VIPER_N_SLOTS && VIPER_SAM_N_TGT == VIPER_N_TGT && VIPER_SAM_N_LOGITS <= VIPER_N_LOGITS ? 1 : -1];
+typedef char viper_helo_slots_match[VIPER_HELO_SLOTS == VIPER_N_SLOTS && VIPER_HELO_N_TGT == VIPER_N_TGT && VIPER_HELO_N_LOGITS <= VIPER_N_LOGITS &&
+                                    VIPER_HELO_OWN_DIM + VIPER_HELO_PATCH_FEAT <= V2_OWN_DIM ? 1 : -1];
+
+static const Iface* iface_of(ViperNNShape s) { return s.helo ? &ROTOR : (s.sam ? &SITE : &PILOT); }
 static int head_bins(const Iface* f) { return f->n_logits - f->bins[0]; }                  /* logits of the heads after the target */
 static int head_prefix(const Iface* f) { return head_bins(f) - f->bins[f->branches - 1]; } /* one-hot of earlier choices */
 
@@ -47,6 +58,7 @@ struct ViperNN {
     float* mem; long n;
     float *tw, *tb, *l1w, *l1b, *l2w, *l2b, *temb, *sqw, *skw, *svw, *sow, *sob, *o1w, *o1b, *o2w, *o2b, *qw, *qb, *kw, *vw, *ow, *ob,
           *gih, *ghh, *gbih, *gbhh, *pw, *nullw, *nulle, *hw, *hb;
+    float *c1w, *c1b, *c2w, *c2b, *pfw, *pfb;        /* patch encoder: two convolutions and a linear layer */
     /* residual pre-norm MLP blocks on the GRU output (VNN4): z += W2 silu(W1 LayerNorm(z)), inner width 2H */
     float *lng[VNN_MAX_BLOCKS], *lnb[VNN_MAX_BLOCKS], *b1w[VNN_MAX_BLOCKS], *b1b[VNN_MAX_BLOCKS], *b2w[VNN_MAX_BLOCKS], *b2b[VNN_MAX_BLOCKS];
     float *fw, *fb, *gg, *gb;       /* mission conditioning [2H x MODE_N], [2H]; GRU normalisation gains and shifts [6H] */
@@ -60,7 +72,12 @@ static long layout(ViperNN* nn, float* base) {
     TAKE(tw, VNN_TYPES * di * E); TAKE(tb, VNN_TYPES * di);
     TAKE(l1w, d * di); TAKE(l1b, d); TAKE(l2w, d * d); TAKE(l2b, d); TAKE(temb, VNN_TYPES * d);
     if (nn->s.self_attn) { TAKE(sqw, d * d); TAKE(skw, d * d); TAKE(svw, d * d); TAKE(sow, d * d); TAKE(sob, d); }
-    TAKE(o1w, o * (O + (long)nn->s.ext)); TAKE(o1b, o); TAKE(o2w, o * o); TAKE(o2b, o);
+    if (F->patch) {
+        TAKE(c1w, (long)VIPER_HELO_CONV1 * VIPER_HELO_CHANNELS * 9); TAKE(c1b, VIPER_HELO_CONV1);
+        TAKE(c2w, (long)VIPER_HELO_CONV2 * VIPER_HELO_CONV1 * 9); TAKE(c2b, VIPER_HELO_CONV2);
+        TAKE(pfw, (long)F->patch * VIPER_HELO_CONV2 * 9); TAKE(pfb, F->patch);
+    }
+    TAKE(o1w, o * (O + (long)nn->s.ext + F->patch)); TAKE(o1b, o); TAKE(o2w, o * o); TAKE(o2b, o);
     TAKE(qw, d * (o + H)); TAKE(qb, d); TAKE(kw, d * d); TAKE(vw, d * d); TAKE(ow, d * d); TAKE(ob, d);
     TAKE(gih, 3 * H * (o + d)); TAKE(ghh, 3 * H * H); TAKE(gbih, 3 * H); TAKE(gbhh, 3 * H);
     TAKE(pw, d * H); TAKE(nullw, H); TAKE(nulle, d);
@@ -76,7 +93,8 @@ static long layout(ViperNN* nn, float* base) {
 
 static int shape_ok(ViperNNShape s) {
     return s.d_in > 0 && s.d_in <= VNN_MAX_D && s.d >= 4 && s.d <= VNN_MAX_D && s.d % 4 == 0 && s.o > 0 && s.o <= VNN_MAX_O && s.h > 0 && s.h <= VNN_MAX_H
-           && s.blocks <= VNN_MAX_BLOCKS && (s.ext == 0 || (s.ext == V2_EXT_DIM && !s.sam)) && (!s.film || s.ext);
+           && s.blocks <= VNN_MAX_BLOCKS && (s.ext == 0 || (s.ext == V2_EXT_DIM && !s.sam && !s.helo)) && (!s.film || s.ext)
+           && !(s.sam && s.helo);
 }
 
 static ViperNN* alloc_nn(ViperNNShape s) {
@@ -128,8 +146,9 @@ static ViperNN* parse_brain(const unsigned char* p, size_t size, const char* wha
     if (!version || size < 4 + 4u * (size_t)words) { fprintf(stderr, "viper_nn: %s is not a VNN3/VNN4/VNN5 brain\n", what); return 0; }
     memcpy(hdr, p + 4, 4u * (size_t)words);
     if (hdr[0] != (uint32_t)version) { fprintf(stderr, "viper_nn: %s has an unknown version %u\n", what, hdr[0]); return 0; }
-    /* the schema hash chooses the interface; ground-defence brains are VNN5 only */
-    const Iface* F = version == VNN_VERSION5 && hdr[1] == viper_sam_schema_hash() ? &SITE : &PILOT;
+    /* the schema hash chooses the interface; ground-defence and helicopter brains are VNN5 only */
+    const Iface* F = version != VNN_VERSION5 ? &PILOT : (hdr[1] == viper_sam_schema_hash() ? &SITE :
+                     (hdr[1] == viper_helo_schema_hash() ? &ROTOR : &PILOT));
     if ((F == &PILOT && hdr[1] != viper_schema_hash()) || hdr[7] != (uint32_t)F->own || hdr[8] != (uint32_t)F->ent) {
         fprintf(stderr, "viper_nn: SCHEMA MISMATCH in %s (file %08x own %u ent %u, library %08x own %d ent %d)\n", what, hdr[1], hdr[7], hdr[8], viper_schema_hash(), V2_OWN_DIM, V2_ENT_DIM);
         return 0;
@@ -142,8 +161,8 @@ static ViperNN* parse_brain(const unsigned char* p, size_t size, const char* wha
     }
     ViperNNShape s; s.d_in = hdr[2]; s.d = hdr[3]; s.o = hdr[4]; s.h = hdr[5]; s.self_attn = hdr[6] & 1u; s.blocks = v4 ? hdr[9] : 0;
     s.ext = version == VNN_VERSION5 ? hdr[12] : 0;
-    s.film = (hdr[6] & VNN_FLAG_FILM) != 0; s.ln_gru = (hdr[6] & VNN_FLAG_LNGRU) != 0; s.sam = F == &SITE;
-    if ((hdr[6] & ~31u) || ((s.film || s.ln_gru) && version != VNN_VERSION5) || (s.sam && (hdr[6] & 14u))) {
+    s.film = (hdr[6] & VNN_FLAG_FILM) != 0; s.ln_gru = (hdr[6] & VNN_FLAG_LNGRU) != 0; s.sam = F == &SITE; s.helo = F == &ROTOR;
+    if ((hdr[6] & ~31u) || ((s.film || s.ln_gru) && version != VNN_VERSION5) || (F != &PILOT && (hdr[6] & 14u))) {
         fprintf(stderr, "viper_nn: %s sets flags %u this version does not define\n", what, hdr[6]); return 0;
     }
     uint32_t half = v4 ? hdr[10] : 0;
@@ -186,13 +205,16 @@ ViperNN* viper_nn_random(ViperNNShape s, uint32_t seed) {
 void viper_nn_free(ViperNN* nn) { if (nn) { free(nn->mem); free(nn); } }
 int viper_nn_hidden(const ViperNN* nn) { return (int)nn->s.h; }
 int viper_nn_is_sam(const ViperNN* nn) { return nn->s.sam != 0; }
+int viper_nn_is_helo(const ViperNN* nn) { return nn->s.helo != 0; }
 long viper_nn_params(const ViperNN* nn) { return nn->n; }
 long viper_nn_macs(const ViperNN* nn) {
     const Iface* F = iface_of(nn->s);
     const long di = nn->s.d_in, d = nn->s.d, o = nn->s.o, H = nn->s.h, N = F->slots;
     long m = N * (di * F->ent + d * di + d * d);
     if (nn->s.self_attn) m += N * 4 * d * d + 2 * N * N * d;
-    m += o * (F->own + (long)nn->s.ext) + o * o + d * (o + H) + 2 * N * d * d + d * d + N * d;
+    m += o * (F->own + (long)nn->s.ext + F->patch) + o * o + d * (o + H) + 2 * N * d * d + d * d + N * d;
+    if (F->patch)
+        m += 36L * 9 * VIPER_HELO_CHANNELS * VIPER_HELO_CONV1 + 9L * 9 * VIPER_HELO_CONV1 * VIPER_HELO_CONV2 + (long)F->patch * 9 * VIPER_HELO_CONV2;
     m += 3 * H * (o + d + H) + d * H + N * d + H + head_bins(F) * (H + d) + (long)head_bins(F) * head_prefix(F) / 2;
     m += (long)nn->s.blocks * 4 * H * H;
     if (nn->s.film) m += 2 * H * MODE_N + H;
@@ -240,17 +262,48 @@ static void softmax_masked(float* s, const int* valid, int n) {
     if (z > 0.0f) for (int i = 0; i < n; i++) s[i] /= z;
 }
 
+/* a 3 x 3 convolution of stride 2 and padding 1 with SiLU, channels first (as torch's Conv2d): [ci, n, n] -> [co, m, m] */
+static void conv3x3s2(const float* W, const float* b, const float* x, float* y, int ci, int n, int co) {
+    const int m = (n - 1) / 2 + 1;
+    for (int c = 0; c < co; c++)
+        for (int i = 0; i < m; i++)
+            for (int j = 0; j < m; j++) {
+                float v = b[c];
+                for (int k = 0; k < ci; k++) {
+                    const float* w = W + (size_t)(c * ci + k) * 9;
+                    for (int p = 0; p < 3; p++) {
+                        const int r = 2 * i - 1 + p;
+                        if (r < 0 || r >= n) continue;
+                        for (int q = 0; q < 3; q++) {
+                            const int s = 2 * j - 1 + q;
+                            if (s >= 0 && s < n) v += w[p * 3 + q] * x[(k * n + r) * n + s];
+                        }
+                    }
+                }
+                y[(c * m + i) * m + j] = v;
+            }
+    silu(y, co * m * m);
+}
+
 static void step_core(const ViperNN* nn, const float* obs, const unsigned char* mask,
                       float* h, float* logits_out, int32_t* act_out, ViperNetTrace* trace, ViperNNLayers* layers) {
     const int di = (int)nn->s.d_in, d = (int)nn->s.d, o = (int)nn->s.o, H = (int)nn->s.h, ext = (int)nn->s.ext;
     const Iface* F = iface_of(nn->s);
-    if (nn->s.sam) trace = NULL;                     /* the trace record is the pilot's */
+    if (F != &PILOT) trace = NULL;                   /* the trace record is the pilot's */
     /* the ownship inputs: the ownship block, followed by the extension block when the brain reads it */
     const float* own = obs;
     float own_ext[V2_OWN_DIM + V2_EXT_DIM];
     if (ext) {
         memcpy(own_ext, obs, sizeof(float) * V2_OWN_DIM);
         memcpy(own_ext + V2_OWN_DIM, obs + V2_OBS_DIM, sizeof(float) * (size_t)ext);
+        own = own_ext;
+    }
+    if (F->patch) {                                  /* the patch after the entity slots joins the ownship inputs */
+        float c1[VIPER_HELO_CONV1 * 36], c2[VIPER_HELO_CONV2 * 9];
+        conv3x3s2(nn->c1w, nn->c1b, obs + F->own + F->slots * F->ent, c1, VIPER_HELO_CHANNELS, VIPER_HELO_PATCH, VIPER_HELO_CONV1);
+        conv3x3s2(nn->c2w, nn->c2b, c1, c2, VIPER_HELO_CONV1, 6, VIPER_HELO_CONV2);
+        memcpy(own_ext, obs, sizeof(float) * (size_t)F->own);
+        matvec(nn->pfw, nn->pfb, c2, own_ext + F->own, F->patch, VIPER_HELO_CONV2 * 9); silu(own_ext + F->own, F->patch);
         own = own_ext;
     }
     float E[VIPER_N_SLOTS][VNN_MAX_D];
@@ -285,7 +338,7 @@ static void step_core(const ViperNN* nn, const float* obs, const unsigned char* 
         for (int s = 0; s < VIPER_N_SLOTS; s++) if (valid[s]) for (int k = 0; k < d; k++) E[s][k] += out[s][k];
     }
     float o1[VNN_MAX_O], ov[VNN_MAX_O + VNN_MAX_H], x[VNN_MAX_O + VNN_MAX_D];
-    matvec(nn->o1w, nn->o1b, own, o1, o, F->own + ext); silu(o1, o);
+    matvec(nn->o1w, nn->o1b, own, o1, o, F->own + ext + F->patch); silu(o1, o);
     matvec(nn->o2w, nn->o2b, o1, ov, o, o); silu(ov, o);
     memcpy(ov + o, h, sizeof(float) * (size_t)H);
     float q[VNN_MAX_D], ctx[VNN_MAX_D], c[VNN_MAX_D];
@@ -397,7 +450,7 @@ static void step_core(const ViperNN* nn, const float* obs, const unsigned char* 
             if (trace) traced_legal[k] = legal;
             if (legal && v > best) { best = v; pick = k; }
         }
-        if (!nn->s.sam && ((bch == A_RADAR && !(nn->flags & 2u)) || (bch == A_COMMIT && !(nn->flags & 4u)))) pick = 0;
+        if (F == &PILOT && ((bch == A_RADAR && !(nn->flags & 2u)) || (bch == A_COMMIT && !(nn->flags & 4u)))) pick = 0;
         if (trace) {
             float* probability = trace->probability + VIPER_N_TGT + off;
             memcpy(probability, logits + VIPER_N_TGT + off, (size_t)n * sizeof(float));
@@ -431,7 +484,7 @@ static uint16_t trace_weight(float magnitude) {
 }
 
 void viper_nn_trace_weights(const ViperNN* nn, ViperNetWeights* w) {
-    if (nn->s.sam) { memset(w, 0, sizeof(*w)); return; }
+    if (iface_of(nn->s) != &PILOT) { memset(w, 0, sizeof(*w)); return; }
     int o = (int)nn->s.o, d = (int)nn->s.d, h = (int)nn->s.h;
     w->encoder_count = o;
     w->hidden_count = h;

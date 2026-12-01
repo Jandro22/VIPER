@@ -198,20 +198,20 @@ static void test_radar(void) {
     ViperHelo h; viper_helo_reset(&h, &P, &e.world, v3(0, 0, -(g + 30.0f)), 0.0f, 0.0f);
     const Vec3 look_down = v3(25000.0f, 0, -(g + 4000.0f));
     ViperHeloLook l;
-    viper_helo_radar_look(&e, 1, look_down, VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.05f, &l);
+    viper_helo_radar_look(&e.world, &e.rf, look_down, VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.05f, &l);
     CHECK(!l.body && l.rotor && l.flash_share >= 1.0f, "hovering over ground: airframe lost in the clutter (%.0f dB), blade flash seen (%.0f dB)",
           l.body_db, l.rotor_db);
     h.rb.vel = v3(60.0f, 0, 0);
-    viper_helo_radar_look(&e, 1, look_down, VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.05f, &l);
+    viper_helo_radar_look(&e.world, &e.rf, look_down, VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.05f, &l);
     CHECK(l.body, "flying at the radar at 60 m/s the airframe shows (%.0f dB)", l.body_db);
     h.rb.vel = v3(0, 0, 0);
-    viper_helo_radar_look(&e, 1, v3(300.0f, 0, -(g + 6000.0f)), VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.05f, &l);
+    viper_helo_radar_look(&e.world, &e.rf, v3(300.0f, 0, -(g + 6000.0f)), VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.05f, &l);
     CHECK(l.rotor_db < 40.0f * log10f(VIPER_RF_R0_JET / 5972.0f) + 10.0f * log10f(P.rcs_flash) - 15.0f,
           "seen along the rotor axis the flash falls into the clutter too (%.0f dB)", l.rotor_db);
-    viper_helo_radar_look(&e, 1, look_down, VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.005f, &l);
+    viper_helo_radar_look(&e.world, &e.rf, look_down, VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.005f, &l);
     CHECK(!l.rotor && fabsf(l.flash_share - 0.106f) < 0.01f, "a 5 ms dwell holds a flash %.0f%% of the time: not counted as a detection",
           100.0f * l.flash_share);
-    viper_helo_radar_look(&e, 1, v3(80000.0f, 0, -(g + 4000.0f)), VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.05f, &l);
+    viper_helo_radar_look(&e.world, &e.rf, v3(80000.0f, 0, -(g + 4000.0f)), VIPER_RF_R0_JET, VIPER_RF_LAMBDA_X, &h, &P, 0.05f, &l);
     CHECK(!l.rotor && !l.body && l.rotor_db < 0.0f, "out of range: neither");
     CHECK(fabsf(viper_rf_rotor_flash_share(0.02f, 5, 220.0f, 6.6f) - fminf(1.0f, 0.02f * 220.0f / (6.2831853f * 6.6f) * 10.0f)) < 1e-5f,
           "an odd number of blades flashes twice as often");

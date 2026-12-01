@@ -166,7 +166,7 @@ a clear line of sight (and, with the cloud deck, no cloud in the way), with the 
 guide a missile. The 20 km used by the ground-defence operator is an assumption of this simulator, with perfect position
 inside it and nothing outside; there is no night, haze or contrast model.
 
-## 6. Helicopter (standalone, `viper_helo.h`)
+## 6. Helicopter (`viper_helo.h`)
 
 The methods are textbook rotorcraft aerodynamics (for example Leishman, *Principles of Helicopter Aerodynamics*): momentum
 and blade-element thrust, tip-path-plane tilt, ground effect after Cheeseman and Bennett. Every number is this simulator's
@@ -186,8 +186,47 @@ own assumption for a generic light helicopter, not data of any real type.
 | Canopy | 15 m over forest cells and 8 m over built-up cells of the terrain file's surface map; entering it is a crash and it blocks sight |
 | Blade flash | one flash per blade per turn (two with an odd blade count); cross-section 0.8 m^2; Doppler spread = tip speed x sine of the angle from the rotor axis, in clutter only inside the notch; counted when the dwell always holds a flash |
 
-Not modelled: autorotation, rotor speed changes, blade flapping modes and aerodynamic interference between rotors, gusts,
-brownout, wire or building strikes, infrared signature, and any weapon or sensor of its own.
+Not modelled in the airframe: autorotation, rotor speed changes, blade flapping modes and aerodynamic interference between
+rotors, gusts, brownout, wire or building strikes, and infrared signature.
+
+## 7. Helicopter mission (`viper_helo_env.h`)
+
+One generic helicopter attacks a stationary convoy of four armoured vehicles, 40 m apart, defended by short-range
+air-defence teams. **Every number in this section is a game-balance assumption of this simulator.** The anti-armour missile
+is a generic semi-active-laser weapon: its ranges and speed are round figures of the order open sources give for that
+class, were not checked against any source, and describe no real weapon. The air defence is not modelled on any real system.
+
+**Mission.** Start 9 to 12 km from the convoy, 40 m above the trees at 20 m/s, with the convoy's briefed position known.
+300 s limit, one decision every 0.2 s. Level 0 has no air defence, level 1 one team, level 2 one or two teams and a cueing
+radar, level 3 one to three teams and the radar. Teams stand 700 to 2,500 m from the convoy and the radar 200 to 900 m, on
+open ground.
+
+| Anti-armour missile | Rule and assumed numbers |
+|---|---|
+| Load and launch | 4 carried, at most 2 in flight, 3 s between launches; 500 to 8,000 m, target within 45 degrees of the nose |
+| Path | with line of sight at launch inside 7,100 m a flat path (up to 60 m above the target line), otherwise lofted (up to 320 m); the aim point comes down inside 1,200 m |
+| Flight | 150 m/s^2 for 2.5 s, then losing 8 m/s each second; at most 430 m/s (about Mach 1.26 at sea level); turns at up to 15 g; 38 s life |
+| Laser | needed inside the last 2,000 m: line of sight from the helicopter, target within 100 degrees of the nose and 9 km; more than 1.5 s without it in total and the missile is lost |
+| Effect | passing within 5 m destroys the target with probability 0.85 |
+
+| Air defence | Rule and assumed numbers |
+|---|---|
+| Optical / infrared team | passive: sees the body or the rotor hub along a clear line of sight (terrain and canopy) to 5,000 m, 6,000 m when cued |
+| Acoustic cue | no line of sight needed, radius 2,500 m at 1 MW of rotor power, from half that to 1.1 times it with the power drawn; lasts 10 s |
+| Engagement | 400 to 5,000 m after 4.5 s of sight, 2 s when cued (the track decays twice as fast as it builds); 3 missiles, 8 s between launches |
+| Heat-seeking missile | 300 m/s^2 for 1.5 s, then losing 30 m/s each second; at most 600 m/s; 20 g; 12 s life; lost for good after 1 s without sight; passing within 8 m it kills with probability 0.75 |
+| Cueing radar | X band, 14 km against 1 m^2, one look a second with a 0.05 s dwell, through the models of section 2 and the blade flash above; a detection cues every team for 4 s |
+| Warnings | the crew gets a radar warning (bearing only until the radar is seen) inside 28 km with a clear line to the rotor hub, and a missile-approach warning for every live heat seeker |
+
+**What the crew knows.** The convoy's vehicles always; a team or the radar once seen from within 6 km (a team also when it
+launches in sight). The observation carries an 11 by 11 patch (150 m cells, turned with the nose) of ground height, canopy
+and, per cell, how many of the known emitters would see a helicopter there; it is refreshed once a second.
+
+**Reward.** +1 per vehicle, +2 more for all four, +0.3 per team or radar, -3 shot down or crashed, -0.05 per missile fired,
+-0.002 per decision, and 0.3 per 3 km closed on the convoy from farther than 6 km (lost again on leaving).
+
+Not modelled: moving or firing vehicles, guns, infrared countermeasures, laser warning, communication delays between teams
+and radar, night and weather in the helicopter's sensors, and damage short of destruction.
 
 ## Not modelled
 
