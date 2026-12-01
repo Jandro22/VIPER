@@ -386,6 +386,34 @@ sam_defended_sites: 3
 sam_attacker_harms: 2
 sam_asset_weight: 3.0
 
+# ===================================================================================================================
+# AMENDMENT 11 - 2026-12-01.  Registers the arm "brain2" (the new arm amendment 7 asks for).  Requested by the project
+# owner.  No gate, reference, threshold or evaluation setting changed.
+#
+# This registration is weaker than amendment 6's: it is made AFTER the five training runs finished and AFTER the arm had
+# been compared with v3 on development seeds (seed base 5000011: not worse on any mission, higher in air-to-air).  It has
+# NOT been evaluated on the registered seeds.  Those seeds have already scored other arms (unified, v3); the recipe below
+# was fixed and submitted (2026-11-30, commit 671a4eb) before any v3 figure on them existed.
+#
+# Arm: train/configs/v3_final.yaml with --ext 1 --film 1 --ln-gru 1 --value-bins 101 (the critic is training only), five
+# seeds of 1e9 decisions, the checkpoint selected per seed on selection seeds as for v3.  Brain budget, measured with
+# tests/bench_step.c on random weights of this shape (507,072 exported), single thread pinned to a performance core of the
+# development laptop, two runs: p50 0.058 and 0.057 ms, p99 0.077 and 0.081 ms, inside brain_budget_p99_ms 0.125 (in the
+# first of the two runs the v3 shape, measured earlier in the same process, read p99 0.131 ms once and 0.078 ms in the second).
+#
+# Evaluation: train/eval_matrix.py, protocol_eval_seed_base, 500 episodes per cell, non-regression against the stored
+# rung1a arm, once.  The brain2_* conditions are the v3_* conditions verbatim.  The result stands as reported; nothing is
+# retrained or reselected against it.  Which pilot the game ships is the owner's decision, not a gate; an arm that fails a
+# condition does not ship.
+brain2_seeds: 5
+brain2_decisions_per_seed: 1000000000
+brain2_primary: S(sead_dr1.sam_kill_frac) >= thr_1b_sead
+brain2_and_cas: S(cas_dr1.win) >= thr_1b_cas
+brain2_and_bvr: S(bvr_dr0.exchange_ratio) >= thr_1b_bvr
+brain2_and_waste: sead_dr1.waste_rate == 0 and sead_dr1.dup_harm_per_ep == 0
+brain2_nonregression: traffic_dr1.win >= rung1a-0.02 and bvr_dr1.win >= rung1a-0.02 and wvr_dr1.win >= rung1a-0.02
+brain2_report: mixed_dr1.objective_completion
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000

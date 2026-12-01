@@ -44,15 +44,18 @@ int main(int argc, char** argv) {
         memcpy(sixteen + V2_OWN_DIM + k * V2_ENT_DIM, sixteen + V2_OWN_DIM, sizeof(float) * V2_ENT_DIM);   /* worst case: all 16 slots valid */
     printf("[gate i: brain micro-benchmark, single thread; worst case 16 valid entities (this scene has %d)]  budget p99 <= %.3f ms\n", nent, BUDGET_P99_MS);
     float* lat = (float*)malloc(sizeof(float) * (size_t)calls);
-    static const ViperNNShape SHAPES[14] = { { 24, 64, 128, 128, 0, 0 }, { 24, 64, 128, 128, 1, 0 }, { 12, 32, 64, 64, 0, 0 }, { 48, 128, 256, 256, 0, 0 },
+    static const ViperNNShape SHAPES[15] = { { 24, 64, 128, 128, 0, 0 }, { 24, 64, 128, 128, 1, 0 }, { 12, 32, 64, 64, 0, 0 }, { 48, 128, 256, 256, 0, 0 },
                                             { 24, 64, 128, 192, 0, 1 }, { 24, 64, 128, 192, 1, 1 }, { 24, 64, 128, 256, 0, 1 }, { 24, 64, 128, 256, 1, 2 },
                                             /* the ablation arms: the v3 shape reading the extension, one option at a time, then all */
                                             { 24, 64, 128, 192, 0, 1, 15 }, { 24, 64, 128, 192, 1, 1, 15 }, { 24, 64, 128, 192, 0, 1, 15, 1, 0 },
-                                            { 24, 64, 128, 192, 0, 1, 15, 0, 1 }, { 24, 64, 128, 192, 1, 1, 15, 1, 1 }, { 24, 64, 128, 128, 0, 0, 15 } };
-    static const char* NM[14] = { "target (width 1)", "target + self-attention", "width 0.5", "width 2",
+                                            { 24, 64, 128, 192, 0, 1, 15, 0, 1 }, { 24, 64, 128, 192, 1, 1, 15, 1, 1 }, { 24, 64, 128, 128, 0, 0, 15 },
+                                            /* the brain v2 arm: the v3 shape reading the extension, with FiLM and the LN-GRU */
+                                            { 24, 64, 128, 192, 0, 1, 15, 1, 1 } };
+    static const char* NM[15] = { "target (width 1)", "target + self-attention", "width 0.5", "width 2",
                                  "H192 + 1 block", "H192 + 1 block + self-att", "H256 + 1 block", "H256 + 2 blocks + self-att",
-                                 "v3 + ext", "v3 + ext + self-att", "v3 + ext + FiLM", "v3 + ext + LN-GRU", "v3 + ext + all three", "target + ext" };
-    for (int v = 0; v < 14; v++) {
+                                 "v3 + ext", "v3 + ext + self-att", "v3 + ext + FiLM", "v3 + ext + LN-GRU", "v3 + ext + all three", "target + ext",
+                                 "brain v2 (ext+FiLM+LN)" };
+    for (int v = 0; v < 15; v++) {
         ViperNN* nn = viper_nn_random(SHAPES[v], 7u);
         float h[VNN_MAX_H]; memset(h, 0, sizeof(h)); int32_t act[VIPER_ACT_BRANCHES];
         int n = v == 0 ? calls : calls / 10; long sink = 0;
