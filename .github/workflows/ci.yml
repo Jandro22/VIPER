@@ -36,7 +36,7 @@ jobs:
           # fly until the table is rebuilt on a CUDA machine (tools/build_dlz.ps1 or scripts/build_dlz.sh).
           $tests = "test_physics_sanity", "test_weapons", "test_mouseaim", "test_acas", "test_campaign", "test_scenarios",
                    "test_live_harness", "test_fcc", "test_l0_golden", "test_express", "test_missions", "test_a2a_smoke", "test_terrain_los",
-                   "test_rf", "test_sam", "test_helo", "test_helo_env", "test_dlz_drift"
+                   "test_rf", "test_sam", "test_helo", "test_helo_env", "test_tactical", "test_dlz_drift"
           $failed = @()
           foreach ($t in $tests) {
             Write-Host "::group::$t"

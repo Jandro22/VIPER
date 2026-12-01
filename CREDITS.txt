@@ -14,7 +14,8 @@ Isle of Man terrain (core/data/isle_of_man.vmap)
   Zanaga et al., 2022, ESA WorldCover 10 m 2021 v200, https://doi.org/10.5281/zenodo.7254221
   Classes were resampled and recoded by tools/build_vmap.py.
 
-  Roads, bridges, runways and aprons: © OpenStreetMap contributors, available under the Open Database License (ODbL) 1.0.
+  Roads, bridges, runways and aprons, and the tactical layers (road graph, waterways, fords, airfields, harbours, places
+  and junctions): © OpenStreetMap contributors, available under the Open Database License (ODbL) 1.0.
   https://www.openstreetmap.org/copyright   https://opendatacommons.org/licenses/odbl/1-0/
   Isle of Man extract from Geofabrik, snapshot 2026-11-29T21:21:19Z, https://download.geofabrik.de/europe/isle-of-man.html
 
@@ -27,9 +28,9 @@ Isle of Man terrain (core/data/isle_of_man.vmap)
   Full list: https://docs.overturemaps.org/attribution/#buildings
   Footprints were simplified to rectangles by tools/vmap_osm.py; features tagged as military were left out.
 
-  The road, runway, apron and building tables in core/data/isle_of_man.vmap are derived from the ODbL databases above and
-  are made available under the ODbL 1.0.  They are not covered by this project's MIT licence.  The same file is embedded
-  in VIPER.exe.
+  The road, runway, apron and building tables and the tactical layers (written by tools/vmap_tactical.py) in
+  core/data/isle_of_man.vmap are derived from the ODbL databases above and are made available under the ODbL 1.0.  They
+  are not covered by this project's MIT licence.  The same file is embedded in VIPER.exe.
 
 Viewer fonts
 Sources: https://github.com/google/fonts/tree/main/ofl/michroma

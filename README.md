@@ -96,7 +96,7 @@ The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wid
 
 The simulator now writes 15 extra inputs after the original 1,627: the mission, and for ground attack the bomb release geometry (fine along-track and cross-track error, time to release, whether the release point is past, and height against the 3,600 m floor). The original inputs, the actions and the shipped pilot are unchanged. A pilot trained with `--ext 1` reads the extra inputs and is exported as VNN5, whose header declares every input and output shape; the runtime refuses a file whose shapes differ from its own. `--init` with `--ext 1` widens an earlier pilot with zero weights, so it starts out choosing exactly the same actions.
 
-An exploratory candidate ("brain v2": these inputs, mission conditioning, a layer-normalised GRU and an HL-Gauss critic together) was trained on five seeds of 10⁹ decisions. On development seeds, not the registered ones, it was above v3 in win rate at DR 1 by 11.8 ± 6.1 points beyond visual range and 11.4 ± 9.8 within (paired over seeds, 95 %), with no mission measurably worse. It has passed no registered gate, its decision time has not been measured against the 0.125 ms budget, and because four things changed at once the gain cannot be attributed to any one of them.
+An exploratory candidate ("brain v2": these inputs, mission conditioning, a layer-normalised GRU and an HL-Gauss critic together) was trained on five seeds of 10⁹ decisions. On development seeds, not the registered ones, it was above v3 in win rate at DR 1 by 11.8 ± 6.1 points beyond visual range and 11.4 ± 9.8 within (paired over seeds, 95 %), with no mission measurably worse. Its shape (507,072 weights) takes 0.077 to 0.081 ms per decision at p99 in two runs, inside the 0.125 ms budget. Amendment 11 registers it as the arm `brain2` for one run on the registered seeds, made after training and after the development comparison; no result is recorded here yet. Because four things changed at once, the gain cannot be attributed to any one of them.
 
 `tests/test_nn_c99.py` checks every format against PyTorch, stage by stage: entity tokens, ownship encoding, attention result, memory, mission conditioning, each residual block and the outputs.
 
@@ -367,7 +367,25 @@ Missile cam, held with Space, following an AIM-9X:
 
 Every fight takes place over the **Isle of Man**. The terrain is real elevation data from the open Copernicus GLO-30 model, resampled to a 40 m grid covering 54 km × 54 km, with Snaefell (617 m) as its highest point and open sea beyond the coast. `--procedural` brings back the generated mountains. The cumulus deck sits at 6,000–7,800 m, above the altitude where fights begin, so the island stays in view. `--cloud-base` and `--cloud-thick` move it (a base of 0 turns it off). To build a `.vmap` for another area from a GLO-30 tile, use `tools/build_vmap.py`. In Python, `env.use_island()` puts the training scenarios on the island, on the CPU simulator and on the GPU (`GpuVecEnv.use_island()`, which copies the terrain into device memory). SAM sites and CAS targets are placed on land.
 
-The viewer also draws the island's land cover, forests, buildings, roads, bridges and runways. These are scenery only: the simulator reads the heights, and trees and buildings neither block sight nor collide. The map file (version 2) adds them from three open datasets: land cover from ESA WorldCover, building footprints from Overture Maps, and roads and runways from OpenStreetMap. Version 1 files still load. To build the extra layers, pass `--worldcover`, `--osm` and `--overture` to `tools/build_vmap.py` (needs `osmium`, `shapely` and `geopandas`). Features tagged as military are left out.
+The viewer also draws the island's land cover, forests, buildings, roads, bridges and runways. For the jets these are scenery: they fly over the heights alone, and trees and buildings neither block their sight nor collide. The helicopter mission also reads the forest and town classes as canopy that blocks sight. The map file adds these layers from three open datasets: land cover from ESA WorldCover, building footprints from Overture Maps, and roads and runways from OpenStreetMap. Version 1 and 2 files still load. To build the extra layers, pass `--worldcover`, `--osm` and `--overture` to `tools/build_vmap.py` (needs `osmium`, `shapely` and `geopandas`). Features tagged as military are left out.
+
+#### Tactical map layers (for ground units, not yet used by any mission)
+
+Version 3 of the file keeps the version 2 contents byte for byte and appends what a ground unit needs, all from OpenStreetMap:
+
+- **Road graph:** 14,763 junctions and way ends, 16,549 edges in three road and four speed classes, and 236 bridges that can be destroyed and repaired.
+- **Water:** rivers, canals and streams as barriers on the 40 m grid, with the cells where a road crosses them (bridge or culvert) and 48 fords.
+- **Places:** the airfields at Ronaldsway, Andreas and Jurby (marked disused) with their runways, harbours including Douglas, Ramsey and Peel, towns, villages and 61 major junctions.
+
+[`core/include/viper_tactical.h`](core/include/viper_tactical.h) answers questions about it on the CPU: cross-country speed for wheeled, tracked and foot movement (surface class, slope, water, fords), whether a straight line can be driven, cover and concealment including inside and beside buildings, whether a street is wide enough, and the quickest road route around destroyed bridges. The slope and the building and road indexes are computed when the map is opened. The factors are this simulator's assumptions ([docs/PHYSICS_SOURCES.md](docs/PHYSICS_SOURCES.md), section 8). Of the 48 bridges that carry a road over a river, destroying one leaves its two ends connected by another route in 35 cases and cuts them apart in 13.
+
+To add the layers to a version 2 file (needs `osmium`, `shapely` and `pyproj`):
+
+```powershell
+python tools\vmap_tactical.py core\data\isle_of_man.vmap build\dem\isle-of-man-latest.osm.pbf core\data\isle_of_man.vmap
+```
+
+`tools\dev_test.ps1 test_tactical` checks the queries on a made-up map with known answers and on the island.
 
 Over the island, terrain line of sight is exact:
 
@@ -523,4 +541,4 @@ The same commands are available to coding agents as an MCP server, `tools\viper_
 
 ## License
 
-The project's code, sounds and pilot weights are released under the [MIT License](LICENSE). The Michroma and Aldrich fonts keep their SIL Open Font License, and raylib keeps its zlib/libpng license. The map data in `core/data/isle_of_man.vmap` has its own terms: its road and building tables are under the Open Database License (© OpenStreetMap contributors, Overture Maps Foundation), and its land cover is CC BY 4.0 (© ESA WorldCover project). See [CREDITS.txt](CREDITS.txt).
+The project's code, sounds and pilot weights are released under the [MIT License](LICENSE). The Michroma and Aldrich fonts keep their SIL Open Font License, and raylib keeps its zlib/libpng license. The map data in `core/data/isle_of_man.vmap` has its own terms: its road, building and tactical tables are under the Open Database License (© OpenStreetMap contributors, Overture Maps Foundation), and its land cover is CC BY 4.0 (© ESA WorldCover project). See [CREDITS.txt](CREDITS.txt).

@@ -27,6 +27,36 @@ typedef struct {
 
 enum { VMAP_ROAD_BRIDGE = 1, VMAP_ROAD_APRON = 2 };
 
+/* ---- version 3: the tactical layers (tools/vmap_tactical.py), read by viper_tactical.h.  The file keeps the version 2
+ * payload unchanged and appends sections "NODE", "EDGE", "GEOM", "WATR" and "SITE": tag[4], u32 bytes, records. ---- */
+#define VMAP_NO_BRIDGE 0xFFFFu
+enum { VMAP_PRIMARY, VMAP_SECONDARY, VMAP_TRACK, VMAP_ROAD_CLASSES };                 /* road class of a graph edge */
+enum { VMAP_SPEED_FAST, VMAP_SPEED_MEDIUM, VMAP_SPEED_SLOW, VMAP_SPEED_ROUGH, VMAP_SPEED_CLASSES };
+enum { VMAP_EDGE_BRIDGE = 1, VMAP_EDGE_FORD = 2 };
+enum { VMAP_WATER_RIVER = 1, VMAP_WATER_STREAM = 2, VMAP_WATER_CANAL = 4, VMAP_WATER_FORD = 8, VMAP_WATER_CROSSING = 16 };
+enum { VMAP_SITE_AIRFIELD = 1, VMAP_SITE_RUNWAY, VMAP_SITE_PORT, VMAP_SITE_TOWN, VMAP_SITE_VILLAGE, VMAP_SITE_JUNCTION };
+enum { VMAP_SITE_DISUSED = 1, VMAP_SITE_UNPAVED = 2 };
+
+typedef struct { uint16_t x, y; } VMapNode;                        /* a road junction or way end; also a polyline point */
+typedef struct {
+    uint32_t a, b;                  /* end nodes */
+    uint32_t point;                 /* first of its polyline points (from a to b, ends included) */
+    uint16_t points, length;        /* their number; length, m */
+    uint16_t bridge;                /* the bridge it belongs to, or VMAP_NO_BRIDGE */
+    uint8_t road_class, speed_class, flags;
+} VMapEdge;
+typedef struct {                    /* a grid cell with water on it, sorted by cell */
+    uint32_t cell;                  /* row (north) * n + column (east) */
+    uint8_t flags;                  /* VMAP_WATER_*; CROSSING: a road crosses here */
+    uint16_t bridge;                /* the bridge that carries the crossing, VMAP_NO_BRIDGE if it cannot be brought down */
+} VMapWaterCell;
+typedef struct {
+    uint16_t x, y;
+    uint8_t kind, flags;            /* VMAP_SITE_* */
+    uint16_t heading, length, width; /* runways and airfields (their longest runway): degrees from north 0..179, m */
+    char name[28];
+} VMapSite;
+
 typedef struct {
     int n;                  /* n x n cells */
     float cell;             /* m */
@@ -39,6 +69,14 @@ typedef struct {
     size_t building_count, road_count;
     const VMapBuilding* buildings;
     const VMapRoadSeg* roads;
+    /* version 3; all zero for older files */
+    size_t node_count, edge_count, point_count, water_count, site_count, bridge_count;
+    const VMapNode* nodes;
+    const VMapEdge* edges;
+    const VMapNode* points;
+    const VMapWaterCell* water;
+    const VMapSite* sites;
+    uint32_t load_id;       /* changes with every load, so that indexes built from one terrain are not used with another */
 } ViperVmap;
 
 int  viper_vmap_load(const char* path);                    /* 1 on success; replaces any terrain loaded before */

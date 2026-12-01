@@ -14,7 +14,9 @@ The optional OSM input requires osmium and shapely. Omit both feature inputs to 
 .vmap layout (little endian): "VMAP", u32 version, u32 n, f32 cell_m, f32 x0, f32 y0 (NED of grid cell [0][0]),
 f64 lat0, f64 lon0, f32 metres per height unit, char name[64], char source[128], then n*n u16 heights, row = x (north),
 column = y (east): the layout of ViperWorld.heightmap. Version 2 appends n*n packed surface bytes in the same orientation,
-two u32 record counts (buildings, roads), then building and road records with no alignment padding."""
+two u32 record counts (buildings, roads), then building and road records with no alignment padding.  With --osm the file is
+version 3: the tactical sections of tools/vmap_tactical.py follow (road graph, water crossings, named sites).  That script
+also adds them to an existing version 2 file without touching its payload."""
 import argparse
 import struct
 
@@ -108,7 +110,7 @@ def main():
     h = map_coordinates(dem, [row - 0.5, col - 0.5], order=1, mode="constant", cval=0.0)   # centres, bilinear
     h[h <= 0.5] = 0.0                                          # sea (and the odd sub-zero coastal cell) at sea level
     q = np.clip(np.round(h / UNIT_M), 0, 65535).astype("<u2")
-    features = None
+    features, tactical = None, b""
     if a.features:
         with np.load(a.features, allow_pickle=False) as layers:
             features = pack_feature_layers(layers["surface"], q.shape,
@@ -124,16 +126,25 @@ def main():
 
             buildings, roads = load_osm(a.osm, project, h, -half, a.cell, a.overture)
             print(f"packed {len(buildings):,} buildings and {len(roads):,} road/runway segments")
+            from vmap_tactical import load_tactical
+
+            def from_origin(lon, lat):
+                east, north = project(lon, lat)
+                return north + half, east + half
+
+            tactical, counts = load_tactical(a.osm, from_origin, surface, a.cell)
+            print("tactical layers: " + ", ".join(f"{v:,} {k}" for k, v in counts.items()))
         features = pack_feature_layers(surface, q.shape, buildings, roads)
     with open(a.out, "wb") as f:
         f.write(b"VMAP")
-        f.write(struct.pack("<IIfffddf", 2 if features is not None else 1,
+        f.write(struct.pack("<IIfffddf", 3 if tactical else 2 if features is not None else 1,
                             n, a.cell, -half, -half, a.lat, a.lon, UNIT_M))
         f.write(a.name.encode()[:63].ljust(64, b"\0"))
         f.write(a.source.encode()[:127].ljust(128, b"\0"))
         f.write(q.tobytes())
         if features is not None:
             f.write(features)
+            f.write(tactical)
     land = h > 0
     print(f"wrote {a.out}: {n} x {n} cells of {a.cell:g} m ({a.size_km:g} km square), {q.nbytes / 1e6:.1f} MB of heights")
     print(f"  highest {h.max():.0f} m at ({N[np.unravel_index(h.argmax(), h.shape)] / 1000:+.1f} km N, "

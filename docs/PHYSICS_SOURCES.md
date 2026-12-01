@@ -228,6 +228,40 @@ and, per cell, how many of the known emitters would see a helicopter there; it i
 Not modelled: moving or firing vehicles, guns, infrared countermeasures, laser warning, communication delays between teams
 and radar, night and weather in the helicopter's sensors, and damage short of destruction.
 
+## 8. Tactical terrain (`viper_tactical.h`)
+
+The geography is open data (OpenStreetMap, ESA WorldCover, Overture Maps; see `CREDITS.txt`). **What it does to a unit is
+entirely this simulator's game assumption**: no mobility, concealment or cover figure comes from a field manual or a
+measurement. Nothing in the simulation reads these yet. Sites tagged as military are left out; Andreas and Jurby are former
+airfields now in civilian use (a flying club, and disused runways).
+
+Cross-country speed on good level ground: wheeled 12 m/s, tracked 11 m/s, foot 1.4 m/s, times the factors below.
+
+| Surface | Wheeled | Tracked | Foot | Bog per km | Seen: optical | IR | Radar | Ground cover |
+|---|---|---|---|---|---|---|---|---|
+| Beach and cliff | 0.35 | 0.55 | 0.60 | 0.02 | 1.00 | 1.00 | 0.90 | 0.20 |
+| Moor and heath | 0.45 | 0.70 | 0.80 | 0.05 | 0.85 | 0.85 | 0.80 | 0.15 |
+| Grass and farm | 0.70 | 0.85 | 0.95 | 0.02 | 0.90 | 0.95 | 0.90 | 0.10 |
+| Forest | 0.15 | 0.30 | 0.65 | 0.03 | 0.15 | 0.35 | 0.45 | 0.45 |
+| Urban | 0.50 | 0.45 | 0.90 | 0 | 0.30 | 0.50 | 0.30 | 0.50 |
+| Road and runway | 1.00 | 1.00 | 1.00 | 0 | 1.00 | 1.00 | 1.00 | 0 |
+
+"Seen" multiplies a sensor's detection range against a unit there; "cover" is the share of blast and fragment effect
+stopped. The map's surface layer holds no road cells (roads are in the graph), and the bog figure is stored but not used.
+
+| Rule | Assumption |
+|---|---|
+| Slope | Horn's 3 by 3 gradient of the 40 m heights; limits 18 degrees wheeled, 30 tracked, 40 foot; speed falls linearly from 5 degrees to a fifth at the limit |
+| Open water, river, canal | impassable, except where a road crosses (bridge or culvert) or at a ford (0.30 / 0.50 / 0.40 of level speed) |
+| Stream | impassable to wheels away from fords and crossings; tracked 0.30 and foot 0.40 of the ground's speed |
+| Water layer | OpenStreetMap waterway lines marked on 40 m cells joined edge to edge, so no diagonal step slips through; a narrow river therefore blocks a whole cell |
+| Crossing | the water cells a road passes where it meets a waterway or open water; a destroyed bridge restores the barrier |
+| Road speed, m/s (fast / medium / slow / rough) | wheeled 22 / 16 / 11 / 6; tracked 17 / 14 / 10 / 7; foot 1.5 / 1.5 / 1.5 / 1.3; half on an edge with a ford |
+| Road routing | quickest time; one-way rules, access restrictions, width, weight limits and traffic are ignored |
+| Building cover | inside: civic or commercial 0.75, house 0.70, industrial 0.45, hangar 0.30; within 5 m of a wall half that; the better of building and ground counts |
+| Inside a building | seen at most 0.10 optical, 0.20 IR, 0.30 radar |
+| Footprints | each building is its smallest enclosing rotated rectangle, which overstates irregular shapes |
+
 ## Not modelled
 
 Multipath, atmospheric absorption, several edges in series, sea state, sidelobe clutter, range and Doppler blind zones,
