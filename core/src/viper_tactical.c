@@ -2,33 +2,14 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include "viper_tactical.h"
+#include "viper_tac_view.h"
 
-#define INDEX_CELL_M 80.0f            /* building index */
+#define INDEX_CELL_M VIPER_INDEX_CELL_M
 #define NODE_CELL_M  500.0f           /* road node index */
 
-/*                          wheeled tracked foot    bog     optical  ir    radar  cover */
-static const ViperBiome BIOMES[10] = {
-    /* water          */ { { 0.00f, 0.00f, 0.00f }, 0.00f, { 1.00f, 1.00f, 1.00f }, 0.00f },
-    /* beach, cliff   */ { { 0.35f, 0.55f, 0.60f }, 0.02f, { 1.00f, 1.00f, 0.90f }, 0.20f },
-    /* moor, heath    */ { { 0.45f, 0.70f, 0.80f }, 0.05f, { 0.85f, 0.85f, 0.80f }, 0.15f },
-    /* grass, farm    */ { { 0.70f, 0.85f, 0.95f }, 0.02f, { 0.90f, 0.95f, 0.90f }, 0.10f },
-    /* forest         */ { { 0.15f, 0.30f, 0.65f }, 0.03f, { 0.15f, 0.35f, 0.45f }, 0.45f },
-    /* urban          */ { { 0.50f, 0.45f, 0.90f }, 0.00f, { 0.30f, 0.50f, 0.30f }, 0.50f },
-    /* primary road   */ { { 1.00f, 1.00f, 1.00f }, 0.00f, { 1.00f, 1.00f, 1.00f }, 0.00f },
-    /* secondary road */ { { 1.00f, 1.00f, 1.00f }, 0.00f, { 1.00f, 1.00f, 1.00f }, 0.00f },
-    /* runway         */ { { 1.00f, 1.00f, 1.00f }, 0.00f, { 1.00f, 1.00f, 1.00f }, 0.00f },
-    /* inland water   */ { { 0.00f, 0.00f, 0.00f }, 0.00f, { 1.00f, 1.00f, 1.00f }, 0.00f },
-};
-static const float CROSS_COUNTRY[VIPER_MOVE_CLASSES] = { 12.0f, 11.0f, 1.4f };      /* m/s on good level ground */
-static const float SLOPE_LIMIT[VIPER_MOVE_CLASSES] = { 18.0f, 30.0f, 40.0f };      /* degrees */
-static const float FORD_FACTOR[VIPER_MOVE_CLASSES] = { 0.30f, 0.50f, 0.40f };
-static const float STREAM_FACTOR[VIPER_MOVE_CLASSES] = { 0.00f, 0.30f, 0.40f };    /* a stream away from any ford */
 static const float ROAD_SPEED[VIPER_MOVE_CLASSES][VMAP_SPEED_CLASSES] = {
     { 22.0f, 16.0f, 11.0f, 6.0f }, { 17.0f, 14.0f, 10.0f, 7.0f }, { 1.5f, 1.5f, 1.5f, 1.3f } };
 #define ROAD_FORD_FACTOR 0.5f
-static const float BUILDING_COVER[4] = { 0.75f, 0.70f, 0.45f, 0.30f };             /* by style: civic, house, industrial, hangar */
-static const float INSIDE_SEEN[VIPER_BANDS] = { 0.10f, 0.20f, 0.30f };
 
 struct ViperTactical {
     const ViperVmap* map;
@@ -39,11 +20,11 @@ struct ViperTactical {
     uint8_t* water;                   /* n * n VMAP_WATER_* bits (NULL before version 3) */
     uint16_t* bridge;                 /* n * n */
     int index_n; uint32_t *index_at, *index_item;       /* buildings by 80 m cell (CSR) */
+    ViperTacView view;
     int node_n; uint32_t *node_at, *node_item;          /* road nodes by 500 m cell */
     uint32_t *adj_at, *adj_edge;                        /* edges at each node */
 };
 
-const ViperBiome* viper_biome(int c) { return &BIOMES[c >= 0 && c < 10 ? c : 0]; }
 float viper_road_speed(ViperMove move, int speed_class) {
     return ROAD_SPEED[move][speed_class >= 0 && speed_class < VMAP_SPEED_CLASSES ? speed_class : VMAP_SPEED_ROUGH];
 }
@@ -52,9 +33,7 @@ void viper_bridge_set(ViperBridges* b, int bridge, int destroyed) {
     if (destroyed) b->down[bridge >> 5] |= 1u << (bridge & 31);
     else b->down[bridge >> 5] &= ~(1u << (bridge & 31));
 }
-int viper_bridge_down(const ViperBridges* b, int bridge) {
-    return b && bridge >= 0 && bridge < VIPER_MAX_BRIDGES && (b->down[bridge >> 5] >> (bridge & 31) & 1u);
-}
+int viper_bridge_down(const ViperBridges* b, int bridge) { return viper_view_bridge_down(b, bridge); }
 
 /* ------------------------------------------------------------------ building */
 static int live(const ViperTactical* t) { return t && t->map->load_id == t->load_id; }
@@ -162,8 +141,14 @@ ViperTactical* viper_tactical_open(const ViperVmap* m) {
         }
     }
     if (!build_buildings(t) || !build_roads(t)) { viper_tactical_close(t); return 0; }
+    ViperTacView* v = &t->view;
+    v->n = t->n; v->cell = t->cell; v->x0 = t->x0; v->y0 = t->y0;
+    v->surface = m->surface; v->slope = t->slope; v->water = t->water; v->bridge = t->bridge;
+    v->buildings = m->buildings; v->index_at = t->index_at; v->index_item = t->index_item; v->index_n = t->index_n;
     return t;
 }
+
+const ViperTacView* viper_tactical_view(const ViperTactical* t) { return live(t) ? &t->view : 0; }
 
 void viper_tactical_close(ViperTactical* t) {
     if (!t) return;
@@ -172,13 +157,7 @@ void viper_tactical_close(ViperTactical* t) {
 }
 
 /* ------------------------------------------------------------------ the ground */
-/* grid coordinates: cell (i, j) is the square of side `cell` centred on grid point (i, j) */
-static long cell_at(const ViperTactical* t, float x, float y) {
-    if (!live(t)) return -1;
-    const float u = (x - t->x0) / t->cell + 0.5f, v = (y - t->y0) / t->cell + 0.5f;
-    if (!(u >= 0.0f && v >= 0.0f && u < (float)t->n && v < (float)t->n)) return -1;
-    return (long)(int)u * t->n + (int)v;
-}
+static long cell_at(const ViperTactical* t, float x, float y) { return live(t) ? viper_view_cell(&t->view, x, y) : -1; }
 
 int viper_tac_surface(const ViperTactical* t, float x, float y) {
     const long c = cell_at(t, x, y);
@@ -191,26 +170,8 @@ int viper_tac_bridge_at(const ViperTactical* t, float x, float y) {
     return c < 0 || !t->water || t->bridge[c] == VMAP_NO_BRIDGE ? -1 : t->bridge[c];
 }
 
-static float cell_speed(const ViperTactical* t, const ViperBridges* b, long c, ViperMove move) {
-    if (c < 0) return 0.0f;
-    const int surface = t->map->surface[c] & 15, water = t->water ? t->water[c] : 0;
-    /* a road carries the mover over: by a culvert or causeway, or by a bridge that still stands */
-    if ((water & VMAP_WATER_CROSSING) && !(t->bridge[c] != VMAP_NO_BRIDGE && viper_bridge_down(b, t->bridge[c])))
-        return CROSS_COUNTRY[move];
-    const int open = surface == VMAP_WATER || surface == VMAP_INLAND_WATER;
-    if (open || (water & (VMAP_WATER_RIVER | VMAP_WATER_CANAL))) {
-        return (water & VMAP_WATER_FORD) ? CROSS_COUNTRY[move] * FORD_FACTOR[move] : 0.0f;
-    }
-    const float slope = (float)t->slope[c], limit = SLOPE_LIMIT[move];
-    if (slope > limit) return 0.0f;
-    float v = CROSS_COUNTRY[move] * BIOMES[surface < 10 ? surface : 0].speed[move];
-    v *= 1.0f - 0.8f * (slope > 5.0f ? (slope - 5.0f) / (limit - 5.0f) : 0.0f);
-    if (water & VMAP_WATER_STREAM) v *= (water & VMAP_WATER_FORD) ? FORD_FACTOR[move] : STREAM_FACTOR[move];
-    return v;
-}
-
 float viper_tac_speed(const ViperTactical* t, const ViperBridges* b, float x, float y, ViperMove move) {
-    return cell_speed(t, b, cell_at(t, x, y), move);
+    return live(t) ? viper_view_cell_speed(&t->view, b, cell_at(t, x, y), move) : 0.0f;
 }
 
 int viper_tac_passable(const ViperTactical* t, const ViperBridges* b, float ax, float ay, float bx, float by, ViperMove move,
@@ -228,7 +189,7 @@ int viper_tac_passable(const ViperTactical* t, const ViperBridges* b, float ax, 
     const int steps = abs(iend - i) + abs(jend - j);
 #define ENTER(I, J) do { \
         const long c_ = (I) < 0 || (J) < 0 || (I) >= t->n || (J) >= t->n ? -1 : (long)(I) * t->n + (J); \
-        if (cell_speed(t, b, c_, move) <= 0.0f) { \
+        if (viper_view_cell_speed(&t->view, b, c_, move) <= 0.0f) { \
             if (blocked) { blocked[0] = t->x0 + (float)(I) * t->cell; blocked[1] = t->y0 + (float)(J) * t->cell; } \
             return 0; } } while (0)
     ENTER(i, j);
@@ -245,47 +206,13 @@ int viper_tac_passable(const ViperTactical* t, const ViperBridges* b, float ax, 
 }
 
 /* ------------------------------------------------------------------ buildings */
-/* distance from a point to a footprint (0 inside); x, y relative to grid cell [0][0] */
-static float footprint_distance(const VMapBuilding* b, float x, float y) {
-    const float yaw = (float)b->yaw * (6.2831853f / 256.0f), c = cosf(yaw), s = sinf(yaw);
-    const float north = x - (float)b->cx, east = y - (float)b->cy;
-    const float u = fabsf(c * north + s * east) - (float)b->half_x, v = fabsf(c * east - s * north) - (float)b->half_y;
-    return hypotf(u > 0.0f ? u : 0.0f, v > 0.0f ? v : 0.0f);
-}
-
-/* the nearest footprint within `reach` (at most VIPER_BESIDE_M) of a point, -1 if none; *distance 0 inside */
 static long nearest_building(const ViperTactical* t, float x, float y, float reach, float* distance) {
-    long best = -1; float least = reach;
-    if (!live(t)) return -1;
-    const float rx = x - t->x0, ry = y - t->y0;
-    const int i = (int)floorf(rx / INDEX_CELL_M), j = (int)floorf(ry / INDEX_CELL_M), g = t->index_n;
-    if (i < 0 || j < 0 || i >= g || j >= g) return -1;
-    for (uint32_t k = t->index_at[(size_t)i * g + j]; k < t->index_at[(size_t)i * g + j + 1]; k++) {
-        const float d = footprint_distance(&t->map->buildings[t->index_item[k]], rx, ry);
-        if (d <= least) {
-            if (best >= 0 && d == least && t->map->buildings[t->index_item[k]].height <= t->map->buildings[best].height) continue;
-            best = (long)t->index_item[k]; least = d;
-        }
-    }
-    if (best >= 0 && distance) *distance = least;
-    return best;
+    return live(t) ? viper_view_building(&t->view, x, y, reach, distance) : -1;
 }
 
 ViperCover viper_tac_cover(const ViperTactical* t, float x, float y) {
-    ViperCover out;
-    memset(&out, 0, sizeof out);
-    out.building = -1;
-    float d = 0.0f;
-    const long k = nearest_building(t, x, y, VIPER_BESIDE_M, &d);
-    const long c = cell_at(t, x, y);
-    out.cover = c < 0 ? 0.0f : viper_biome(t->map->surface[c] & 15)->cover;
-    if (k >= 0) {
-        const VMapBuilding* b = &t->map->buildings[k];
-        out.building = (int32_t)k; out.inside = d <= 0.0f; out.beside = d > 0.0f; out.style = b->style; out.height = b->height;
-        const float stops = BUILDING_COVER[b->style < 4 ? b->style : 1] * (d <= 0.0f ? 1.0f : 0.5f);
-        if (stops > out.cover) out.cover = stops;
-    }
-    return out;
+    if (!live(t)) { ViperCover none; memset(&none, 0, sizeof none); none.building = -1; return none; }
+    return viper_view_cover(&t->view, x, y);
 }
 
 int viper_tac_street_clear(const ViperTactical* t, float ax, float ay, float bx, float by, float half_width) {
@@ -300,13 +227,7 @@ int viper_tac_street_clear(const ViperTactical* t, float ax, float ay, float bx,
     return 1;
 }
 
-float viper_tac_seen(const ViperTactical* t, float x, float y, ViperBand band) {
-    const long c = cell_at(t, x, y);
-    float f = c < 0 ? 1.0f : viper_biome(t->map->surface[c] & 15)->seen[band];
-    float d = 1.0f;
-    if (nearest_building(t, x, y, 0.0f, &d) >= 0 && INSIDE_SEEN[band] < f) f = INSIDE_SEEN[band];
-    return f;
-}
+float viper_tac_seen(const ViperTactical* t, float x, float y, ViperBand band) { return live(t) ? viper_view_seen(&t->view, x, y, band) : 1.0f; }
 
 /* ------------------------------------------------------------------ roads */
 void viper_tac_node(const ViperTactical* t, int node, float* x, float* y) {

@@ -322,6 +322,28 @@ The neural operators beat the built-in sites against both, but switching every r
 
 The pop-up script's pop-up height and waiting time were tuned once, on a different set of level 2 seeds. On these seeds it beats flying in high by +1.39 ± 0.39 (level 2) and +1.61 ± 0.41 (level 3) reward per episode, paired. Air defence and missile numbers are game-balance assumptions ([docs/PHYSICS_SOURCES.md](docs/PHYSICS_SOURCES.md), section 7).
 
+### War environment (first sprint, not yet playable)
+
+[`core/include/viper_war.h`](core/include/viper_war.h) is the start of one environment for every kind of unit, on the CPU and the GPU, beside the mission environments above (which stay as they are):
+
+- **One registry** for aircraft, helicopters, drones, vessels, armour, infantry, air defence, artillery, radio and jamming units, logistics and structures, with handles that go stale when a unit is gone.
+- **No hit points.** Every unit is a set of components (engines, wings, cockpit, running gear, ammunition, individual soldiers and so on); what it can still do follows from which of them work.
+- **World:** the tactical map on the GPU, bridges that can be destroyed per environment, wind, smoke, fires, craters, wrecks that block the way, and a 1 km grid for finding neighbours.
+- **Two sizes** of the same code: a training slice (304 unit places per environment) and an island-wide theatre (1,472).
+- **Not yet:** sensors, tracks, weapon effects, flight models, observations or policies. Units only drive, sail and fly straight to where they are told.
+
+Throughput of this first stage on the development laptop (RTX 5060), 10 ticks per simulated second, 150 units placed in the training slice and 1,176 in the theatre:
+
+| Environments | Ticks per second | Unit ticks per second |
+|---|---|---|
+| 4,096 training, GPU | 579 (58 times real time) | 356 million |
+| 64 theatre, GPU | 906 | 68 million |
+| 1 theatre, one CPU thread | 5,670 | 6.7 million |
+
+**Budget** set from this: the whole tick without any policy, at 4,096 × 150, stays within 10 ms on this laptop (10 times real time). Stage one takes 1.7 ms, leaving sensors 3 ms, weapon effects 1.5 ms and flight 3.8 ms. Full six-degree-of-freedom flight for all 32 aircraft in every environment would by itself exceed that several times over (an estimate from the jet simulator's rate), so only some aircraft can carry it.
+
+Checks: `tests/test_war.c` (handles, components, movement over the map, world state, grid, determinism), `tests/test_war_equivalence.py` (the whole state, CPU against GPU, tick by tick) and `tests/bench_war.py`.
+
 ## Showcase
 
 | Spectate with live neural brain graphs | Hologram replay of a 2v2 furball |

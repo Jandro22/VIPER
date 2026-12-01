@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # build everything on the node and run the checks: C tests, interface pin, C99 pilot parity, CPU / GPU equivalence, training
-# resume, the ground-defence operator's and the helicopter pilot's parity and training paths.
+# resume, the ground-defence operator's and the helicopter pilot's parity and training paths, and the war environment's
+# CPU / GPU equivalence and throughput.
 # Submit with:  VIPER_ACCOUNT=<account> scripts/arc/submit.sh <queue> build_test
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -24,4 +25,6 @@ python tests/test_sam_train.py
 python tests/test_helo_nn.py
 python tests/test_helo_equivalence.py
 python tests/test_helo_train.py
+python tests/test_war_equivalence.py
+python tests/bench_war.py 3 | tee "$VIPER_RUN/logs/war_bench.txt"
 echo "BUILD AND TESTS: PASS"

@@ -19,3 +19,8 @@ nvcc -O3 "${VIPER_GENCODE[@]}" --fmad=false "$@" -std=c++17 -diag-suppress 20040
      -Xcompiler "-fPIC -O3 -march=${VIPER_MARCH:-native} -ffp-contract=off" \
      -I gen -I ../../core/include viper_cuda_helo.cu -o viper_cuda_helo.so 2> nvcc_helo.log || { grep -i error nvcc_helo.log | head -20; exit 1; }
 ls -l viper_cuda_helo.so
+# the war environment, another library of its own (viper_cuda_war.cu)
+nvcc -O3 "${VIPER_GENCODE[@]}" --fmad=false "$@" -std=c++17 -diag-suppress 20040 -shared \
+     -Xcompiler "-fPIC -O3 -march=${VIPER_MARCH:-native} -ffp-contract=off" \
+     -I gen -I ../../core/include viper_cuda_war.cu -o viper_cuda_war.so 2> nvcc_war.log || { grep -i error nvcc_war.log | head -20; exit 1; }
+ls -l viper_cuda_war.so

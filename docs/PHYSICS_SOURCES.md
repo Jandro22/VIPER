@@ -262,6 +262,40 @@ stopped. The map's surface layer holds no road cells (roads are in the graph), a
 | Inside a building | seen at most 0.10 optical, 0.20 IR, 0.30 radar |
 | Footprints | each building is its smallest enclosing rotated rectangle, which overstates irregular shapes |
 
+## 9. War environment (`viper_war.h`, sprint B1)
+
+Units are generic classes (29, in the table of `core/src/viper_war.c`): their speeds, cruise heights, signatures,
+endurance and load are **game assumptions** that describe no real system.
+
+**No hit points.** A unit is 14 component slots, each with an integrity (0 to 255; below 64 it has failed) and flags
+(leaking, on fire, jammed; for a soldier suppressed or incapacitated). What it can do follows from them:
+
+| Family | Destroyed when | Cannot move | Cannot fire / see / talk |
+|---|---|---|---|
+| Aircraft | cockpit, a wing or the tail fails | every engine fails, or the controls | weapons or sight / radar nose and sensor both / radar nose |
+| Rotorcraft | the above, or main rotor or gearbox | also tail rotor | as aircraft |
+| Ground vehicle | ammunition or crew | power pack, running gear or fuel system | weapon / optics and radar / radios |
+| Infantry squad (a slot per soldier) | no soldier left | no soldier left | all suppressed / none left / fewer than two left |
+| Vessel | hull or magazine | propulsion or fuel system | weapons / mast / radios |
+| Structure | the structure | always fixed | equipment / equipment / radios |
+
+**Tick (0.1 s).** Land units drive straight at their goal at the terrain's speed (section 8) or their own if lower, scaled
+by power pack and running gear and by suppression, and stop before water, ground too steep, or a wreck. Vessels keep to sea
+cells. Aircraft fly straight at their cruise height at 40 to 100% of speed by engine state; without engines, controls or
+fuel they descend at 25 m/s (a placeholder until the flight models). Wind is a 4 by 4 grid taking small random steps; smoke
+drifts with it, spreading 0.5 m/s, and fires add a cloud every 5 s. Munitions fall ballistically with weak wind drag and
+stop at the ground. Cover and concealment are refreshed twice a second. Signatures: a stationary unit shows 60% of its
+infrared figure and 25 dB less noise, a fire adds four times its infrared figure, a dug-in unit shows 40% of its size.
+
+**Not yet modelled.** Sensors, tracks and cues (B2: the arrays exist, empty), weapon effects (B3), flight dynamics (B4),
+route following, collisions between units.
+
+**Planned for B3 (not implemented, nothing here is a result).** Directional zones with a material and a thickness in front
+of the components; fragment penetration by the THOR equations of the US Army Ballistic Research Laboratories; armour by
+equivalent rolled-steel thickness with open kinetic and shaped-charge penetration relations; the framework of R. E. Ball,
+*The Fundamentals of Aircraft Combat Survivability Analysis and Design*. The formulas, coefficients and their provenance
+will be written here when they are implemented, after checking them against the sources.
+
 ## Not modelled
 
 Multipath, atmospheric absorption, several edges in series, sea state, sidelobe clutter, range and Doppler blind zones,
