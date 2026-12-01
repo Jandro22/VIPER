@@ -32,11 +32,11 @@ jobs:
       - name: Run C tests
         shell: pwsh
         run: |
-          # test_fpec has its own job below. test_dlz_drift fails after any change to viper_weapons.c until
-          # core/data/dlz_lut.bin is rebuilt on a CUDA machine (tools/build_dlz.ps1 or scripts/build_dlz.sh).
+          # test_fpec has its own job below. test_dlz_drift fails after a change to the missile constants or to how missiles
+          # fly until the table is rebuilt on a CUDA machine (tools/build_dlz.ps1 or scripts/build_dlz.sh).
           $tests = "test_physics_sanity", "test_weapons", "test_mouseaim", "test_acas", "test_campaign", "test_scenarios",
                    "test_live_harness", "test_fcc", "test_l0_golden", "test_express", "test_missions", "test_a2a_smoke", "test_terrain_los",
-                   "test_rf", "test_sam", "test_dlz_drift"
+                   "test_rf", "test_sam", "test_helo", "test_dlz_drift"
           $failed = @()
           foreach ($t in $tests) {
             Write-Host "::group::$t"
@@ -73,6 +73,8 @@ jobs:
           $out = python tests\test_sam_nn.py
           $out | Write-Host
           if (-not ($out -match "SAM C99 PARITY: PASS")) { throw "ground-defence parity failed" }
+          python tests\test_sam_returns.py
+          if ($LASTEXITCODE -ne 0) { throw "ground-defence returns test failed" }
 
       - uses: actions/upload-artifact@v4
         with:

@@ -142,6 +142,33 @@ float viper_rf_radar_margin_db(const ViperEnv* e, int team, Vec3 radar, float ra
     return m;
 }
 
+float viper_rf_rotor_margin_db(const ViperEnv* e, int team, Vec3 radar, float range_1m2, float lambda, Vec3 hub, Vec3 axis,
+                               float tip_speed, float rcs) {
+    const Vec3 d = v3sub(hub, radar);
+    const float r = v3len(d);
+    if (r < 1.0f) return 100.0f;
+    float m = 40.0f * log10f(range_1m2 / r) + 10.0f * log10f(fmaxf(rcs, 1.0e-6f));
+    if (m < 0.0f) return m;
+    m -= 2.0f * viper_rf_path_db(e, radar, hub, lambda);
+    if (m < 0.0f) return m;
+    const float along = v3dot(axis, d) / (r * fmaxf(v3len(axis), 1.0e-6f));
+    const float spread = tip_speed * sqrtf(fmaxf(1.0f - along * along, 0.0f));
+    const float notch = e->rf.notch_ms > 0.0f ? e->rf.notch_ms : VIPER_RF_NOTCH_MS;
+    if (spread < notch && viper_rf_in_clutter_notch(e, radar, hub, v3(0, 0, 0)))
+        m -= e->rf.clutter_db > 0.0f ? e->rf.clutter_db : VIPER_RF_CLUTTER_DB;
+    if (m >= 0.0f && lambda < 0.5f * VIPER_RF_LAMBDA_VHF) {
+        const float jn = viper_rf_jam_to_noise(e, team, radar, hub);
+        if (jn > 0.0f) m -= 10.0f * log10f(1.0f + jn);
+    }
+    return m;
+}
+
+float viper_rf_rotor_flash_share(float dwell_s, int blades, float tip_speed, float radius) {
+    if (blades < 1 || radius <= 0.0f) return 0.0f;
+    const float turns = tip_speed / (6.2831853f * radius);
+    return vclampf(dwell_s * turns * (float)blades * (blades & 1 ? 2.0f : 1.0f), 0.0f, 1.0f);
+}
+
 int viper_rf_sam_sees(const ViperEnv* e, const SamState* sm, int jet, float lambda) {
     const JetState* j = &e->jets[jet];
     const float mult = (sm->range_mult > 0.0f ? sm->range_mult : 1.0f) * VIPER_UQ_M(e->uq.sam_radar_range_mult);

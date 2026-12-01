@@ -273,6 +273,17 @@ The operator:
 python train\eval_sam.py --episodes 128
 ```
 
+### Helicopter (first piece, standalone)
+
+[`core/include/viper_helo.h`](core/include/viper_helo.h) is a generic helicopter: a six-degree-of-freedom body with rotor thrust, ground effect, vortex-ring thrust loss and a power limit. An inner loop flies it, so a 5 Hz decision maker only asks for forward and sideways speed, climb rate and heading. With it come:
+
+- a nap-of-the-earth helper that holds a height above ground and trees along the track;
+- tree canopy over the Isle of Man, from the terrain file's surface classes;
+- the radar return of the airframe and of the rotor's blade flash, which shows a hovering helicopter that the airframe return loses in ground clutter;
+- an 11×11 patch around it: ground height, canopy, and how many given radars would see it in each cell.
+
+It is not yet part of the environment, so nothing flies it in training or in the game, and it runs on the CPU only. The numbers are this simulator's assumptions ([docs/PHYSICS_SOURCES.md](docs/PHYSICS_SOURCES.md)). `tools\dev_test.ps1 test_helo` builds and checks it.
+
 ## Showcase
 
 | Spectate with live neural brain graphs | Hologram replay of a 2v2 furball |
@@ -365,7 +376,9 @@ C tests:
 
 This writes the test programs to `build\`. CI runs on pushes to `master` and on pull requests: it runs the C tests (the slow flight controller gates in their own job), builds both executables, and checks the C99 pilot and the ground-defence runtime against PyTorch.
 
-`test_dlz_drift` fails after any change to `viper_weapons.c` until the launch-zone table is rebuilt on a CUDA GPU (`tools\build_dlz.ps1`, or `scripts/build_dlz.sh` on Linux; under 2 minutes on the development laptop). If the weapon flight changed, the new table also changes the launch probabilities the pilots see.
+While working on a feature, `tools\dev_test.ps1 test_sam` rebuilds only the changed core files and runs that one test, in a few seconds. The GPU simulator (`bindings\cuda\build_env.ps1`) takes about 100 s on the development laptop, most of it NVIDIA's assembler; `-Dev` assembles at a lower optimisation level and takes about 90 s.
+
+`test_dlz_drift` fails when the launch-zone table no longer matches how missiles fly: after a change to the missile constants (`core/include/viper_dlz_params.h`) or the table's own definition, or when a fixed set of 512 flyouts ends differently. Rebuild the table on a CUDA GPU (`tools\build_dlz.ps1`, or `scripts/build_dlz.sh` on Linux; under 2 minutes on the development laptop). A new table also changes the launch probabilities the pilots see. Other weapons code, such as ground-defence behaviour, can change without a rebuild.
 
 ### Linux and ARC
 

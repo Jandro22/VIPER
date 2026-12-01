@@ -1,6 +1,7 @@
 /* viper_dlz_lut.h - Pk-versus-range lookup table for the fire control computer (design doc 4.3).
  * Built by batched CUDA flyouts through the real viper_weapons.c code path (tools/build_dlz_lut.cu); the file header records
- * the weapons.c hash, the seed and the sample count.  tests/test_dlz_drift.c re-flies random cells and fails on drift. */
+ * the source key (tools/dlz_key.h), the seed and the sample count.  tests/test_dlz_drift.c fails when the key differs, when
+ * re-flown cells drift from the table, or when a fixed set of flyouts no longer ends where it did (core/data/dlz_fingerprint.bin). */
 #ifndef VIPER_DLZ_LUT_H
 #define VIPER_DLZ_LUT_H
 #include "viper_types.h"
@@ -20,7 +21,7 @@ enum { DLZ_DEF_NONE = 0, DLZ_DEF_NOTCH, DLZ_DEF_NOTCH_CM, DLZ_DEF_EVASIVE };
 typedef struct {
     char     magic[4];                  /* "VDLZ" */
     uint32_t version, dims[7], seed, samples;
-    char     weapons_hash[48];          /* git blob hash of core/src/viper_weapons.c */
+    char     source_key[48];            /* tools/dlz_key.h: what the table was made from */
 } ViperDlzHeader;
 
 #ifdef __cplusplus

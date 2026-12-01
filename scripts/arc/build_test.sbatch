@@ -18,5 +18,6 @@ grep -q "C99 PARITY: PASS" "$VIPER_RUN/logs/parity.txt"
 python tests/test_cuda_env_equivalence.py 64 100
 python tests/test_resume.py
 python tests/test_sam_nn.py
+python tests/test_sam_returns.py
 python tests/test_sam_train.py
 echo "BUILD AND TESTS: PASS"

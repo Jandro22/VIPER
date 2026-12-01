@@ -1,6 +1,7 @@
 // build_dlz_lut.cu - build core/data/dlz_lut.bin: Pk versus range from batched flyouts through the REAL viper_weapons.c code
 // path (device copy of core/src, see bindings/cuda/gen_device_src.py) against the defender classes NONE, NOTCH, NOTCH+CM and
-// EVASIVE.  usage: build_dlz_lut.exe <out.bin> <weapons.c git hash> [samples per knot = 48] [seed = 20261125]
+// EVASIVE.  Run from the repository root (the table records the source key of tools/dlz_key.h).
+// usage: build_dlz_lut.exe <out.bin> [samples per knot = 128] [seed = 20261125]
 #include <cuda_runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include "viper_env.h"
 #include "viper_sim.h"
 #include "viper_dlz_lut.h"
+#include "dlz_key.h"
 
 __device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * VIPER_TERRAIN_N];
 __device__ float viper_dlz_table_dev[DLZ_SIZE];
@@ -55,9 +57,11 @@ __global__ void k_fly(ViperEnv* envs, int n, long long first, int samples, unsig
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: %s out.bin weapons_hash [samples] [seed]\n", argv[0]); return 2; }
-    int samples = argc > 3 ? atoi(argv[3]) : 48;
-    unsigned seed = argc > 4 ? (unsigned)strtoul(argv[4], 0, 10) : 20261125u;
+    if (argc < 2) { fprintf(stderr, "usage: %s out.bin [samples] [seed]\n", argv[0]); return 2; }
+    int samples = argc > 2 ? atoi(argv[2]) : 128;
+    unsigned seed = argc > 3 ? (unsigned)strtoul(argv[3], 0, 10) : 20261125u;
+    char key[48];
+    if (samples <= 0 || !dlz_source_key(key)) return 2;
     if (cudaDeviceSetLimit(cudaLimitStackSize, 16384) != cudaSuccess) { fprintf(stderr, "stack limit failed\n"); return 1; }
     const int batch = 8192;
     ViperEnv* envs = 0; unsigned* dhits = 0;
@@ -86,7 +90,7 @@ int main(int argc, char** argv) {
     memcpy(h.magic, "VDLZ", 4); h.version = DLZ_VERSION;
     h.dims[0] = DLZ_NWPN; h.dims[1] = DLZ_NM; h.dims[2] = DLZ_NA; h.dims[3] = DLZ_NASP; h.dims[4] = DLZ_NDH; h.dims[5] = DLZ_NCLS; h.dims[6] = DLZ_NR;
     h.seed = seed; h.samples = (uint32_t)samples;
-    strncpy(h.weapons_hash, argv[2], sizeof(h.weapons_hash) - 1);
+    strncpy(h.source_key, key, sizeof(h.source_key) - 1);
     FILE* f = fopen(argv[1], "wb");
     if (!f) { fprintf(stderr, "cannot write %s\n", argv[1]); return 1; }
     fwrite(&h, sizeof(h), 1, f); fwrite(viper_dlz_table, sizeof(float), DLZ_SIZE, f); fclose(f);
@@ -100,6 +104,6 @@ int main(int argc, char** argv) {
         }
         printf("\n");
     }
-    printf("wrote %s (weapons.c %s)\n", argv[1], h.weapons_hash);
+    printf("wrote %s (source key %s)\n", argv[1], h.source_key);
     return 0;
 }

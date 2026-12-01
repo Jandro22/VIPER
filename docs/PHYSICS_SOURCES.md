@@ -166,6 +166,29 @@ a clear line of sight (and, with the cloud deck, no cloud in the way), with the 
 guide a missile. The 20 km used by the ground-defence operator is an assumption of this simulator, with perfect position
 inside it and nothing outside; there is no night, haze or contrast model.
 
+## 6. Helicopter (standalone, `viper_helo.h`)
+
+The methods are textbook rotorcraft aerodynamics (for example Leishman, *Principles of Helicopter Aerodynamics*): momentum
+and blade-element thrust, tip-path-plane tilt, ground effect after Cheeseman and Bennett. Every number is this simulator's
+own assumption for a generic light helicopter, not data of any real type.
+
+| Part | Rule and assumed numbers |
+|---|---|
+| Airframe | 5,000 kg; inertia 6,000 / 24,000 / 22,000 kg m^2; flat-plate drag areas 2 / 9 / 7 m^2 in body axes |
+| Main rotor | radius 6.6 m, 4 blades, tip speed 220 m/s, solidity 0.09, lift slope 5.7 /rad, profile drag 0.01; thrust coefficient over solidity capped at 0.15 |
+| Inflow | momentum theory with a 0.12 s lag; in descent the momentum branch is held at half the hover value |
+| Vortex ring | up to 30% thrust loss when sinking at about the induced velocity with little forward speed (an empirical bump, not a wake model) |
+| Ground effect | Cheeseman and Bennett, fading with forward speed, at most 1.3; applied by lowering the induced velocity |
+| Disc and tail | disc follows the cyclic (0.2 rad at full) with a 0.08 s lag and rate damping; tail thrust up to 8 kN at 8 m |
+| Power | induced (1.15 x ideal), climb, blade profile and airframe drag, capped at 2,000 kW times density ratio |
+| Inner loop | velocity, then attitude, then body rate, then controls at 100 Hz; commands are forward and sideways speed, climb rate and heading |
+| Ground | skids rest after a level touchdown below 3 m/s down and 8 m/s along; otherwise a crash |
+| Canopy | 15 m over forest cells and 8 m over built-up cells of the terrain file's surface map; entering it is a crash and it blocks sight |
+| Blade flash | one flash per blade per turn (two with an odd blade count); cross-section 0.8 m^2; Doppler spread = tip speed x sine of the angle from the rotor axis, in clutter only inside the notch; counted when the dwell always holds a flash |
+
+Not modelled: autorotation, rotor speed changes, blade flapping modes and aerodynamic interference between rotors, gusts,
+brownout, wire or building strikes, infrared signature, and any weapon or sensor of its own.
+
 ## Not modelled
 
 Multipath, atmospheric absorption, several edges in series, sea state, sidelobe clutter, range and Doppler blind zones,

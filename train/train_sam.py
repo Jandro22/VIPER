@@ -126,6 +126,35 @@ class BluePilots:
         return ended
 
 
+# ---- who learns from which step.  A site slot is a MEMBER of an episode from the moment it is first seen alive until the
+# episode ends; its decisions are VALID while it lives.  A lost site takes no further decisions, so those steps train no
+# policy; its share of the convoy still arrives, so they stay in the returns and train the critic.  (Ending a site's returns
+# at its destruction instead would let a lone site escape up to 3 of convoy penalty by dying, which costs it 1.)
+def site_returns(rew, value, last_value, over, gamma, lam):
+    """generalised advantage estimation per site slot in reward units: rew, value, over [T,N,S] (over: the episode ended
+    at this step), last_value [N,S] -> advantages [T,N,S].  A site's own destruction does not end its returns."""
+    adv = torch.zeros_like(rew)
+    g = torch.zeros_like(last_value)
+    nxt = last_value
+    for t in range(rew.shape[0] - 1, -1, -1):
+        keep = 1.0 - over[t]
+        g = rew[t] + gamma * nxt * keep - value[t] + gamma * lam * keep * g
+        adv[t] = g
+        nxt = value[t]
+    return adv
+
+
+def policy_loss(logp, old_logp, adv, valid, clip):
+    """clipped PPO loss over the decisions of living sites (valid 1.0, else 0)"""
+    ratio = torch.exp(logp - old_logp)
+    return -(valid * torch.min(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)).sum() / valid.sum().clamp_min(1.0)
+
+
+def value_loss(value, target, member):
+    """squared error over every step of a site of the episode, living or not"""
+    return (member * (value - target).square()).sum() / member.sum().clamp_min(1.0)
+
+
 def episode_tally(env, ended, tally):
     """add the metrics of the episodes that just finished (the aircraft's side of the story)"""
     if not bool(ended.any()):
@@ -267,17 +296,9 @@ def main(argv=None):
                 fired = alive & alive_next & ~over & (obs[..., O_MISSILES] < o[..., O_MISSILES] - 0.06)
                 launches += fired.sum()
             last_val = values(obs, priv)
-            # generalised advantage estimation, returns in reward units (the critic predicts symlog values)
+            # returns in reward units (the critic predicts symlog values)
             v = symexp(val_buf)
-            adv = torch.zeros(T, N, S, device=dev)
-            g = torch.zeros(N, S, device=dev)
-            nxt = symexp(last_val)
-            for t in range(T - 1, -1, -1):
-                keep = 1.0 - done_buf[t]
-                delta = rew_buf[t] + gamma * nxt * keep - v[t]
-                g = delta + gamma * lam * keep * g
-                adv[t] = g
-                nxt = v[t]
+            adv = site_returns(rew_buf, v, symexp(last_val), done_buf, gamma, lam)
             ret = adv + v
         weight = valid.float()
         n_valid = weight.sum().clamp_min(1.0)
@@ -315,7 +336,7 @@ def main(argv=None):
                     old = logp_buf.reshape(T, N * S)[:, idx].reshape(-1)
                     A = adv_n.reshape(T, N * S)[:, idx].reshape(-1)
                     ratio = torch.exp(logp - old)
-                    pg = -(w * torch.min(ratio * A, ratio.clamp(1 - a.clip, 1 + a.clip) * A)).sum() / ws
+                    pg = policy_loss(logp, old, A, w, a.clip)
                     ent = (entropy * w).sum() / ws
                     kl = (w * ((ratio - 1) - torch.log(ratio.clamp_min(1e-9)))).sum().detach() / ws
                     loss_pi = pg - a.ent_coef * ent
@@ -323,8 +344,7 @@ def main(argv=None):
                 priv_b = p_buf[:, env_of].float()
                 value = critic(ob, priv_b, torch.eye(S, device=dev)[site_f[idx]].expand(T, B, S)).reshape(-1)
                 target = symlog(ret.reshape(T, N * S)[:, idx].reshape(-1))
-                mw = mem_f[:, idx].reshape(-1)                # the critic also learns the steps after a site is lost
-                vloss = (mw * (value - target).square()).sum() / mw.sum().clamp_min(1.0)
+                vloss = value_loss(value, target, mem_f[:, idx].reshape(-1))
                 loss = loss_pi + a.vf_coef * vloss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()

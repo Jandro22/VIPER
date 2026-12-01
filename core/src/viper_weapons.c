@@ -13,6 +13,7 @@ float viper_sc_flare_age[VIPER_MAX_JETS];
 #include "viper_sim.h"
 #include "viper_rf.h"
 #include "viper_sam.h"
+#include "viper_dlz_params.h"      /* the missile constants (MP) */
 
 #if !defined(__CUDACC__)
 /* showcase-only shared air-to-air envelope (viper_live.h): one set of Fox-2 / Fox-3 launch limits for the player and every
@@ -36,18 +37,6 @@ static int showcase_launch_ok(const ViperEnv* e, int jet, int weapon) {
     return off <= viper_showcase_cone(weapon) + 1e-3f && r <= viper_showcase_range(weapon, j->rb.pos, &e->jets[t]);
 }
 #endif
-
-typedef struct { float burn, boost_t, a_boost, a_sus, maxg, N, fov, fuse, pk, life; } MslParams;
-#define MP_SAM_REACH 6
-static const MslParams MP[7] = {
-    {0},
-    /* AMRAAM */ { 8.0f, 2.0f, 95.0f, 55.0f, 35.0f, 4.0f, 0.70f, 15.0f, 0.85f, 70.0f },
-    /* AIM-9X */ { 4.0f, 1.0f, 160.0f, 110.0f, 60.0f, 4.0f, 0.90f, 10.0f, 0.80f, 25.0f },
-    /* HARM   */ { 20.0f, 2.0f, 60.0f, 32.0f, 20.0f, 4.0f, 0.80f, 40.0f, 0.90f, 120.0f },
-    /* SAM    */ { 12.0f, 3.0f, 90.0f, 60.0f, 35.0f, 4.0f, 0.80f, 45.0f, 0.80f, 45.0f },
-    /* bomb   */ { 0 },
-    /* SAM, longer reach (VIPER_SAM_REACH) */ { 12.0f, 5.0f, 130.0f, 65.0f, 35.0f, 4.0f, 0.80f, 45.0f, 0.80f, 65.0f },
-};
 
 /* parameter row of a missile type under this env's ground-defence bits */
 static int msl_row(const ViperEnv* e, int type) { return type == MSL_SAM && (e->sam_doctrine & VIPER_SAM_REACH) ? MP_SAM_REACH : type; }

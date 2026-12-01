@@ -78,6 +78,14 @@ float viper_rf_radar_margin_db(const ViperEnv* e, int team, Vec3 radar, float ra
                                Vec3 target_vel, float rcs);
 /* a SAM site's fire-control (lambda X) or search (lambda VHF) radar against jet k */
 int viper_rf_sam_sees(const ViperEnv* e, const SamState* sm, int jet, float lambda);
+/* A helicopter rotor's blade flash: a blade broadside to the line of sight returns a short echo whose Doppler spreads up to
+ * the tip speed times the sine of the angle between the line of sight and the rotor axis.  It therefore stands clear of the
+ * ground clutter that hides a hovering airframe, except seen along the axis.  Detection margin (dB) of a flash of cross-
+ * section rcs at the hub: radar equation, terrain loss, clutter where the spread is inside the notch, jamming. */
+float viper_rf_rotor_margin_db(const ViperEnv* e, int team, Vec3 radar, float range_1m2, float lambda, Vec3 hub, Vec3 axis,
+                               float tip_speed, float rcs);
+/* chance that a dwell of dwell_s seconds holds a flash: blades flash once each per turn (twice with an odd number) */
+float viper_rf_rotor_flash_share(float dwell_s, int blades, float tip_speed, float radius);
 /* a passive receiver at `listener` hears an emitter at `source` whose one-way range is `reach` (free space) */
 int viper_rf_hears(const ViperEnv* e, Vec3 source, Vec3 listener, float reach, float lambda);
 /* metres of the segment a -> b inside the cloud deck */

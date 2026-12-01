@@ -1,5 +1,30 @@
 # Agent rules for this repository
 
+## Velocity
+
+### Proceed on a green light
+
+- When the bar set for a feature is met (for example, the new behaviour beats the do-nothing baseline), queue the Falcon
+  run in the same turn and keep working. Do not stop to ask for further confirmation sweeps.
+- Never leave local work idle while Falcon trains: submit the jobs, then start the next local milestone.
+- Still ask when the bar is not met, when a registered gate or its threshold would change, or when an action deletes,
+  publishes or overwrites something.
+
+### Two testing tiers
+
+- Dev loop, under 15 s: while building a feature, compile the CPU core and run only the targeted test (`test_sam`,
+  `test_rf`, `test_helo`, ...): `tools/dev_test.ps1 <test>`. Do not touch CUDA, the viewer or the release build until the
+  logic and numbers are settled.
+- Milestone gate, once, before the push: the C tests, the CUDA build and CPU/GPU match, C99 parity, the bit-identical
+  default trace if the core changed, and the viewer and release builds with their self-test.
+
+### Pre-registration
+
+- `train/prereg.yaml` changes only when a formal multi-seed benchmark recipe is locked, or when an interface value it pins
+  changes (`tests/test_iface_pin.py`). Record exploratory tuning and bug fixes in commit messages, including the measure of
+  an exploratory cluster run before it starts.
+- A registered gate is still never loosened without an amendment and fresh evaluation seeds.
+
 ## Execution and compute discipline
 
 These rules apply to every coding agent working here. They exist so that wall-clock time is not spent waiting.
