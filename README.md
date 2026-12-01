@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Jandro22/VIPER/actions/workflows/ci.yml/badge.svg)](https://github.com/Jandro22/VIPER/actions/workflows/ci.yml)
 
-A standalone C99 six-degree-of-freedom air-combat sim with a neural fighter pilot. The pilot is a 960 KB GRU network that flies the AI jets; you fly with War Thunder-style mouse aim, and the replay theater is inspired by Ace Combat.
+A standalone C99 six-degree-of-freedom air-combat sim with a neural fighter pilot. The pilot is a 2 MB neural network (a GRU core, about 507,000 weights) that flies the AI jets; you fly with War Thunder-style mouse aim, and the replay theater is inspired by Ace Combat.
 
 ![VIPER duel over the alpine cloud sea](docs/media/hero.jpg)
 
@@ -10,7 +10,7 @@ A standalone C99 six-degree-of-freedom air-combat sim with a neural fighter pilo
 
 **[Latest release: VIPER-v1.0.zip](https://github.com/Jandro22/VIPER/releases/latest)**
 
-The zip contains `VIPER.exe`, a single self-contained Windows program with the neural weights, fonts and sounds built in. Extract it and run `VIPER.exe`. Windows 10 or later, 64-bit, with an AVX2 processor.
+The zip contains `VIPER.exe`, a single self-contained Windows program with the neural weights, fonts and sounds built in. Extract it and run `VIPER.exe`. Windows 10 or later, 64-bit, with an AVX2 processor. The v1.0 release contains the first pilot; building from source gives the current, stronger one (see [Results](#results)).
 
 Windows SmartScreen may warn on first launch because the executable is not code-signed. To check the download, compare its hash with the one in the release notes:
 
@@ -20,96 +20,60 @@ Get-FileHash .\VIPER.exe -Algorithm SHA256
 
 ## Results
 
-One network flies all six missions. The table below is the pilot that ships with the game: it was trained once (one seed, 130.9 million decisions in 29 minutes) and evaluated greedily on 500 fixed seeds per cell. A later pilot that [passes the gates](#v3-the-registered-retry-passed) is not in the game. DR is the domain-randomisation scale: 0 is the nominal world, 1 is fully randomised. Figures are win or success rate in percent, with 95 % Wilson intervals on the network.
+One network flies all six missions. The pilot in the game (since 1 December 2026) is seed 3 of the arm `brain2` below, chosen on selection seeds that are not the ones scored here. Its own figures on the 500 registered evaluation seeds per cell, flown greedily. DR is the domain-randomisation scale: 0 is the nominal world, 1 is fully randomised. Figures are win or success rate in percent, with 95 % Wilson intervals on the network.
 
 | Mission | Network, DR 0 | Script, DR 0 | Network, DR 1 | Script, DR 1 | Random, DR 1 |
 |---|---|---|---|---|---|
-| Beyond visual range | 37.4 [33.3, 41.7] | 37.0 | **49.8** [45.4, 54.2] | 22.6 | 1.4 |
-| Within visual range | 59.2 [54.8, 63.4] | 58.4 | **42.6** [38.3, 47.0] | 31.8 | 1.0 |
-| Mixed | 77.2 [73.3, 80.7] | 75.4 | **69.8** [65.6, 73.7] | 62.6 | 10.8 |
-| Air-defence suppression | 94.8 [92.5, 96.4] | 97.0 | 95.4 [93.2, 96.9] | 96.8 | 54.8 |
-| Ground attack | 100.0 [99.2, 100.0] | 100.0 | 36.6 [32.5, 40.9] | **94.0** | 0.0 |
+| Beyond visual range | **93.8** [91.3, 95.6] | 37.0 | **82.6** [79.0, 85.7] | 22.6 | 1.4 |
+| Within visual range | **72.6** [68.5, 76.3] | 58.4 | **73.8** [69.8, 77.5] | 31.8 | 1.0 |
+| Mixed | **84.0** [80.5, 87.0] | 75.4 | **77.0** [73.1, 80.5] | 62.6 | 10.8 |
+| Air-defence suppression | 97.0 [95.1, 98.2] | 97.0 | 97.2 [95.4, 98.3] | 96.8 | 54.8 |
+| Ground attack | 100.0 [99.2, 100.0] | 100.0 | 94.8 [92.5, 96.4] | 94.0 | 0.0 |
 | Traffic and landing | 100.0 [99.2, 100.0] | 100.0 | 96.0 [93.9, 97.4] | 96.0 | 0.0 |
 
-"Script" is the hand-written pilot on the same interface and seeds; "Random" is a policy picking uniformly among the legal actions.
+"Script" is the hand-written pilot on the same interface and seeds; "Random" is a policy picking uniformly among the legal actions. The game still hands ground attack to the tactician, as it did for the earlier pilot.
 
-**The shipped pilot did not pass the pre-registered gates.** The gates were fixed in [`train/prereg.yaml`](train/prereg.yaml), where later amendments are recorded alongside the lines they replace.
+### The registered gates
 
-| Gate | Result | Threshold | Outcome |
-|---|---|---|---|
-| Air-defence suppression, normalised score, DR 1 | 0.976 | at least 0.864 | Pass |
-| No wasted or duplicate anti-radiation shots | 0 | 0 | Pass |
-| No regression, DR 1 win rate (traffic, BVR, WVR) | 96.0, 49.8, 42.6 % | at least 7.4, 5.6, 9.6 % | Pass |
-| Ground attack, normalised score, DR 1 | 0.389 | at least 0.532 | **Fail** |
-| BVR exchange ratio, normalised score, DR 0 | 0.714 | at least 0.810 | **Fail** |
-| Training seeds | 1 | 5 | **Fail** |
+The gates were fixed in [`train/prereg.yaml`](train/prereg.yaml), where later amendments are recorded alongside the lines they replace. Three arms have been scored against them:
 
-Limits on what these numbers show:
+| Gate (normalised: 0 random, 1 script) | Threshold | First shipped pilot | v3 | `brain2` |
+|---|---|---|---|---|
+| Air-defence suppression, DR 1 | at least 0.864 | 0.976 | 1.001 | 1.001 |
+| Ground attack, DR 1 | at least 0.532 | **0.389** | 0.988 | 1.018 |
+| BVR exchange ratio, DR 0 | at least 0.810 | **0.714** | 9.92 | 15.41 |
+| Wasted or duplicate anti-radiation shots | 0 | 0 | 0 | 0 |
+| DR 1 win rate, traffic / BVR / WVR, % | at least 7.4 / 5.6 / 9.6 | 96.0 / 49.8 / 42.6 | 94.4 / 67.0 / 63.6 | 96.0 / 77.2 / 72.7 |
+| Training seeds | 5 | **1** | 5 | 5 |
+| Outcome | | Not passed | Passed | Passed |
 
-- Robust ground attack was not learned. The network matches the script in the nominal world and falls far behind it under randomisation.
-- With one training seed there is no estimate of seed-to-seed variation.
-- Traffic scores equal the script's exactly, so they don't separate the network from the script.
-- The table was measured on 26 November 2026. The simulator has changed since, including added aircraft collision avoidance. Raw results are in [`results/final_eval.json`](results/final_eval.json).
+DR 1 win rates, mean over seeds (95 % interval over the five seeds):
 
-Reprint the table and gate outcomes from the raw results (needs the Python extension, NumPy and PyTorch):
+| Mission | `brain2` | v3 | First shipped pilot (one seed) | Script |
+|---|---|---|---|---|
+| Beyond visual range | 77.2 [73.0, 81.3] | 67.0 [60.3, 73.7] | 49.8 | 22.6 |
+| Within visual range | 72.7 [70.2, 75.1] | 63.6 [57.5, 69.7] | 42.6 | 31.8 |
+| Mixed | 75.8 [74.6, 77.1] | 74.8 [73.9, 75.7] | 69.8 | 62.6 |
+| Air-defence suppression | 96.9 [96.4, 97.3] | 96.8 [96.6, 97.0] | 95.4 | 96.8 |
+| Ground attack | 95.7 [95.0, 96.5] | 92.9 [88.3, 97.4] | 36.6 | 94.0 |
+| Traffic and landing | 96.0 | 94.4 [90.0, 98.9] | 96.0 | 96.0 |
+
+- **How much the `brain2` result shows.** Amendment 6 registered v3 before it was trained. Amendment 11 registered `brain2` after its five seeds had trained and after it had been compared with v3 on development seeds, so its evidence is weaker. It was then run once on the registered seeds, with the v3 thresholds unchanged.
+- **What differs.** `brain2` is v3 (a 192-wide GRU, a residual block, domain-randomisation prediction, per-mission critics and curricula, and a ground-attack student handed the controls gradually; [`train/configs/v3_final.yaml`](train/configs/v3_final.yaml)) plus four changes made together: 15 extra inputs (the mission and the bomb release geometry), mission conditioning, a layer-normalised GRU and an HL-Gauss critic. The gain cannot be attributed to any one of them.
+- **Cost.** 507,072 weights; 0.077 to 0.081 ms per decision at p99 in two runs, inside the 0.125 ms budget.
+- **Exchange ratios** vary widely between seeds (v3: 19.3, 9.5, 2.7, 9.9 and 3.0 against the script's 0.89), which is why the normalised scores are large.
+- **Training seeds** 10⁹ decisions each for v3 and `brain2`; the first shipped pilot had 130.9 million.
+- The first pilot's table was measured on 26 November 2026; raw results are in [`results/final_eval.json`](results/final_eval.json). The raw v3 and `brain2` results are not in the repository yet.
+
+Reprint the first pilot's table and gate outcomes (needs the Python extension, NumPy and PyTorch):
 
 ```powershell
 python train\eval_matrix.py --load results\final_eval.json --prereg train\prereg.yaml --rung unified
 ```
 
-### v3: the registered retry passed
+### Interface extension
 
-Amendment 6 in [`train/prereg.yaml`](train/prereg.yaml) registered a v3 pilot to retry the failed gates, with the same gates and evaluation as before. Five seeds of 10⁹ decisions each were trained, one checkpoint per seed was selected on separate selection seeds, and all five were evaluated once on the registered seeds (500 episodes per cell, 1 December 2026). Win or success rate in percent, mean over the five seeds with the lowest and highest seed:
-
-| Mission | v3, DR 0 | Script, DR 0 | v3, DR 1 | Script, DR 1 |
-|---|---|---|---|---|
-| Beyond visual range | 81.9 (71.2 to 92.4) | 37.0 | 67.0 (59.2 to 72.8) | 22.6 |
-| Within visual range | 63.9 (59.8 to 72.2) | 58.4 | 63.6 (57.2 to 70.4) | 31.8 |
-| Mixed | 83.4 (80.8 to 85.6) | 75.4 | 74.8 (74.0 to 75.8) | 62.6 |
-| Air-defence suppression | 97.0 (all 97.0) | 97.0 | 96.8 (96.6 to 97.0) | 96.8 |
-| Ground attack | 99.9 (99.4 to 100.0) | 100.0 | 92.9 (86.6 to 95.8) | 94.0 |
-| Traffic and landing | 97.5 (88.0 to 100.0) | 100.0 | 94.4 (88.0 to 96.2) | 96.0 |
-
-| Gate | Result | Threshold | Outcome |
-|---|---|---|---|
-| Air-defence suppression, normalised score, DR 1 | 1.001 | at least 0.864 | Pass |
-| No wasted or duplicate anti-radiation shots | 0 | 0 | Pass |
-| No regression, DR 1 win rate (traffic, BVR, WVR) | 94.4, 67.0, 63.6 % | at least 7.4, 5.6, 9.6 % | Pass |
-| Ground attack, normalised score, DR 1 | 0.988 | at least 0.532 | Pass |
-| BVR exchange ratio, normalised score, DR 0 | 9.92 | at least 0.810 | Pass |
-| Training seeds | 5 | 5 | Pass |
-
-- A normalised score is 0 for the random policy and 1 for the script. The exchange ratio's score is large because the script's own ratio is low (0.89); by seed the pilot's is 19.3, 9.5, 2.7, 9.9 and 3.0, so it varies widely between seeds.
-- It is well above the script beyond visual range, in the mixed mission and, under randomisation, within visual range (about 5 points above it there at DR 0). It matches the script in air-defence suppression and is slightly below it in ground attack at DR 1 and in traffic.
-- The game still ships the earlier pilot. The raw v3 results are not in the repository yet.
-
-The configuration is [`train/configs/v3_final.yaml`](train/configs/v3_final.yaml):
-
-- **Larger pilot:** a GRU 192 wide (was 128) and one residual LayerNorm block before the action heads, about 500,000 weights in total. That takes 0.078 ms per decision at p99, inside the 0.125 ms budget. Larger shapes were measured and miss it.
-- **DR prediction:** a training-only head that predicts the hidden randomisation (wind, mass, air density) from the pilot's memory.
-- **Per-mission critic:** one value head per mission, and a randomisation curriculum per mission that reaches full DR by halfway through the run.
-- **Ground attack:** the student flies a growing share of the episodes, then also learns from reward from 60% of the run onward.
-
-The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wide, optional float16 weights) and still loads every earlier file unchanged.
-
-### Interface extension (optional)
-
-The simulator now writes 15 extra inputs after the original 1,627: the mission, and for ground attack the bomb release geometry (fine along-track and cross-track error, time to release, whether the release point is past, and height against the 3,600 m floor). The original inputs, the actions and the shipped pilot are unchanged. A pilot trained with `--ext 1` reads the extra inputs and is exported as VNN5, whose header declares every input and output shape; the runtime refuses a file whose shapes differ from its own. `--init` with `--ext 1` widens an earlier pilot with zero weights, so it starts out choosing exactly the same actions.
-
-An exploratory candidate ("brain v2": these inputs, mission conditioning, a layer-normalised GRU and an HL-Gauss critic together) was trained on five seeds of 10⁹ decisions. On development seeds, not the registered ones, it was above v3 in win rate at DR 1 by 11.8 ± 6.1 points beyond visual range and 11.4 ± 9.8 within (paired over seeds, 95 %), with no mission measurably worse. Its shape (507,072 weights) takes 0.077 to 0.081 ms per decision at p99 in two runs, inside the 0.125 ms budget. Because four things changed at once, the gain cannot be attributed to any one of them.
-
-Amendment 11 then registered it as the arm `brain2`, with the v3 conditions unchanged. That registration is weaker than v3's: it came after the five seeds had trained and after the development comparison. It was run once on the registered seeds (1 December 2026) and **passed every gate**: normalised scores 1.001 for air-defence suppression (at least 0.864), 1.018 for ground attack (at least 0.532) and 15.41 for the exchange ratio (at least 0.810), no wasted shots, and DR 1 win rates of 96.0, 77.2 and 72.7% in traffic, beyond and within visual range. Win or success rate in percent, mean over five seeds with the 95% interval over seeds:
-
-| Mission | `brain2`, DR 0 | `brain2`, DR 1 | v3, DR 1 (mean) | Script, DR 1 |
-|---|---|---|---|---|
-| Beyond visual range | 88.7 [82.4, 94.9] | 77.2 [73.0, 81.3] | 67.0 | 22.6 |
-| Within visual range | 68.9 [66.2, 71.6] | 72.7 [70.2, 75.1] | 63.6 | 31.8 |
-| Mixed | 83.4 [82.2, 84.7] | 75.8 [74.6, 77.1] | 74.8 | 62.6 |
-| Air-defence suppression | 97.0 | 96.9 [96.4, 97.3] | 96.8 | 96.8 |
-| Ground attack | 100.0 | 95.7 [95.0, 96.5] | 92.9 | 94.0 |
-| Traffic and landing | 100.0 | 96.0 | 94.4 | 96.0 |
-
-The game still ships the earlier pilot.
+The simulator writes 15 extra inputs after the original 1,627: the mission, and for ground attack the bomb release geometry (fine along-track and cross-track error, time to release, whether the release point is past, and height against the 3,600 m floor). The original inputs and the actions are unchanged. A pilot trained with `--ext 1` reads the extra inputs and is exported as VNN5, whose header declares every input and output shape; the runtime refuses a file whose shapes differ from its own. `--init` with `--ext 1` widens an earlier pilot with zero weights, so it starts out choosing exactly the same actions. The C99 runtime still loads every earlier format (VNN3, VNN4) unchanged.
 
 `tests/test_nn_c99.py` checks every format against PyTorch, stage by stage: entity tokens, ownship encoding, attention result, memory, mission conditioning, each residual block and the outputs.
 
@@ -162,7 +126,7 @@ python train\uq_sweep.py recover --sweep build\uq\ref_bvr.json --truths 20 --epi
 - **`reference`** flies random draws from the priors as a reference set for recovery.
 - **`recover`** checks whether hidden parameters can be inferred back from what is observed (rejection ABC). It can use the outcomes alone, or the outcomes together with the kill-chain statistics (hit rate per side, detection and launch timing).
 
-Results from the laptop (512 seeds per screen; red flown by the tactician):
+Results from the laptop (512 seeds per screen; red flown by the tactician). They were measured with the first shipped pilot:
 
 - **CAS:** the neural pilot's gap is not a sensor problem.
   - None of the parameters affect the scripted pilot, and sensor noise, latency and datalink loss have exactly zero effect on either pilot.
@@ -189,16 +153,16 @@ Results from the laptop (512 seeds per screen; red flown by the tactician):
 
 ### Why the neural pilot misses its ground attacks
 
-Measured on 384 CAS episodes, with the scripted tactician asked what it would do at every decision of the neural pilot:
+This is about the first shipped pilot; the current one wins 94.8% of ground attacks at DR 1. Measured on 384 CAS episodes, with the scripted tactician asked what it would do at every decision of the neural pilot:
 
 - **It rarely starts anything new.** When the tactician would start a bomb request and the pilot has not, the pilot agrees on 3.0% of decisions (0.1% at 0.6 times visual range). Once it is requesting, it agrees on 100%. Starting an extension away from the target: 4.9%. Staying in one: 100%.
 - **It never sets up a second pass.** While extending, the tactician would turn back on 262,023 decisions, and the pilot did so on none. All 209 episodes without a release request ended at the 150 s time limit, still extending, 82 km away on average.
 - **Low starts decide it.** 216 of the 384 episodes start less than 2,000 m above the target. The pilot wins 12% of those (the tactician 92% of the same starts) and 81% of those starting above 3,600 m.
 - **With shorter visual range it asks too late.** At 0.6 times, the bomb's impact point was already past the target in 37 of the 49 episodes that armed it, and none of those released.
 
-How the shipped weights were trained ([`train/configs/v2_final.yaml`](train/configs/v2_final.yaml)) fits this. Ground attack was learnt by imitation only, with no reward signal, so reward shaping played no part. The observation includes the previous weapon and steering choices, and in tactician-flown episodes a bomb request starts on only 0.18% of decisions and an extension on 0.26%. "Repeat the last choice" is then almost always right in training. No training code has been changed.
+How those weights were trained ([`train/configs/v2_final.yaml`](train/configs/v2_final.yaml)) fits this. Ground attack was learnt by imitation only, with no reward signal, so reward shaping played no part. The observation includes the previous weapon and steering choices, and in tactician-flown episodes a bomb request starts on only 0.18% of decisions and an extension on 0.26%. "Repeat the last choice" is then almost always right in training. No training code has been changed.
 
-Hiding the previous choices from the shipped pilot while it flies (128 episodes, same measurements) does not fix this:
+Hiding the previous choices from that pilot while it flies (128 episodes, same measurements) does not fix this:
 
 | Previous-choice inputs | Won | Requested a bomb |
 |---|---|---|
@@ -305,7 +269,7 @@ The operator:
 
 - **Hiding no longer pays here.** Ambush against silence, paired: reward +1.44 ± 0.42. It stays ahead for any convoy weight above about 0.35.
 - **The ambush is not shown to beat the built-in sites.** It transmits less and spends fewer interceptors (3.6 against 4.4), but the paired reward difference is +0.14 ± 0.46. At 14 km it is +0.26 ± 0.45 and at 18 km +0.07 ± 0.45.
-- **Against the shipped neural pilot, silence still wins** (−0.83 against −1.42 for the ambush). That pilot destroys under 1% of an undefended convoy, so there is nothing to protect. Training therefore uses the scripted attacker.
+- **Against the first shipped pilot, silence still wins** (−0.83 against −1.42 for the ambush). That pilot destroys under 1% of an undefended convoy, so there is nothing to protect. Training therefore uses the scripted attacker.
 - **With the sites as the only target** (`--scenario sead`, the built-in doctrine's usual mission), silence also still wins; the ambush loses 79% of its sites against 95% for the built-in logic.
 
 ```powershell
@@ -438,7 +402,7 @@ Over the island, terrain line of sight is exact:
 ## Under the hood
 
 - **Simulation:** `core/` is `libviper`, a C99 library with the six-degree-of-freedom flight model, weapons, sensors and terrain. The viewer and the tests build on it directly.
-- **Pilot:** a 5 Hz GRU network with weights stored as `train/checkpoints/final/viper_pilot.bin`. The C99 implementation picks the same actions as the trained model in all 672 parity test cases (largest logit difference about 1e-5).
+- **Pilot:** a 5 Hz GRU network with weights stored as `train/checkpoints/final/viper_pilot.bin`. The C99 implementation picks the same actions as the trained model in all 672 parity test cases (largest logit difference about 2e-5).
 - **Flight control:** the FPEC and the flight control system live in `core/`, with envelope limits on dynamic pressure, angle of attack and G.
 - **Performance:** on the development machine (RTX 5060), uncapped frame time at 1440×810 was under 4.5 ms across the duel, spectate and replay views.
 

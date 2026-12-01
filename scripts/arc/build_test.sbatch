@@ -13,6 +13,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 scripts/build_linux.sh core python cuda test
 python tests/test_iface_pin.py
+python tests/test_nn_c99.py                                    # every file format, random weights
 python tests/test_nn_c99.py train/checkpoints/final/viper_pilot.pt | tee "$VIPER_RUN/logs/parity.txt"
 grep -q "C99 PARITY: PASS" "$VIPER_RUN/logs/parity.txt"
 python tests/test_cuda_env_equivalence.py 64 100

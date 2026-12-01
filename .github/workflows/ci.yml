@@ -67,6 +67,9 @@ jobs:
           python setup.py build_ext --inplace
           if ($LASTEXITCODE -ne 0) { throw "extension build failed" }
           Pop-Location
+          $out = python tests\test_nn_c99.py                                  # every file format, random weights
+          $out | Write-Host
+          if (-not ($out -match "C99 PARITY: PASS")) { throw "format parity failed" }
           $out = python tests\test_nn_c99.py train\checkpoints\final\viper_pilot.pt
           $out | Write-Host
           if (-not ($out -match "C99 PARITY: PASS")) { throw "parity failed" }
