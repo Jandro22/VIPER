@@ -384,6 +384,13 @@ __global__ void k_sam_rew(ViperEnv* envs, int n, float* out) {            // eac
     if (i < n)
         for (int s = 0; s < VIPER_SAM_AGENTS; s++) { out[(size_t)i * VIPER_SAM_AGENTS + s] = envs[i].sam_rew[s]; envs[i].sam_rew[s] = 0.0f; }
 }
+__global__ void k_sam_setup(ViperEnv* envs, int n, int sites, int harms, float eo) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { envs[i].def_sites = (uint8_t)sites; envs[i].def_harms = (uint8_t)harms; envs[i].sam_eo_m = eo; }
+}
+VEXPORT int viper_cuda_env_sam_setup(void* envs, int n, int sites, int harms, float eo, void* stream) {    // defended asset, optics
+    k_sam_setup<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, sites, harms, eo); return (int)cudaGetLastError();
+}
 VEXPORT unsigned viper_cuda_env_sam_schema(void) { return viper_sam_schema_hash(); }
 VEXPORT int viper_cuda_env_sam_external(void* envs, int n, int on, void* stream) {
     k_sam_external<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, on); return (int)cudaGetLastError();

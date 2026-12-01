@@ -241,26 +241,36 @@ Against a 1 kW self-protection jammer, a site's fire-control radar burns through
 
 ### Neural ground-defence operator (optional, not yet trained)
 
-`env.set_sam_external(True)` hands the sites to an outside decision maker, the way opposing jets can already be flown from outside. Once a second each site sees its own state, the aircraft its radar or a neighbour's holds (or only a bearing, if it is silent and the aircraft is transmitting), inbound anti-radiation missiles, the other sites and its own interceptors. It answers with a target, a radar mode (off, search, track), hold or launch, and an optional 5, 10 or 20 s shutdown ([`core/include/viper_sam.h`](core/include/viper_sam.h)). The built-in doctrine can answer in the same actions. The default sites and the pilot's interface are unchanged.
+`env.set_sam_external(True)` hands the sites to an outside decision maker, the way opposing jets can already be flown from outside. Once a second each site sees its own state, the aircraft it can place (by its own radar, a neighbour's, or its optical tracker; otherwise only a bearing, if the aircraft is transmitting), inbound anti-radiation missiles, the other sites and its own interceptors. It answers with a target, a radar mode (off, search, track), hold or launch, and an optional 5, 10 or 20 s shutdown ([`core/include/viper_sam.h`](core/include/viper_sam.h)). The built-in doctrine can answer in the same actions. The default sites and the pilot's interface are unchanged.
 
-- **Reward:** health taken from attacking aircraft, plus 0.5 per aircraft brought down, minus 1 per site lost and 0.05 per interceptor.
+Two more settings, both off by default:
+
+- **A defended convoy** (`env.set_defended_strike(3, 2)`): 1 to 3 sites stand 2 to 8 km from the target of a ground-attack episode, and the bombers also carry two anti-radiation missiles.
+- **An optical tracker** (`env.set_sam_optics(20000)`): a passive sensor that places aircraft within 20 km in clear sight, with the radar off. Its range is an assumption of this simulator. Without it a silent site has no range to anything, so it cannot choose when to light up.
+
+The operator:
+
+- **Reward:** health taken from attacking aircraft, plus 0.5 per aircraft brought down, minus 1 per site lost, 0.05 per interceptor, and up to 3 for the convoy's four armoured vehicles, shared by the episode's sites.
 - **Network:** the pilot's design at about 300,000 weights ([`train/models/sam_policy.py`](train/models/sam_policy.py)). It exports as a VNN5 `.bin` with its own schema hash, and `libviper` runs it (`viper_sam_think`).
-- **Training:** [`train/train_sam.py`](train/train_sam.py) imitates the doctrine first, then runs PPO against the scripted tactician and the shipped neural pilot, with the longer-reach interceptor, coast, handoff, the sensor physics and jammers in half the episodes. **No operator has been trained.**
-- **Checks:** `tests/test_sam.c` (observation, actions, rewards), `tests/test_sam_nn.py` (PyTorch against C99), the external-action case of `tests/test_cuda_env_equivalence.py`, and `tests/test_sam_train.py` (train, resume, export, evaluate).
+- **Training:** [`train/train_sam.py`](train/train_sam.py) imitates the doctrine first, then runs PPO on the defended convoy against the scripted tactician, with the longer-reach interceptor, coast, handoff, the sensor physics and jammers in half the episodes. **No operator has been trained.**
+- **Checks:** `tests/test_sam.c` (observation, actions, rewards, defended convoy), `tests/test_sam_nn.py` (PyTorch against C99), the external-action cases of `tests/test_cuda_env_equivalence.py`, and `tests/test_sam_train.py` (train, resume, export, evaluate).
 
-[`train/eval_sam.py`](train/eval_sam.py), 128 episodes on the same seeds against the scripted tactician:
+**Hand-written rules on the defended convoy.** The pop-up ambush ([`train/sam_rules.py`](train/sam_rules.py)) stays dark until an aircraft is within 16 km, then lights up, fires, and shuts down when an anti-radiation missile comes in. 128 episodes on the same seeds, scripted attacker:
 
-| Sites | Reward per episode | Sites lost | Blue jet lost | Interceptors per episode | Attack succeeded |
-|---|---|---|---|---|---|
-| Every radar off | −0.46 | 21% | 0.0% | 0 | 6% |
-| Built-in logic | −2.07 | 95% | 4.7% | 1.05 | 91% |
-| The same doctrine through the new actions | −2.11 | 96% | 3.9% | 1.11 | 92% |
+| Sites | Reward per episode | Convoy destroyed | Attack succeeded | Blue jet lost | Sites lost | Radar on |
+|---|---|---|---|---|---|---|
+| Every radar off | −2.95 | 98% | 94% | 0% | 0% | 0% |
+| Built-in logic | −1.64 | 44% | 32% | 41% | 39% | 54% |
+| The same doctrine through the new actions | −1.62 | 44% | 34% | 43% | 38% | 56% |
+| Pop-up ambush, 16 km | −1.51 | 44% | 36% | 48% | 40% | 34% |
 
-- **The new interface reproduces the built-in sites** to within the noise of this sample.
-- **With this reward, hiding beats fighting.** A transmitting site is usually destroyed and rarely hits anything, so training is likely to learn to stay silent. `--silence-cost` subtracts a penalty for every second a living site's radar is off; it is 0 by default. Choose it, or accept silence as the answer, before a long run.
+- **Hiding no longer pays here.** Ambush against silence, paired: reward +1.44 ± 0.42. It stays ahead for any convoy weight above about 0.35.
+- **The ambush is not shown to beat the built-in sites.** It transmits less and spends fewer interceptors (3.6 against 4.4), but the paired reward difference is +0.14 ± 0.46. At 14 km it is +0.26 ± 0.45 and at 18 km +0.07 ± 0.45.
+- **Against the shipped neural pilot, silence still wins** (−0.83 against −1.42 for the ambush). That pilot destroys under 1% of an undefended convoy, so there is nothing to protect. Training therefore uses the scripted attacker.
+- **With the sites as the only target** (`--scenario sead`, the built-in doctrine's usual mission), silence also still wins; the ambush loses 79% of its sites against 95% for the built-in logic.
 
 ```powershell
-python train\eval_sam.py --blue scripted --episodes 128
+python train\eval_sam.py --episodes 128
 ```
 
 ## Showcase

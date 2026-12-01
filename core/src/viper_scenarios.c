@@ -232,6 +232,22 @@ static void gen_air_combat(ViperEnv* e, int wvr) {
     e->max_ticks = 3000;
 }
 
+/* a ground-defence site at (x, y) with a randomised load, emission schedule and (domain randomisation) reach */
+static void place_sam(ViperEnv* e, int s, float x, float y) {
+    SamState* sm = &e->sams[s];
+    memset(sm, 0, sizeof(*sm));
+    sm->pos = v3(x, y, -(ground_msl(e, x, y) + 5.0f));
+    sm->alive = 1; sm->missiles = (uint8_t)(2 + viper_rnd(e) % 7u);
+    sm->state = (viper_rnd(e) & 1u) ? SAM_SEARCH : SAM_RADAR_OFF; sm->timer = viper_rndf(e, 0, 12);
+    if (e->dr_eff > 0.0f) {
+        sm->blink_on = viper_rndf(e, 7.0f, 22.0f); sm->blink_off = viper_rndf(e, 3.0f, 14.0f);
+        sm->blink_left = (sm->state == SAM_RADAR_OFF) ? sm->timer : sm->blink_on;
+        sm->range_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.72f, 1.28f) - 1.0f); sm->pk_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.7f, 1.2f) - 1.0f);
+        if (viper_rndf(e, 0.0f, 1.0f) >= e->dr_eff) sm->blink_off = 0.0f;
+    } else { sm->range_mult = sm->pk_mult = 1.0f; }
+    sm->target = -1; sm->emit_age = sm->state == SAM_RADAR_OFF ? 1000.0f : 0.0f;
+}
+
 static void gen_sead(ViperEnv* e) {
     int n = e->n_agents;
     e->n_jets = (uint8_t)n;
@@ -241,20 +257,9 @@ static void gen_sead(ViperEnv* e) {
     Vec3 c = v3(c_x, c_y, 0);
     if (VMAP_ON(e)) c = land_point(e, 0.0f, 0.0f, 9000.0f);          /* the defended area is the island; the package comes in from the sea */
     for (int s = 0; s < ns; s++) {
-        SamState* sm = &e->sams[s];
-        memset(sm, 0, sizeof(*sm));
         float x = c.x + viper_rndf(e, -12000, 12000), y = c.y + viper_rndf(e, -14000, 14000);
         if (VMAP_ON(e)) { Vec3 p = land_point(e, c.x, c.y, 12000.0f); x = p.x; y = p.y; }
-        sm->pos = v3(x, y, -(ground_msl(e, x, y) + 5.0f));
-        sm->alive = 1; sm->missiles = (uint8_t)(2 + viper_rnd(e) % 7u);
-        sm->state = (viper_rnd(e) & 1u) ? SAM_SEARCH : SAM_RADAR_OFF; sm->timer = viper_rndf(e, 0, 12);
-        if (e->dr_eff > 0.0f) {
-            sm->blink_on = viper_rndf(e, 7.0f, 22.0f); sm->blink_off = viper_rndf(e, 3.0f, 14.0f);
-            sm->blink_left = (sm->state == SAM_RADAR_OFF) ? sm->timer : sm->blink_on;
-            sm->range_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.72f, 1.28f) - 1.0f); sm->pk_mult = 1.0f + e->dr_eff * (viper_rndf(e, 0.7f, 1.2f) - 1.0f);
-            if (viper_rndf(e, 0.0f, 1.0f) >= e->dr_eff) sm->blink_off = 0.0f;
-        } else { sm->range_mult = sm->pk_mult = 1.0f; }
-        sm->target = -1; sm->emit_age = sm->state == SAM_RADAR_OFF ? 1000.0f : 0.0f;
+        place_sam(e, s, x, y);
     }
     e->sams_total = (uint16_t)ns;
     for (int i = 0; i < n; i++) {
@@ -295,7 +300,7 @@ static void gen_cas(ViperEnv* e) {
     /* curriculum: start close to the target run-in so the first bombs (immediate kill signal) come quickly */
     float ingress = e->curriculum_level == 0 ? 8500.0f : e->curriculum_level == 1 ? 11000.0f : e->curriculum_level == 2 ? 16000.0f : 25000.0f;
     int g = 0;
-    for (int k = 0; k < 4; k++, g++) {
+    for (int k = 0; k < VIPER_CAS_ARMOR; k++, g++) {
         /* A compact convoy gives the scripted single-pass teacher a tractable
            run while retaining randomized placement within the attack lane. */
         float along = ((float)k - 1.5f) * 50.0f + viper_rndf(e, -12.0f, 12.0f);
@@ -326,10 +331,27 @@ static void gen_cas(ViperEnv* e) {
         cas_start(e, c, alt, spd, &x, &y, &hdg);
         spawn_air(e, i, x, y, alt, hdg, spd, 0, 0, 2, 0, 4);
         randomize_combat_aircraft(e, &e->jets[i], 0, SCEN_CAS);
+        if (e->def_sites && e->def_harms) {                    /* a defended target: the bombers can shoot back at a radar */
+            JetState* j = &e->jets[i];
+            j->n_harm = (int16_t)e->def_harms; j->n_stores = (uint8_t)(j->n_stores + e->def_harms);
+            j->stores_kg += 360.0f * e->def_harms; j->mass += 360.0f * e->def_harms;
+            viper_jet_refresh(j, &e->world); viper_flcs_prime(j);
+        }
         agent_intent(e, i, MODE_CAS, c, alt + ground_msl(e, x, y), spd, 1);
     }
     if ((e->scenario_mode == SCEN_MIXED || e->scenario_mode == SCEN_SEAD_CAS) &&
         viper_rnd(e) % 100u < (uint32_t)(20 + 5 * e->curriculum_level)) add_mixed_bandits(e, c, SCEN_CAS);
+    if (e->def_sites) {                                        /* sites around the convoy, 2 to 8 km out */
+        const int max_sites = e->def_sites > VIPER_MAX_SAMS ? VIPER_MAX_SAMS : e->def_sites;
+        const int ns = 1 + (int)(viper_rnd(e) % (uint32_t)max_sites);
+        for (int s = 0; s < ns; s++) {
+            const float ang = viper_rndf(e, 0.0f, 6.2831853f), rr = viper_rndf(e, 2000.0f, 8000.0f);
+            float x = c.x + rr * cosf(ang), y = c.y + rr * sinf(ang);
+            if (VMAP_ON(e)) { Vec3 p = land_point(e, c.x, c.y, 8000.0f); x = p.x; y = p.y; }
+            place_sam(e, s, x, y);
+        }
+        e->sams_total = (uint16_t)ns;
+    }
     e->max_ticks = 3000;
 }
 
@@ -383,7 +405,7 @@ static void gen_cas_legacy(ViperEnv* e) {
     /* curriculum: start close to the target run-in so the first bombs (immediate kill signal) come quickly */
     float ingress = e->curriculum_level == 0 ? 8500.0f : e->curriculum_level == 1 ? 11000.0f : e->curriculum_level == 2 ? 16000.0f : 25000.0f;
     int g = 0;
-    for (int k = 0; k < 4; k++, g++) {
+    for (int k = 0; k < VIPER_CAS_ARMOR; k++, g++) {
         /* A compact convoy gives the scripted single-pass teacher a tractable
            run while retaining randomized placement within the attack lane. */
         float along = ((float)k - 1.5f) * 50.0f + viper_rndf(e, -12.0f, 12.0f);

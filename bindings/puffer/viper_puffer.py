@@ -181,6 +181,15 @@ class ViperVecEnv:
         """the sites act on set_sam_actions / sam_brain_actions instead of their built-in logic"""
         vb.set_sam_external(self._h, bool(on))
 
+    def set_defended_strike(self, sites=3, harms=2):
+        """from the next reset: 1 to `sites` ground-defence sites around the convoy of each ground-attack episode, the
+        attacking aircraft carrying `harms` anti-radiation missiles as well as bombs (0, 0 = off)"""
+        vb.set_defended_strike(self._h, int(sites), int(harms))
+
+    def set_sam_optics(self, range_m=20000.0):
+        """each site's passive electro-optical tracker, range in metres (0 = none)"""
+        vb.set_sam_optics(self._h, float(range_m))
+
     def sam_obs(self):
         """(observations [num_envs, SAM_AGENTS, SAM_OBS_DIM], masks [.., SAM_MASK_DIM]); observation value 30 = alive"""
         obs = np.zeros((self.num_envs, SAM_AGENTS, SAM_OBS_DIM), dtype=np.float32)

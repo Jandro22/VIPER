@@ -24,6 +24,10 @@ extern "C" {
 #define VIPER_SAM_LAUNCH_COST 0.05f   /* reward per interceptor fired */
 #define VIPER_SAM_KILL_BONUS  0.5f    /* on top of the health removed */
 #define VIPER_SAM_LOSS        1.0f    /* reward lost when the site is destroyed */
+/* reward lost when the whole defended asset (the armoured vehicles of a ground-attack episode's convoy) is destroyed, in
+ * proportion per vehicle; shared equally by the episode's sites, dead ones included (a team result: a site's share does not
+ * end with the site) */
+#define VIPER_SAM_ASSET_LOSS  3.0f
 
 /* put every site's held action back to the start state (search, no target) */
 void viper_sam_reset_actions(ViperEnv* e);
@@ -31,6 +35,9 @@ void viper_sam_reset_actions(ViperEnv* e);
 void viper_sam_external_site(ViperEnv* e, int s, float dt);
 /* what site s knows: 0 nothing of jet k, 1 search radar only, 2 fire-control radar */
 int  viper_sam_detects(const ViperEnv* e, int s, int k);
+/* does the site's passive electro-optical tracker (ViperEnv.sam_eo_m) hold jet k?  Needs range, a clear sight line and,
+ * with the cloud physics on, no cloud in the way; it works with the radar off and gives nothing away */
+int  viper_sam_optical(const ViperEnv* e, int s, int k);
 /* observation [VIPER_SAM_OBS_DIM] and action mask [VIPER_SAM_MASK_DIM] of site s (zeros and only-holding masks if dead) */
 void viper_sam_write_obs(const ViperEnv* e, int s, float* obs, unsigned char* mask);
 /* the scripted operator's decision for site s in the same actions [VIPER_SAM_BRANCHES]; reads the state, changes nothing */

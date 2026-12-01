@@ -1,11 +1,14 @@
 """train_sam.py - PPO for the ground-defence operator (models/sam_policy.py) on the GPU environment, Stage 6.
 
 Every site of every environment is an agent that decides once a second; the aircraft keep their 5 Hz and are flown by the
-scripted tactician, by the shipped neural pilot (frozen), or a mix of the two (one block of envs each).  A site's reward is
-the damage its interceptors do and the aircraft it brings down, minus its own loss and a small cost per interceptor
-(core/include/viper_sam.h).  The first --bc-iters iterations imitate the scripted doctrine said in the same actions.
-The sites use the longer-reach interceptor, coast-and-reacquire, multi-site handoff and the sensor physics, with the
-aircraft's noise jammers on in a share of the envs.
+scripted tactician, by the shipped neural pilot (frozen), or a mix of the two (one block of envs each).  --scenario strike
+(default): ground-attack episodes whose convoy the sites defend; sead: the sites are the target.  A site's reward is the
+damage its interceptors do and the aircraft it brings down, minus its own loss, a small cost per interceptor and its share
+of the convoy destroyed (core/include/viper_sam.h).  The share is a team result, so a destroyed site keeps receiving it:
+its later steps train the critic and the advantages of its earlier decisions, but not the policy.  The first --bc-iters
+iterations imitate the scripted doctrine said in the same actions.  The sites use the longer-reach interceptor,
+coast-and-reacquire, multi-site handoff, an optical tracker and the sensor physics, with the aircraft's noise jammers on in
+a share of the envs.
 
 Writes <out> (checkpoint), <out stem>.bin (the C99 file, float16) and <out stem>_resume.pt.  SIGTERM / SIGUSR1 save and
 stop; --resume continues (new episodes, cleared memory).
@@ -32,9 +35,10 @@ import resume  # noqa: E402
 NB = len(SAM_ACT_BINS)
 O_RADAR_OFF, O_MISSILES = 0, 4                      # ownship inputs: radar-off flag, interceptors left / 8
 SUB = 5                                             # simulator steps (5 Hz) per operator decision (1 Hz)
+CONVOY = 4.0                                        # armoured vehicles in a ground-attack convoy (viper_scenarios.c)
 # options that fix the shape or meaning of a saved run: --resume must repeat them
-FIXED = ("hidden", "blocks", "self_attn", "ln_gru", "envs", "horizon", "level", "blue", "blue_neural_frac", "blue_brain",
-         "doctrine", "rf", "jam_w", "jam_frac", "tau_h", "silence_cost", "seed")
+FIXED = ("hidden", "blocks", "self_attn", "ln_gru", "envs", "horizon", "scenario", "level", "def_sites", "harms", "optics_km",
+         "blue", "blue_neural_frac", "blue_brain", "doctrine", "rf", "jam_w", "jam_frac", "tau_h", "seed")
 
 
 def parse_args(argv=None):
@@ -52,7 +56,11 @@ def parse_args(argv=None):
     ap.add_argument("--ln-gru", type=int, default=0)
     # simulator and opponents
     ap.add_argument("--envs", type=int, default=4096)
-    ap.add_argument("--level", type=int, default=4, help="SEAD curriculum level")
+    ap.add_argument("--scenario", choices=("strike", "sead"), default="strike")
+    ap.add_argument("--level", type=int, default=4, help="curriculum level of the scenario")
+    ap.add_argument("--def-sites", type=int, default=3, help="strike: most sites around the convoy")
+    ap.add_argument("--harms", type=int, default=2, help="strike: anti-radiation missiles each bomber also carries")
+    ap.add_argument("--optics-km", type=float, default=20.0, help="range of the sites' optical tracker (0: none)")
     ap.add_argument("--blue", choices=("scripted", "neural", "mix"), default="mix", help="who flies the attacking aircraft")
     ap.add_argument("--blue-neural-frac", type=float, default=0.5, help="--blue mix: share of envs with the neural pilot")
     ap.add_argument("--blue-brain", default="train/checkpoints/final/viper_pilot.pt")
@@ -76,9 +84,6 @@ def parse_args(argv=None):
     ap.add_argument("--tau-h", type=float, default=120.0, help="discount horizon, seconds")
     ap.add_argument("--tau-lambda", type=float, default=20.0, help="GAE horizon, seconds")
     ap.add_argument("--clip", type=float, default=0.2)
-    ap.add_argument("--silence-cost", type=float, default=0.0,
-                    help="training only: subtracted per second a living site's radar is off (0: the simulator's reward alone, under "
-                         "which staying silent scores better than the scripted doctrine)")
     ap.add_argument("--ent-coef", type=float, default=0.01)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
@@ -127,8 +132,10 @@ def episode_tally(env, ended, tally):
         return
     m = env.metrics()[ended]
     col = lambda k: m[:, METRIC_NAMES.index(k)]
+    # share of the convoy destroyed (the armor_kills metric also counts the two flak units, see eval_sam.py)
+    asset = torch.where(col("armor_total") > 0, 1.0 - (col("armor_total") - col("armor_kills")) / CONVOY, 0.0)
     tally += torch.stack([torch.tensor(float(m.shape[0]), device=m.device), (col("blue_lost") > 0).float().sum(),
-                          col("sam_kills").sum(), col("sam_total").sum(), (col("success") > 0).float().sum()])
+                          col("sam_kills").sum(), col("sam_total").sum(), (col("success") > 0).float().sum(), asset.sum()])
 
 
 def main(argv=None):
@@ -150,8 +157,10 @@ def main(argv=None):
                              + ", ".join(f"{k} {saved['args'].get(k)!r} -> {vars(a).get(k)!r}" for k in differ))
     stop_request = resume.StopRequest()
 
-    env = GpuVecEnv(N, "sead", a.level, seed=a.seed * 11 + 5 + (saved["it"] * 104729 if saved else 0))
+    strike = a.scenario == "strike"
+    env = GpuVecEnv(N, "cas" if strike else "sead", a.level, seed=a.seed * 11 + 5 + (saved["it"] * 104729 if saved else 0))
     env.set_sam_doctrine(a.doctrine)
+    env.set_sam_setup(a.def_sites if strike else 0, a.harms if strike else 0, 1000.0 * a.optics_km)     # from the reset below
     if a.rf:
         # the jamming envs are spread over both blue-pilot blocks: every other block of 8 envs, by --jam-frac
         env.set_rf(a.rf)
@@ -179,7 +188,7 @@ def main(argv=None):
         it, decisions, minutes = saved["it"], saved["decisions"], saved["minutes"]
         print(f"resumed at iteration {it}, {decisions / 1e6:.2f} M site decisions, {minutes:.1f} min", flush=True)
     n_params = sum(p.numel() for p in net.parameters())
-    print(f"operator {n_params:,} weights; {N} envs x {S} site slots; blue: {a.blue} ({blue.n} envs neural); "
+    print(f"operator {n_params:,} weights; {N} {a.scenario} envs x {S} site slots; blue: {a.blue} ({blue.n} envs neural); "
           f"doctrine {a.doctrine}, rf {a.rf}, jammers in {a.jam_frac:.0%}", flush=True)
 
     site_id = torch.eye(S, device=dev).expand(N, S, S)
@@ -191,7 +200,9 @@ def main(argv=None):
     logp_buf, val_buf, rew_buf, off_buf = (torch.zeros(T, N, S, device=dev) for _ in range(4))
     done_prev = torch.zeros(T, N, S, device=dev)
     done_buf = torch.zeros(T, N, S, device=dev)
-    valid = torch.zeros(T, N, S, device=dev, dtype=torch.bool)
+    valid = torch.zeros(T, N, S, device=dev, dtype=torch.bool)       # a living site decides: trains the policy
+    member = torch.zeros_like(valid)                                 # a site of this episode, living or not: trains the critic
+    present = torch.zeros(N, S, device=dev, dtype=torch.bool)
     h = net.initial_state(N * S, dev)
     prev_done = torch.zeros(N, S, device=dev)
 
@@ -218,7 +229,7 @@ def main(argv=None):
         t0 = time.time()
         bc = it < a.bc_iters
         student = a.bc_beta_end * it / max(1, a.bc_iters - 1) if bc else 1.0
-        tally = torch.zeros(5, device=dev)
+        tally = torch.zeros(6, device=dev)
         launches = torch.zeros((), device=dev)
         h0 = h.clone()
         with torch.no_grad():
@@ -226,7 +237,8 @@ def main(argv=None):
             for t in range(T):
                 o, m = obs.half().float(), mask.clone()            # decide on exactly what the update will see
                 alive = o[..., SAM_O_ALIVE] > 0.5
-                o_buf[t], m_buf[t], p_buf[t], valid[t], done_prev[t] = o, m, priv, alive, prev_done
+                present |= alive
+                o_buf[t], m_buf[t], p_buf[t], valid[t], member[t], done_prev[t] = o, m, priv, alive, present, prev_done
                 h = h * (1.0 - prev_done.reshape(-1, 1))
                 core, h = net.step(o.reshape(N * S, -1), h)
                 act, _ = net.act(core, m.reshape(N * S, -1))
@@ -248,10 +260,11 @@ def main(argv=None):
                 obs, mask, priv = observe()
                 alive_next = obs[..., SAM_O_ALIVE] > 0.5
                 off_buf[t] = (alive_next & (obs[..., O_RADAR_OFF] > 0.5)).float()      # silent at the end of the second
-                done = ended.unsqueeze(1) | (alive & ~alive_next)
-                done_buf[t] = done.float()
-                prev_done = ended.unsqueeze(1).expand(-1, S).float()      # memory restarts with a new episode
-                fired = alive & ~done & (obs[..., O_MISSILES] < o[..., O_MISSILES] - 0.06)
+                over = ended.unsqueeze(1).expand(-1, S)
+                done_buf[t] = over.float()                 # the episode ends a site's returns, its own destruction does not
+                prev_done = over.float()                   # memory restarts with a new episode
+                present &= ~over
+                fired = alive & alive_next & ~over & (obs[..., O_MISSILES] < o[..., O_MISSILES] - 0.06)
                 launches += fired.sum()
             last_val = values(obs, priv)
             # generalised advantage estimation, returns in reward units (the critic predicts symlog values)
@@ -261,7 +274,7 @@ def main(argv=None):
             nxt = symexp(last_val)
             for t in range(T - 1, -1, -1):
                 keep = 1.0 - done_buf[t]
-                delta = rew_buf[t] - a.silence_cost * off_buf[t] + gamma * nxt * keep - v[t]
+                delta = rew_buf[t] + gamma * nxt * keep - v[t]
                 g = delta + gamma * lam * keep * g
                 adv[t] = g
                 nxt = v[t]
@@ -272,13 +285,13 @@ def main(argv=None):
         std_adv = torch.sqrt(((adv - mean_adv).square() * weight).sum() / n_valid)
         adv_n = (adv - mean_adv) / (std_adv + 1e-5)
 
-        # whole sequences (env, site) that hold at least one living decision
-        cols = torch.nonzero(valid.any(0).reshape(-1)).squeeze(1)
+        # whole sequences (env, site) that hold at least one decision of a site of its episode
+        cols = torch.nonzero(member.any(0).reshape(-1)).squeeze(1)
         stats = torch.zeros(4, device=dev)
         n_updates = 0
         flat = lambda x: x.reshape(T, N * S, *x.shape[3:])
         o_f, m_f, a_f, tch_f = flat(o_buf), flat(m_buf), flat(act_buf), flat(teach_buf)
-        w_f, d_f = flat(weight), flat(done_prev)
+        w_f, d_f, mem_f = flat(weight), flat(done_prev), flat(member.float())
         site_f = torch.arange(N * S, device=dev) % S
         for _ in range(a.epochs):
             perm = cols[torch.randperm(cols.numel(), device=dev)]
@@ -310,7 +323,8 @@ def main(argv=None):
                 priv_b = p_buf[:, env_of].float()
                 value = critic(ob, priv_b, torch.eye(S, device=dev)[site_f[idx]].expand(T, B, S)).reshape(-1)
                 target = symlog(ret.reshape(T, N * S)[:, idx].reshape(-1))
-                vloss = (w * (value - target).square()).sum() / ws
+                mw = mem_f[:, idx].reshape(-1)                # the critic also learns the steps after a site is lost
+                vloss = (mw * (value - target).square()).sum() / mw.sum().clamp_min(1.0)
                 loss = loss_pi + a.vf_coef * vloss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -326,14 +340,17 @@ def main(argv=None):
         minutes += dt / 60.0
         agree = ((act_buf == teach_buf).all(-1) & valid).sum().float() / n_valid
         pg, vloss, ent, kl = (stats / max(1, n_updates)).tolist()
-        ep, lost, kills, sites, ok = tally.tolist()
+        ep, lost, kills, sites, ok, asset = tally.tolist()
         row = {"it": it, "phase": "bc" if bc else "ppo", "decisions": decisions, "minutes": minutes, "sps": float(n_valid) / dt,
-               "rew_per_decision": float((rew_buf * weight).sum() / n_valid), "launch_rate": float(launches) / float(n_valid),
+               # every reward that reaches a site of the episode, per living decision
+               "rew_per_decision": float((rew_buf * member).sum() / n_valid), "launch_rate": float(launches) / float(n_valid),
+               "asset_destroyed": asset / max(1.0, ep),
                "radar_on": 1.0 - float((off_buf * weight).sum() / n_valid),
                "pg": pg, "vloss": vloss, "entropy": ent, "kl": kl, "agree_teacher": float(agree), "episodes": ep,
                "blue_lost_rate": lost / max(1.0, ep), "sites_lost_share": kills / max(1.0, sites), "blue_success": ok / max(1.0, ep)}
         print(f"it {it:5d} {row['phase']} {decisions / 1e6:8.3f} M  {row['sps']:7.0f}/s  rew {row['rew_per_decision']:+.4f}  "
-              f"blue lost {row['blue_lost_rate']:.3f}  sites lost {row['sites_lost_share']:.3f}  radar on {row['radar_on']:.2f}  "
+              f"asset {row['asset_destroyed']:.3f}  blue lost {row['blue_lost_rate']:.3f}  sites lost {row['sites_lost_share']:.3f}  "
+              f"radar on {row['radar_on']:.2f}  "
               f"launch {row['launch_rate']:.4f}  "
               f"agree {row['agree_teacher']:.3f}  pg {pg:+.4f} v {vloss:.4f} ent {ent:.3f} kl {kl:.4f}  ep {int(ep)}", flush=True)
         if a.log_jsonl:

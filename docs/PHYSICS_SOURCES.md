@@ -161,6 +161,11 @@ a model of any real system.
 Both are this simulator's own point-mass figures, measured with the site tracking throughout (closing and opening at
 250 m/s); neither describes a real missile. The pilots' scripted tactics were not changed for the longer reach.
 
+`set_sam_optics(range_m)` gives each site a passive electro-optical tracker: it places an aircraft inside that range with
+a clear line of sight (and, with the cloud deck, no cloud in the way), with the radar off and without emitting. It cannot
+guide a missile. The 20 km used by the ground-defence operator is an assumption of this simulator, with perfect position
+inside it and nothing outside; there is no night, haze or contrast model.
+
 ## Not modelled
 
 Multipath, atmospheric absorption, several edges in series, sea state, sidelobe clutter, range and Doppler blind zones,

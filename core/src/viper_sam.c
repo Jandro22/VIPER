@@ -46,6 +46,16 @@ int viper_sam_detects(const ViperEnv* e, int s, int k) {
     return viper_los_clear(&e->world, site_radar(sm), j->rb.pos) ? 2 : 0;
 }
 
+int viper_sam_optical(const ViperEnv* e, int s, int k) {
+    const SamState* sm = &e->sams[s];
+    if (e->sam_eo_m <= 0.0f || !sm->alive || k < 0 || k >= e->n_jets) return 0;
+    const JetState* j = &e->jets[k];
+    if (!j->alive || j->team == 1 || v3len(v3sub(j->rb.pos, sm->pos)) >= e->sam_eo_m) return 0;
+    if (viper_rf_on(e, VIPER_RF_CLOUD) &&
+        -2.0f * logf(fmaxf(viper_rf_optic_factor(e, site_radar(sm), j->rb.pos), 1.0e-30f)) > VIPER_RF_IR_LOSS) return 0;
+    return viper_los_clear(&e->world, site_radar(sm), j->rb.pos);
+}
+
 /* an anti-radiation missile guiding on site s that the site knows about (the scripted sites' rule); returns the missile
  * index or -1, the nearest first, skipping `skip` */
 static int inbound_arm(const ViperEnv* e, int s, int skip) {
@@ -140,8 +150,10 @@ void viper_sam_write_obs(const ViperEnv* e, int s, float* obs, unsigned char* ma
     if (arm >= 0)
         o[29] = sclip(v3len(v3sub(e->missiles[arm].pos, sm->pos)) / fmaxf(v3len(e->missiles[arm].vel), 50.0f) / 30.0f);
     o[30] = 1.0f;                                             /* alive */
+    o[31] = sclip(e->sam_eo_m / 40000.0f);
 
-    /* aircraft: slot = jet index.  Own radar, a networked site's track, or only a bearing from the jet's own transmissions */
+    /* aircraft: slot = jet index.  Own radar, a networked site's track or the optical tracker give the position; failing all
+     * three, only a bearing from the jet's own transmissions */
     for (int k = 0; k < e->n_jets && k < SAM_MAX_AIR; k++) {
         const JetState* j = &e->jets[k];
         if (!j->alive || j->team == 1) continue;
@@ -150,11 +162,12 @@ void viper_sam_write_obs(const ViperEnv* e, int s, float* obs, unsigned char* ma
         for (int q = 0; q < VIPER_MAX_SAMS && !net; q++)
             if (q != s && e->sams[q].alive && e->sams[q].state != SAM_RADAR_OFF) net = viper_sam_detects(e, q, k) > 0;
         const float r = v3len(v3sub(j->rb.pos, sm->pos));
+        const int eo = viper_sam_optical(e, s, k), placed = own || net || eo;
         int heard = 0;
-        if (!own && !net && j->radar_on && r <= SAM_HEAR_M)
+        if (!placed && j->radar_on && r <= SAM_HEAR_M)
             heard = viper_rf_on(e, VIPER_RF_RADAR) ? viper_rf_hears(e, j->rb.pos, site_radar(sm), SAM_HEAR_M, VIPER_RF_LAMBDA_X)
                                                     : viper_los_clear(&e->world, site_radar(sm), j->rb.pos);
-        if (!own && !net && !heard) continue;
+        if (!placed && !heard) continue;
         float* f = obs + VIPER_SAM_OWN_DIM + (VIPER_SAM_SLOT_AIR + k) * VIPER_SAM_ENT_DIM;
         f[0] = 1.0f; f[1 + SAMT_AIRCRAFT] = 1.0f;
         if (heard) {                                          /* a bearing and nothing else */
@@ -164,7 +177,7 @@ void viper_sam_write_obs(const ViperEnv* e, int s, float* obs, unsigned char* ma
             continue;
         }
         rel_features(sm, j->rb.pos, j->rb.vel, f);
-        f[18] = own == 2 ? 1.0f : 0.0f; f[19] = own == 1 ? 1.0f : 0.0f; f[20] = !own ? 1.0f : 0.0f;
+        f[18] = own == 2 ? 1.0f : 0.0f; f[19] = own == 1 ? 1.0f : 0.0f; f[20] = !own && net ? 1.0f : 0.0f; f[30] = eo ? 1.0f : 0.0f;
         f[22] = in_launch_range(e, sm, k) ? 1.0f : 0.0f; f[23] = viper_sam_in_envelope(e, sm, j, r) ? 1.0f : 0.0f;
         f[24] = radiating && sm->target == k ? 1.0f : 0.0f; f[25] = sclip(own_in_flight(e, s, k) / 4.0f);
         mask[VIPER_SAM_VM_TGT + VIPER_SAM_SLOT_AIR + k] = 1;

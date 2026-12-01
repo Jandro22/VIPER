@@ -1,5 +1,5 @@
 """test_sam_train.py - the ground-defence operator's whole path at a tiny budget (needs the Python binding and the CUDA env):
-imitation and PPO iterations against scripted and shipped neural pilots, --resume (and its refusal of changed options), the
+imitation and PPO iterations on the defended ground attack, --resume (and its refusal of changed options), the
 exported .bin in the C99 runtime against PyTorch, and an evaluation through the CPU simulator.  It checks that the path
 works, not that anything is learned.
 usage: python tests/test_sam_train.py"""
@@ -28,7 +28,7 @@ def run(args, limit=75):
     return subprocess.run([sys.executable, "-u"] + args, cwd=ROOT, capture_output=True, text=True, timeout=limit)
 
 
-train = [os.path.join("train", "train_sam.py"), "--config", os.path.join("train", "configs", "sam_ew.yaml"), "--envs", "128",
+train = [os.path.join("train", "train_sam.py"), "--config", os.path.join("train", "configs", "sam_ew.yaml"), "--blue", "mix", "--envs", "128",
          "--horizon", "24", "--bc-iters", "2", "--minibatches", "4", "--out", out, "--log-jsonl", log, "--total-decisions", "0",
          "--minutes", "0"]
 r = run(train + ["--iters", "100", "--session-iters", "3"])
@@ -59,9 +59,10 @@ print("\n".join(x for x in r.stdout.splitlines() if x.startswith("[") and "rejec
 check(r.returncode == 0 and "SAM C99 PARITY: PASS" in r.stdout, "the trained checkpoint, exported, is the same operator in C99")
 if r.returncode != 0:
     print(r.stdout[-2000:], r.stderr[-2000:])
-r = run([os.path.join("train", "eval_sam.py"), "--brain", brain, "--episodes", "32"])
+r = run([os.path.join("train", "eval_sam.py"), "--brain", brain, "--episodes", "32", "--operators", "ambush,neural"])
 print(r.stdout.strip())
-check(r.returncode == 0 and r.stdout.count("neural   vs") == 2, "evaluation against the scripted and the shipped neural pilot")
+check(r.returncode == 0 and r.stdout.count("neural   vs") == 2 and r.stdout.count("ambush   vs") == 2,
+      "evaluation of the ambush rule and the operator against the scripted and the shipped neural pilot")
 if r.returncode != 0:
     print(r.stderr[-3000:])
 print("SAM TRAINING PATH:", "PASS" if not fails else f"FAIL ({fails})")

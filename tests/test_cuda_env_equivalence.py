@@ -118,19 +118,24 @@ def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0, starts=False):
     return worst_s, max(worst_o, worst_x), worst_r, mask_bad, n_cmp, first_o
 
 
-def run_sam(level=4, seed=11):
+def run_sam(scn="sead", level=4, seed=11, defended=False):
     """ground-defence sites acting on external actions (longer reach, coast, handoff, all the sensor physics, blue jamming):
     every decision the site observations, masks, scripted actions and rewards of the GPU are compared with the host's on the
-    same state; free-running, the C core given the same actions."""
-    gpu = GpuVecEnv(N, "sead", level, seed=seed)
-    cpu = ViperVecEnv(N, 1, SCENARIOS["sead"], level, seed=seed, num_threads=8)
+    same state; free-running, the C core given the same actions.  defended: ground attack on a convoy the sites defend, with
+    their optical tracker and the bombers' anti-radiation missiles."""
+    gpu = GpuVecEnv(N, scn, level, seed=seed)
+    cpu = ViperVecEnv(N, 1, SCENARIOS[scn], level, seed=seed, num_threads=8)
     gpu.set_sam_doctrine(14); cpu.set_sam_doctrine(14)
     gpu.set_rf(15, jam_blue_w=200.0); cpu.set_rf(15, jam_blue_w=200.0)
     gpu.set_sam_external(True); cpu.set_sam_external(True)
+    if defended:                                                # takes effect at the next reset, which both do here
+        gpu.set_sam_setup(3, 2, 20000.0)
+        cpu.set_defended_strike(3, 2); cpu.set_sam_optics(20000.0)
+        gpu.set_dr_scale(1.0, reset=True); cpu.set_dr_scale(1.0, reset=True)
     torch.cuda.synchronize()
     sz = dll.viper_cuda_env_sizeof()
     host = aligned_envs(N, sz)
-    dll.viper_cuda_env_init_host(host.ctypes.data, N, seed, SCENARIOS["sead"], level)
+    dll.viper_cuda_env_init_host(host.ctypes.data, N, seed, SCENARIOS[scn], level)
     hb = dict(obs=np.zeros((N, OBS_DIM), np.float32), mask=np.zeros((N, MASK_DIM), np.uint8), act=np.zeros((N, NB), np.int32),
               rew=np.zeros(N, np.float32), term=np.zeros(N, np.uint8), trunc=np.zeros(N, np.uint8),
               fobs=np.zeros((N, OBS_DIM), np.float32), fmask=np.zeros((N, MASK_DIM), np.uint8), fpriv=np.zeros((N, PRIV_DIM), np.float32))
@@ -144,7 +149,7 @@ def run_sam(level=4, seed=11):
     live = np.ones(N, bool)
     n = bad_obs = bad_mask = bad_teach = bad_rew = 0
     free_o = free_r = 0.0
-    launches = hits = 0
+    launches = hits = asset = 0
     for s in range(STEPS * 8):                                 # long enough for interceptors to reach the aircraft
         o, m = gpu.sam_obs()
         t = gpu.sam_teacher()
@@ -175,7 +180,7 @@ def run_sam(level=4, seed=11):
         gr = gpu.sam_rewards(); torch.cuda.synchronize(); gr = gr.cpu().numpy()
         dll.viper_cuda_env_sam_rewards_host(host.ctypes.data, N, hr.ctypes.data)
         bad_rew += int((np.abs(gr - hr) > 1e-3).sum())
-        launches += int(((gr < -0.04) & (gr > -0.06)).sum()); hits += int((gr > 0.1).sum())
+        launches += int(((gr < -0.04) & (gr > -0.06)).sum()); hits += int((gr > 0.1).sum()); asset += int((gr < -0.2).sum())
         cr = cpu.sam_rewards()
         ended = (hb["term"] | hb["trunc"]).astype(bool)
         if s < CHECK and live.any():
@@ -183,10 +188,12 @@ def run_sam(level=4, seed=11):
         live &= ~ended
     cpu.close()
     frac = [x / max(1, n) for x in (bad_obs, bad_mask, bad_teach, bad_rew)]
-    ok = max(frac) <= 1e-3 and free_o <= 3e-2 and free_r <= 1e-3 and launches > 0 and hits > 0
-    print(f"[{'PASS' if ok else 'FAIL'}] {'sead+samext':16s} same-state over {n} site decisions, outlier share: observation {frac[0]:.1e}, mask "
+    ok = max(frac) <= 1e-3 and free_o <= 3e-2 and free_r <= 1e-3 and launches > 0 and (asset > 0 if defended else hits > 0)
+    name = scn + ("+defended" if defended else "") + "+samext"
+    print(f"[{'PASS' if ok else 'FAIL'}] {name:16s} same-state over {n} site decisions, outlier share: observation {frac[0]:.1e}, mask "
           f"{frac[1]:.1e}, scripted action {frac[2]:.1e}, reward {frac[3]:.1e} (limit 1e-3); free-running vs C core, first {CHECK}: "
-          f"obs diff {free_o:.2e}, reward diff {free_r:.2e}; launch-only reward steps {launches}, hit steps {hits}")
+          f"obs diff {free_o:.2e}, reward diff {free_r:.2e}; launch-only reward steps {launches}, hit steps {hits}, "
+          f"large-loss steps {asset}")
     return ok
 
 
@@ -205,5 +212,6 @@ for scn, island, doctrine, rf, starts in cases:
     print(f"[{'PASS' if ok else 'FAIL'}] {scn:16s} same-state:{nc[0] - nc[1]}/{nc[0]} env-decisions within tolerance (outliers {frac:.2e}, limit 1e-3; worst {ws:.2f} x tol) | "
           f"free-running vs C core, first {CHECK}: obs diff {wo:.2e} (tol 3e-2), reward diff {wr:.2e}, mask bytes differing {mb}; first obs divergence at decision {fo} of {STEPS}")
 fails += not run_sam()
+fails += not run_sam("cas", defended=True)
 print("CPU/CUDA EQUIVALENCE:", "PASS" if not fails else f"FAIL ({fails})")
 sys.exit(1 if fails else 0)

@@ -27,8 +27,8 @@ PRIV_DIM, AUX_DIM, N_METRICS = 220, 82, 27
 PRIVX_DIM = 80                       # optional privileged extension (viper_env_privx); not part of the schema
 
 # ground-defence operators (viper_sam.h): own interface and schema hash, one decision per site per second
-SAM_SCHEMA_HASH = 0x102F7288
-SAM_IFACE_VERSION = 1
+SAM_SCHEMA_HASH = 0xDB7C33D7
+SAM_IFACE_VERSION = 2                                     # 2: the optical tracker's inputs
 SAM_ACT_BINS = (17, 3, 2, 4)                              # target, radar (off search track), launch, shutdown (none 5 10 20 s)
 SAM_ACT_NAMES = ("tgt", "radar", "launch", "shut")
 SAM_N_LOGITS = sum(SAM_ACT_BINS)                          # 26

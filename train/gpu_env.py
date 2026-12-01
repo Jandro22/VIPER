@@ -44,7 +44,7 @@ def _lib():
             "viper_cuda_env_sam_teacher": [P, I, P, P], "viper_cuda_env_sam_act": [P, I, P, P],
             "viper_cuda_env_sam_rewards": [P, I, P, P], "viper_cuda_env_sam_obs_host": [P, I, P, P],
             "viper_cuda_env_sam_teacher_host": [P, I, P], "viper_cuda_env_sam_act_host": [P, I, P],
-            "viper_cuda_env_sam_rewards_host": [P, I, P],
+            "viper_cuda_env_sam_rewards_host": [P, I, P], "viper_cuda_env_sam_setup": [P, I, I, I, F, P],
         }
         for name, args in sig.items():
             getattr(d, name).argtypes = args
@@ -265,6 +265,10 @@ class GpuVecEnv:
             self.sam_teach = torch.zeros_like(self.sam_act)
             self.sam_rew = torch.zeros(*rows, device="cuda")
         self._chk(_lib().viper_cuda_env_sam_external(self._ptr(), self.n, 1 if on else 0, self.stream))
+
+    def set_sam_setup(self, sites=0, harms=0, optics_m=0.0):
+        """as ViperVecEnv.set_defended_strike and set_sam_optics, set together; from each env's next episode"""
+        self._chk(_lib().viper_cuda_env_sam_setup(self._ptr(), self.n, int(sites), int(harms), float(optics_m), self.stream))
 
     def sam_obs(self):
         """(observations, masks) of every site slot; observation value SAM_O_ALIVE is 1 for a living site"""

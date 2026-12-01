@@ -169,7 +169,7 @@ enum {
 
 /* ---- ground-defence operator interface (viper_sam.h): one decision per site per second.  A brain for it uses the same
  * network and file format as the pilot, with its own schema hash, so neither can be loaded as the other. ---- */
-#define VIPER_SAM_IFACE_VERSION 1
+#define VIPER_SAM_IFACE_VERSION 2   /* 2: the optical tracker's inputs (ownship 31, entity 30) */
 #define VIPER_SAM_AGENTS   6                 /* VIPER_MAX_SAMS */
 #define VIPER_SAM_OWN_DIM  32
 #define VIPER_SAM_ENT_DIM  32                /* [0] valid, [1..8] type one-hot, as the pilot's entity slots */

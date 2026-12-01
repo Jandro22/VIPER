@@ -4,6 +4,7 @@
  *   2. the executor: search, track, launch, a new target, shutdown, silence
  *   3. the scripted doctrine said in the same actions
  *   4. rewards: interceptor spent, damage done, site lost
+ *   5. the optical tracker, and ground attack on a defended convoy
  * Run from the repository root: build\test_sam.exe */
 #include <stdio.h>
 #include <string.h>
@@ -158,9 +159,56 @@ static void test_rewards(void) {
     CHECK(e.sam_act[SA_TGT] == VIPER_NONE_SLOT && e.sam_act[SA_RADAR] == SAMR_SEARCH && !e.sam_act[SA_LAUNCH], "a new episode starts searching");
 }
 
+static void drop_bomb(Vec3 at) {
+    MissileState* b = &e.missiles[0];
+    memset(b, 0, sizeof *b);
+    b->active = 1; b->type = MSL_BOMB; b->owner = 0; b->target = ENT_NONE; b->pos = v3add(at, v3(0, 0, -2.0f)); b->vel = v3(0, 0, 100.0f);
+    viper_weapons_step(&e, DT);
+}
+
+static void test_defended_asset(void) {
+    printf("[optical tracker and defended convoy]\n");
+    fresh(); place(0, 12000.0f, 0.0f, 3000.0f, 180.0f); e.sams[0].state = SAM_RADAR_OFF; e.sams[0].timer = 0.0f; e.jets[0].radar_on = 0;
+    viper_sam_write_obs(&e, 0, so, sm_);
+    CHECK(entity(0)[0] == 0.0f, "dark site, silent jet, no tracker: nothing");
+    e.sam_eo_m = 20000.0f;
+    viper_sam_write_obs(&e, 0, so, sm_);
+    CHECK(entity(0)[0] == 1.0f && entity(0)[30] == 1.0f && entity(0)[21] == 0.0f && fabsf(entity(0)[9] - 0.155f) < 0.01f &&
+          sm_[VIPER_SAM_VM_TGT + 0] && so[31] == 0.5f, "the optical tracker places it with the radar off, and it may be targeted");
+    e.jets[1].radar_on = 0; viper_sam_write_obs(&e, 0, so, sm_);
+    CHECK(!viper_sam_optical(&e, 0, 1) && entity(1)[0] == 0.0f, "a silent jet beyond the tracker's range: nothing");
+    command(0, SAMR_TRACK, 1, 0); run(4.6f);
+    CHECK(e.sams[0].missiles == 7, "lighting up on it from dark: a launch within 4.6 s");
+
+    memset(&e, 0, sizeof e);
+    e.observations = obs; e.masks = mask; e.actions = act; e.rewards = rew; e.terminals = term; e.truncations = trunc_;
+    viper_env_init(&e, 99u, 1, SCEN_CAS, 4);
+    int sites = 0, harms0 = e.jets[0].n_harm;
+    CHECK(e.sams_total == 0 && harms0 == 0, "by default ground attack has no sites and no anti-radiation missiles");
+    e.def_sites = 3; e.def_harms = 2; e.next_episode_seed = 99u; e.next_episode_level = 4; viper_env_reset(&e);
+    for (int s = 0; s < VIPER_MAX_SAMS; s++) sites += e.sams[s].alive;
+    CHECK(sites >= 1 && sites <= 3 && sites == e.sams_total && e.jets[0].n_harm == 2 && e.jets[0].n_bomb > 0,
+          "defended: %d sites, the bomber carries %d bombs and %d anti-radiation missiles", sites, e.jets[0].n_bomb, e.jets[0].n_harm);
+    int armor = -1, flak = -1;
+    for (int g = 0; g < VIPER_MAX_GROUND; g++) {
+        if (armor < 0 && e.ground[g].alive && e.ground[g].type == GU_HOSTILE_ARMOR) armor = g;
+        if (flak < 0 && e.ground[g].alive && e.ground[g].type == GU_HOSTILE_AAA) flak = g;
+    }
+    float far_m = 1.0e9f;
+    for (int s = 0; s < sites; s++) far_m = fminf(far_m, v3len(v3sub(e.sams[s].pos, e.ground[armor].pos)));
+    CHECK(far_m < 9000.0f, "the nearest site stands %.1f km from the convoy", far_m / 1000.0f);
+    memset(e.sam_rew, 0, sizeof e.sam_rew);
+    e.ground[flak].pos.x += 500.0f; drop_bomb(e.ground[flak].pos);
+    CHECK(!e.ground[flak].alive && e.sam_rew[0] == 0.0f, "a flak unit is not the asset");
+    e.ground[armor].pos.y += 700.0f; drop_bomb(e.ground[armor].pos);
+    int equal = 1; for (int s = 1; s < sites; s++) equal &= e.sam_rew[s] == e.sam_rew[0];
+    CHECK(!e.ground[armor].alive && equal && fabsf(e.sam_rew[0] * sites + VIPER_SAM_ASSET_LOSS / 4.0f) < 1e-5f,
+          "one of four vehicles: the sites together lose %.2f, shared equally", -e.sam_rew[0] * sites);
+}
+
 int main(void) {
     printf("ground-defence interface (observation %d, mask %d, schema %08x)\n", VIPER_SAM_OBS_DIM, VIPER_SAM_MASK_DIM, viper_sam_schema_hash());
-    test_obs(); test_executor(); test_doctrine(); test_rewards();
+    test_obs(); test_executor(); test_doctrine(); test_rewards(); test_defended_asset();
     printf(fails ? "FAILED: %d\n" : "all ok\n", fails);
     return fails != 0;
 }

@@ -357,6 +357,35 @@ sam_decisions_per_seed: 300000000
 sam_eval_seed_base: 7300019
 sam_eval_episodes: 1024
 
+# ===================================================================================================================
+# AMENDMENT 10 - 2026-11-30.  Revises amendment 9's operator before any training run of it.  No gate, reference, threshold
+# or evaluation setting of the pilot changed.  Requested by the project owner, after amendment 9's measurement that silent
+# sites outscore the doctrine.
+#
+# Changes (all off by default in the simulator): ground-attack episodes whose convoy 1 to 3 sites defend, 2 to 8 km out,
+# the bombers carrying 2 anti-radiation missiles; a passive optical tracker on each site, 20 km (an assumption of this
+# simulator), which changes what two observation values mean (interface version 2, new schema hash); and a reward term of
+# 3 for the convoy's four armoured vehicles, in proportion, shared by the episode's sites, destroyed ones included.
+# sam_ew.yaml trains on this against the scripted tactician only: the shipped neural pilot destroys under 1 % of an
+# undefended convoy.  The silence cost is not used.
+#
+# The weight of 3 was set before the first measurement.  Two errors in the first implementation (flak units counted as part
+# of the asset, then empty ground slots counted as vehicles) were found and fixed after seeing tables from it; the weight
+# was not changed.
+#
+# Measured before any training (development seed base 900000, 128 episodes per row, scripted attacker): reward per episode
+# silent -2.95, built-in logic -1.64, pop-up ambush at 16 km -1.51 (train/sam_rules.py).  Paired: ambush - silent +1.44
+# +-0.42, ambush - built-in +0.14 +-0.46.  The condition the owner set for queuing - the ambush beating both silence and
+# the built-in logic - is therefore not met, and no run is queued.
+#
+# Measure, if a run is queued (exploratory): as amendment 9, with train/eval_sam.py's default scenario (the defended
+# convoy), on seed base 7300019, adding the convoy share destroyed and the ambush rule's rows.
+iface_sam_schema_hash: 0xdb7c33d7
+sam_eo_range_km: 20
+sam_defended_sites: 3
+sam_attacker_harms: 2
+sam_asset_weight: 3.0
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000

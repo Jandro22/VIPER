@@ -254,6 +254,9 @@ static void detonate_bomb(ViperEnv* e, const MissileState* m) {
         if (dx * dx + dy * dy < BOMB_RADIUS * BOMB_RADIUS) {
             u->alive = 0;
             e->ev[m->owner] += (u->type == GU_FRIENDLY_TROOPS) ? -1.0f : 0.3f;
+            if (u->type == GU_HOSTILE_ARMOR)                              /* the asset the sites defend: every site answers */
+                for (int s = 0; s < e->sams_total && s < VIPER_MAX_SAMS; s++)
+                    e->sam_rew[s] -= VIPER_SAM_ASSET_LOSS / ((float)VIPER_CAS_ARMOR * (float)e->sams_total);
         }
     }
     for (int s = 0; s < VIPER_MAX_SAMS; s++) {

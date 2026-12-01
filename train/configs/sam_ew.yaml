@@ -1,11 +1,15 @@
-# Stage 6: the neural ground-defence operator (train/train_sam.py).  One decision per site per second; the attacking
-# aircraft are frozen: half the envs the scripted tactician, half the shipped neural pilot.
+# Stage 6: the neural ground-defence operator (train/train_sam.py).  One decision per site per second.  Ground-attack
+# episodes: 1 to 3 sites defend a convoy; the bombers also carry two anti-radiation missiles.  Not yet queued (see
+# train/prereg.yaml, amendment 10).
 name: sam_ew
 envs: 4096
 horizon: 64
+scenario: strike
 level: 4
-blue: mix
-blue_neural_frac: 0.5
+def_sites: 3
+harms: 2
+optics_km: 20         # the sites' passive electro-optical tracker
+blue: scripted        # the shipped neural pilot rarely destroys a convoy, which would teach the sites to hide
 doctrine: 14          # coast-and-reacquire 2, multi-site handoff 4, longer-reach interceptor 8
 rf: 15                # terrain diffraction, radar equation, noise jamming, cloud
 jam_w: 1000
@@ -14,6 +18,5 @@ hidden: 192           # about 300,000 weights
 blocks: 0
 bc_iters: 60          # imitate the scripted doctrine first
 bc_beta_end: 0.5
-silence_cost: 0.0     # the simulator's reward alone; see the README before launching
 total_decisions: 300000000
 minutes: 2800         # a stop in case the cluster is slow; both limits count over all sessions

@@ -190,6 +190,7 @@ typedef struct {
 } SamState;
 
 enum { GU_HOSTILE_ARMOR = 0, GU_HOSTILE_AAA, GU_FRIENDLY_TROOPS };
+#define VIPER_CAS_ARMOR 4        /* armoured vehicles in a ground-attack convoy: destroying them all is the mission */
 typedef struct { Vec3 pos; uint8_t type, alive; } GroundUnit;
 
 enum { ATC_HOLD_SHORT = 0, ATC_CLEARED_TAKEOFF, ATC_CLIMB_DEPARTURE, ATC_PATTERN_ENTRY,
@@ -475,6 +476,10 @@ typedef struct ViperEnv {
     uint8_t  sam_external;
     int32_t  sam_act[VIPER_MAX_SAMS * 4];          /* per site: target slot, radar mode, launch, shutdown length */
     float    sam_rew[VIPER_MAX_SAMS];
+    /* a defended asset for the operators to protect, and their passive sensor; all zero = off */
+    uint8_t  def_sites;                            /* ground attack: 1 to this many sites defend the convoy */
+    uint8_t  def_harms;                            /* ... and each attacking aircraft also carries this many anti-radiation missiles */
+    float    sam_eo_m;                             /* range of each site's electro-optical tracker, m (0 = none) */
 } ViperEnv;
 
 /* ground-defence behaviour bits (ViperEnv.sam_doctrine) */

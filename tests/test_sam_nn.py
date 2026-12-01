@@ -24,18 +24,24 @@ NB, N_ENVS, DECISIONS = len(SAM_ACT_BINS), 48, 90
 
 
 def frames():
-    """site observations of scripted SEAD episodes with the long-reach interceptor, coasting, handoff and the radar physics"""
-    env = lib.ViperVecEnv(N_ENVS, 1, "sead", 4, seed=11, num_threads=4)
-    env.set_sam_doctrine(14); env.set_rf(15, jam_blue_w=1000.0); env.set_sam_external(True); env.reset()
+    """site observations of scripted SEAD and defended ground-attack episodes with the long-reach interceptor, coasting,
+    handoff and the radar physics, the ground-attack ones with the optical tracker"""
+    envs = [lib.ViperVecEnv(N_ENVS // 2, 1, name, 4, seed=11, num_threads=4) for name in ("sead", "cas")]
+    envs[1].set_sam_optics(20000.0); envs[1].set_defended_strike(3, 2)
+    for env in envs:
+        env.set_sam_doctrine(14); env.set_rf(15, jam_blue_w=1000.0); env.set_sam_external(True); env.reset()
     out = []
     for k in range(DECISIONS):
-        obs, mask = env.sam_obs()
         if k % 3 == 0:
-            out.append((obs.reshape(-1, SAM_OBS_DIM), mask.reshape(-1, SAM_MASK_DIM)))
-        env.set_sam_actions(env.sam_teacher())
-        for _ in range(5):
-            env.step(env.teacher_actions())
-    env.close()
+            both = [env.sam_obs() for env in envs]
+            out.append((np.concatenate([o.reshape(-1, SAM_OBS_DIM) for o, _ in both]),
+                        np.concatenate([m.reshape(-1, SAM_MASK_DIM) for _, m in both])))
+        for env in envs:
+            env.set_sam_actions(env.sam_teacher())
+            for _ in range(5):
+                env.step(env.teacher_actions())
+    for env in envs:
+        env.close()
     return out
 
 
@@ -44,7 +50,9 @@ alive = sum(int(o[:, 30].sum()) for o, _ in FRAMES)
 targets = sum(int(m[:, :16].any(1).sum()) for _, m in FRAMES)
 launch = sum(int(m[:, 21:53:2].any(1).sum()) for _, m in FRAMES)
 print(f"{len(FRAMES)} frames: {alive} live site observations, {targets} with a legal target, {launch} with a legal launch")
-assert alive > 200 and targets > 100 and launch > 10, "the frames do not exercise the interface"
+optical = sum(int((o[:, 32 + 30:32 + 8 * 32:32] > 0.5).any(1).sum()) for o, _ in FRAMES)
+print(f"  {optical} site observations with an optical contact")
+assert alive > 200 and targets > 100 and launch > 10 and optical > 20, "the frames do not exercise the interface"
 fails = 0
 
 

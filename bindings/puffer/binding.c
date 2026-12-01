@@ -639,6 +639,24 @@ static PyObject* py_set_sam_external(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+/* set_defended_strike(handle, sites, harms): from the next reset, 1 to `sites` sites defend the convoy of every
+ * ground-attack episode, and each attacking aircraft also carries `harms` anti-radiation missiles (0, 0 = off) */
+static PyObject* py_set_defended_strike(PyObject* self, PyObject* args) {
+    PyObject* cap; int sites, harms; if (!PyArg_ParseTuple(args, "Oii", &cap, &sites, &harms)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    if (sites < 0 || sites > VIPER_MAX_SAMS || harms < 0 || harms > 4) { PyErr_SetString(PyExc_ValueError, "sites 0..6, harms 0..4"); return 0; }
+    for (int i = 0; i < v->n_envs; i++) { v->envs[i].def_sites = (uint8_t)sites; v->envs[i].def_harms = (uint8_t)harms; }
+    Py_RETURN_NONE;
+}
+
+/* set_sam_optics(handle, range_m): the sites' passive electro-optical tracker (0 = none); applies at once */
+static PyObject* py_set_sam_optics(PyObject* self, PyObject* args) {
+    PyObject* cap; float r; if (!PyArg_ParseTuple(args, "Of", &cap, &r)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) v->envs[i].sam_eo_m = r;
+    Py_RETURN_NONE;
+}
+
 /* sam_obs(handle, obs float32[.., VIPER_SAM_OBS_DIM], mask uint8[.., VIPER_SAM_MASK_DIM]) */
 static PyObject* py_sam_obs(PyObject* self, PyObject* args) {
     PyObject* cap; Py_buffer bo, bm; if (!PyArg_ParseTuple(args, "Ow*w*", &cap, &bo, &bm)) return 0;
@@ -916,6 +934,8 @@ static PyMethodDef methods[] = {
     { "set_sam_doctrine", py_set_sam_doctrine, METH_VARARGS, "set_sam_doctrine(handle, bits, coast_s=0)" },
     { "set_rf", py_set_rf, METH_VARARGS, "set_rf(handle, flags, notch, clutter, jam_blue, jam_red, sidelobe, base, top, beta, eccm)" },
     { "set_sam_external", py_set_sam_external, METH_VARARGS, "set_sam_external(handle, on)" },
+    { "set_defended_strike", py_set_defended_strike, METH_VARARGS, "set_defended_strike(handle, sites, harms)" },
+    { "set_sam_optics", py_set_sam_optics, METH_VARARGS, "set_sam_optics(handle, range_m)" },
     { "sam_obs", py_sam_obs, METH_VARARGS, "sam_obs(handle, obs, mask)" },
     { "sam_teacher", py_sam_teacher, METH_VARARGS, "sam_teacher(handle, out)" },
     { "set_sam_actions", py_set_sam_actions, METH_VARARGS, "set_sam_actions(handle, act)" },
