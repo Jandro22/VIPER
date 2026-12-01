@@ -329,6 +329,34 @@ iface_ext_dim: 15
 ablation_seeds: 3
 ablation_decisions_per_seed: 200000000
 
+# ===================================================================================================================
+# AMENDMENT 9 - 2026-11-30.  A second interface and an exploratory registration, made BEFORE any training run that uses
+# them.  No gate, reference, threshold or evaluation setting changed.  Requested by the project owner.
+#
+# Ground-defence operator (core/include/viper_sam.h, train/train_sam.py, train/configs/sam_ew.yaml): one decision per site
+# per second, its own observation, mask, actions and schema hash.  The pilot's interface and every pilot brain are
+# unchanged, and the sites keep their built-in logic unless an environment asks otherwise.  Training reward: health taken
+# from attacking aircraft by the site's interceptors, plus 0.5 per aircraft brought down, minus 1 per site lost, minus 0.05
+# per interceptor fired.
+#
+# Measured before any training (development seed base 900000, 128 episodes, scripted blue pilot, longer reach, coast,
+# handoff, sensor physics, jammers in half): with every radar off the reward per episode is -0.46 (21 % of sites lost),
+# against -2.07 for the built-in logic and -2.11 for the same doctrine in the operator's actions (95 to 96 % lost).  Silence
+# outscores the doctrine, so a gain in this reward alone is not evidence of a better defence.  sam_ew.yaml keeps the reward
+# as specified (silence_cost 0); changing it before the first run needs a note here.
+#
+# Measure, fixed before any run (exploratory, not a gate): train/eval_sam.py on seed base 7300019, 1024 episodes per cell,
+# paired on episode seeds against the scripted operator, against the scripted tactician and the shipped neural pilot:
+# site reward, aircraft lost, sites lost and the share of site-seconds with the radar on, per training seed, with the
+# silent rows alongside.  A pass, if one is ever claimed, needs its own amendment and fresh seeds.
+iface_sam_schema_hash: 0x102f7288
+iface_sam_obs_dim: 544
+iface_sam_mask_dim: 58
+sam_seeds: 3
+sam_decisions_per_seed: 300000000
+sam_eval_seed_base: 7300019
+sam_eval_episodes: 1024
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000

@@ -470,6 +470,11 @@ typedef struct ViperEnv {
     ViperCasStart cas;                             /* ground-attack training starts; all zero = off */
     float    cas_eye;                              /* this episode's drawn visual-range factor (0: not drawn) */
     float*   final_privx;                          /* optional: the privileged extension of the terminal state */
+    /* ground-defence sites under external control (viper_sam.h): the held action of each site, and each site's reward
+     * since it was last read (damage done by its missiles, less its loss and the missiles fired) */
+    uint8_t  sam_external;
+    int32_t  sam_act[VIPER_MAX_SAMS * 4];          /* per site: target slot, radar mode, launch, shutdown length */
+    float    sam_rew[VIPER_MAX_SAMS];
 } ViperEnv;
 
 /* ground-defence behaviour bits (ViperEnv.sam_doctrine) */

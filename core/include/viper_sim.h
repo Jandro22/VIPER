@@ -80,6 +80,11 @@ void viper_jet_damage(ViperEnv* e, int jet, float dmg, int shooter);
  * own range multiplier; and the motor / seeker figures of a missile just launched */
 static inline float viper_sam_launch_range(const ViperEnv* e) { return (e->sam_doctrine & VIPER_SAM_REACH) ? 40000.0f : 35000.0f; }
 void viper_sam_launch_setup(const ViperEnv* e, MissileState* m);
+/* shared by the scripted and the external sites: one launch at jet tgt (0 if no missile slot is free); the scripted
+ * discipline's kinematic envelope; terrain-diffraction detection without the radar equation */
+int  viper_sam_fire(ViperEnv* e, int s, int tgt);
+int  viper_sam_in_envelope(const ViperEnv* e, const SamState* sm, const JetState* j, float r);
+int  viper_sam_sees_over_terrain(const ViperEnv* e, const SamState* sm, Vec3 target_pos);
 
 /* scenarios */
 void viper_scenario_generate(ViperEnv* e);

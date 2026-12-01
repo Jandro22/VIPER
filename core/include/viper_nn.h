@@ -4,7 +4,9 @@
  * carries the interface schema hash and loading fails loudly on a mismatch.
  * Files: VNN3 (float32, no residual blocks; every brain trained before amendment 6), VNN4 (adds the number of residual
  * blocks and the stored precision, float32 or float16; half weights are widened to float32 at load) and VNN5 (VNN4 plus a
- * declaration of every input and output shape, including the observation extension the brain reads; checked at load). */
+ * declaration of every input and output shape, including the observation extension the brain reads; checked at load).
+ * A VNN5 file that carries the ground-defence schema hash (viper_sam.h) is an operator brain: same network, its own
+ * observation, mask and action heads; no mission conditioning. */
 #ifndef VIPER_NN_H
 #define VIPER_NN_H
 #include <stddef.h>
@@ -32,8 +34,9 @@ extern "C" {
 typedef struct ViperNN ViperNN;
 /* blocks: residual MLP blocks after the GRU.  ext: extension inputs read with the ownship block (0 or V2_EXT_DIM).
  * film: the mission one-hot of the extension scales and shifts the GRU output (needs ext).  ln_gru: each gate
- * pre-activation of the GRU is layer-normalised.  Both are declared by flag bits that only VNN5 files may set. */
-typedef struct { uint32_t d_in, d, o, h, self_attn, blocks, ext, film, ln_gru; } ViperNNShape;
+ * pre-activation of the GRU is layer-normalised.  Both are declared by flag bits that only VNN5 files may set.  sam: a
+ * ground-defence operator (the sizes and heads of viper_iface.h's VIPER_SAM_*). */
+typedef struct { uint32_t d_in, d, o, h, self_attn, blocks, ext, film, ln_gru, sam; } ViperNNShape;
 #define VNN_FLAG_FILM  8u
 #define VNN_FLAG_LNGRU 16u
 /* the output of each stage of one decision, for layer-by-layer comparison with the training network */
@@ -70,6 +73,9 @@ VNN_API ViperNN* viper_nn_load_memory(const void* data, size_t size);
 VNN_API ViperNN* viper_nn_random(ViperNNShape shape, uint32_t seed);    /* random weights (compute benchmark) */
 VNN_API void viper_nn_free(ViperNN* nn);
 VNN_API int viper_nn_hidden(const ViperNN* nn);
+/* a ground-defence operator: obs[VIPER_SAM_OBS_DIM], mask[VIPER_SAM_MASK_DIM], VIPER_SAM_BRANCHES actions and
+ * VIPER_SAM_N_LOGITS logits (viper_sam_think runs one for every site); the traced calls and trace weights are the pilot's */
+VNN_API int viper_nn_is_sam(const ViperNN* nn);
 VNN_API long viper_nn_params(const ViperNN* nn);
 VNN_API long viper_nn_macs(const ViperNN* nn);
 /* One decision: obs[VIPER_OBS_DIM] (a brain without the extension reads only the first V2_OBS_DIM), mask[VIPER_MASK_DIM],

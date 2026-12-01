@@ -11,8 +11,35 @@
 
 uint32_t viper_schema_hash(void);
 
+/* What a brain reads and writes.  Both interfaces share the network: a pointer target head over the entity slots (plus
+ * "none") followed by autoregressive heads that see the earlier choices; they differ only in sizes and in which part of the
+ * mask restricts each head. */
+typedef struct {
+    int own, ent, slots, base_obs, mask_dim, branches, n_logits, e_valid, e_type;
+    const int* bins;
+    const int* mask_at;             /* per head: offset into the mask, -1 = every choice legal */
+    const int* mask_per_target;     /* per head: mask stride per chosen target, 0 = the same for every target */
+} Iface;
+
 static const int BINS[VIPER_ACT_BRANCHES] = { VIPER_N_TGT, VIPER_N_WPN, VIPER_N_REF, VIPER_N_DAZ, VIPER_N_DEL, VIPER_N_GFRAC, VIPER_N_SPEED,
                                               VIPER_N_FLOOR, VIPER_N_CM, VIPER_N_RADAR, VIPER_N_COMMIT };
+static const int MASK_AT[VIPER_ACT_BRANCHES] = { VM_TGT, VM_WPN, VM_REF, -1, -1, -1, VM_SPEED, -1, VM_CM, -1, -1 };
+static const int MASK_PT[VIPER_ACT_BRANCHES] = { 0, VIPER_N_WPN, VIPER_N_REF, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const Iface PILOT = { V2_OWN_DIM, V2_ENT_DIM, VIPER_N_SLOTS, V2_OBS_DIM, VIPER_MASK_DIM, VIPER_ACT_BRANCHES, VIPER_N_LOGITS,
+                             E_VALID, E_TYPE, BINS, MASK_AT, MASK_PT };
+
+/* the ground-defence operator (viper_sam.h): a slot's valid flag is value 0, its type one-hot starts at value 1 */
+static const int SAM_BINS[VIPER_SAM_BRANCHES] = { VIPER_SAM_N_TGT, VIPER_SAM_N_RADAR, VIPER_SAM_N_LAUNCH, VIPER_SAM_N_SHUT };
+static const int SAM_MASK_AT[VIPER_SAM_BRANCHES] = { VIPER_SAM_VM_TGT, VIPER_SAM_VM_RADAR, VIPER_SAM_VM_LAUNCH, VIPER_SAM_VM_SHUT };
+static const int SAM_MASK_PT[VIPER_SAM_BRANCHES] = { 0, 0, VIPER_SAM_N_LAUNCH, 0 };
+static const Iface SITE = { VIPER_SAM_OWN_DIM, VIPER_SAM_ENT_DIM, VIPER_SAM_SLOTS, VIPER_SAM_OBS_DIM, VIPER_SAM_MASK_DIM, VIPER_SAM_BRANCHES,
+                            VIPER_SAM_N_LOGITS, 0, 1, SAM_BINS, SAM_MASK_AT, SAM_MASK_PT };
+/* the working arrays below are sized for the pilot's interface; the site interface has the same slots and fewer logits */
+typedef char viper_sam_slots_match[VIPER_SAM_SLOTS == VIPER_N_SLOTS && VIPER_SAM_N_TGT == VIPER_N_TGT && VIPER_SAM_N_LOGITS <= VIPER_N_LOGITS ? 1 : -1];
+
+static const Iface* iface_of(ViperNNShape s) { return s.sam ? &SITE : &PILOT; }
+static int head_bins(const Iface* f) { return f->n_logits - f->bins[0]; }                  /* logits of the heads after the target */
+static int head_prefix(const Iface* f) { return head_bins(f) - f->bins[f->branches - 1]; } /* one-hot of earlier choices */
 
 struct ViperNN {
     ViperNNShape s;
@@ -26,7 +53,8 @@ struct ViperNN {
 };
 
 static long layout(ViperNN* nn, float* base) {
-    const long di = nn->s.d_in, d = nn->s.d, o = nn->s.o, H = nn->s.h, E = V2_ENT_DIM, O = V2_OWN_DIM;
+    const Iface* F = iface_of(nn->s);
+    const long di = nn->s.d_in, d = nn->s.d, o = nn->s.o, H = nn->s.h, E = F->ent, O = F->own;
     long at = 0;
 #define TAKE(ptr, count) do { nn->ptr = base ? base + at : 0; at += (count); } while (0)
     TAKE(tw, VNN_TYPES * di * E); TAKE(tb, VNN_TYPES * di);
@@ -36,7 +64,7 @@ static long layout(ViperNN* nn, float* base) {
     TAKE(qw, d * (o + H)); TAKE(qb, d); TAKE(kw, d * d); TAKE(vw, d * d); TAKE(ow, d * d); TAKE(ob, d);
     TAKE(gih, 3 * H * (o + d)); TAKE(ghh, 3 * H * H); TAKE(gbih, 3 * H); TAKE(gbhh, 3 * H);
     TAKE(pw, d * H); TAKE(nullw, H); TAKE(nulle, d);
-    TAKE(hw, (long)VNN_HEAD_BINS * (H + d + VNN_PREFIX)); TAKE(hb, VNN_HEAD_BINS);
+    TAKE(hw, (long)head_bins(F) * (H + d + head_prefix(F))); TAKE(hb, head_bins(F));
     for (uint32_t k = 0; k < nn->s.blocks; k++) {             /* after the heads: a VNN3 layout is a prefix of this one */
         TAKE(lng[k], H); TAKE(lnb[k], H); TAKE(b1w[k], 2 * H * H); TAKE(b1b[k], 2 * H); TAKE(b2w[k], H * 2 * H); TAKE(b2b[k], H);
     }
@@ -48,7 +76,7 @@ static long layout(ViperNN* nn, float* base) {
 
 static int shape_ok(ViperNNShape s) {
     return s.d_in > 0 && s.d_in <= VNN_MAX_D && s.d >= 4 && s.d <= VNN_MAX_D && s.d % 4 == 0 && s.o > 0 && s.o <= VNN_MAX_O && s.h > 0 && s.h <= VNN_MAX_H
-           && s.blocks <= VNN_MAX_BLOCKS && (s.ext == 0 || s.ext == V2_EXT_DIM) && (!s.film || s.ext);
+           && s.blocks <= VNN_MAX_BLOCKS && (s.ext == 0 || (s.ext == V2_EXT_DIM && !s.sam)) && (!s.film || s.ext);
 }
 
 static ViperNN* alloc_nn(ViperNNShape s) {
@@ -75,15 +103,17 @@ static float half_to_float(uint16_t h) {
 }
 
 /* the VNN5 declaration, words 11 onwards: extension version, extension size, observation size, entity slots, entity types,
- * mask size, action heads, bins per head.  Every one must match this library (an extension of size 0 carries version 0). */
-static int shapes_ok(const uint32_t* h, const char* what) {
+ * mask size, action heads, bins per head.  Every one must match the library's interface of the file's schema (an extension of
+ * size 0 carries version 0). */
+static int shapes_ok(const uint32_t* h, const Iface* F, const char* what) {
     uint32_t ver = h[11], ext = h[12];
-    int ok = (ext == 0 ? ver == 0 : (ver == VIPER_EXT_VERSION && ext == V2_EXT_DIM)) && h[13] == V2_OBS_DIM + ext && h[14] == VIPER_N_SLOTS &&
-             h[15] == VNN_TYPES && h[16] == VIPER_MASK_DIM && h[17] == VIPER_ACT_BRANCHES;
-    for (int b = 0; ok && b < VIPER_ACT_BRANCHES; b++) ok = h[18 + b] == (uint32_t)BINS[b];
+    int ok = (ext == 0 ? ver == 0 : (F == &PILOT && ver == VIPER_EXT_VERSION && ext == V2_EXT_DIM)) && h[13] == (uint32_t)F->base_obs + ext &&
+             h[14] == (uint32_t)F->slots && h[15] == VNN_TYPES && h[16] == (uint32_t)F->mask_dim && h[17] == (uint32_t)F->branches;
+    for (int b = 0; ok && b < F->branches; b++) ok = h[18 + b] == (uint32_t)F->bins[b];
     if (!ok) fprintf(stderr, "viper_nn: SHAPE MISMATCH in %s (file: extension v%u size %u, observation %u, slots %u, types %u, mask %u, heads %u; "
                      "library: extension v%d size %d, base observation %d, slots %d, types %d, mask %d, heads %d)\n", what, ver, ext, h[13], h[14], h[15],
-                     h[16], h[17], VIPER_EXT_VERSION, V2_EXT_DIM, V2_OBS_DIM, VIPER_N_SLOTS, VNN_TYPES, VIPER_MASK_DIM, VIPER_ACT_BRANCHES);
+                     h[16], h[17], F == &PILOT ? VIPER_EXT_VERSION : 0, F == &PILOT ? V2_EXT_DIM : 0, F->base_obs, F->slots, VNN_TYPES,
+                     F->mask_dim, F->branches);
     return ok;
 }
 
@@ -94,19 +124,26 @@ static ViperNN* parse_brain(const unsigned char* p, size_t size, const char* wha
     uint32_t hdr[VNN5_WORDS] = { 0 };
     int version = size >= 4 && !memcmp(p, "VNN3", 4) ? VNN_VERSION : (size >= 4 && !memcmp(p, "VNN4", 4) ? VNN_VERSION4 :
                   (size >= 4 && !memcmp(p, "VNN5", 4) ? VNN_VERSION5 : 0));
-    int words = version == VNN_VERSION5 ? VNN5_WORDS : (version == VNN_VERSION4 ? 11 : 9), v4 = version >= VNN_VERSION4;
+    int words = version == VNN_VERSION5 ? 18 : (version == VNN_VERSION4 ? 11 : 9), v4 = version >= VNN_VERSION4;
     if (!version || size < 4 + 4u * (size_t)words) { fprintf(stderr, "viper_nn: %s is not a VNN3/VNN4/VNN5 brain\n", what); return 0; }
     memcpy(hdr, p + 4, 4u * (size_t)words);
     if (hdr[0] != (uint32_t)version) { fprintf(stderr, "viper_nn: %s has an unknown version %u\n", what, hdr[0]); return 0; }
-    if (hdr[1] != viper_schema_hash() || hdr[7] != V2_OWN_DIM || hdr[8] != V2_ENT_DIM) {
+    /* the schema hash chooses the interface; ground-defence brains are VNN5 only */
+    const Iface* F = version == VNN_VERSION5 && hdr[1] == viper_sam_schema_hash() ? &SITE : &PILOT;
+    if ((F == &PILOT && hdr[1] != viper_schema_hash()) || hdr[7] != (uint32_t)F->own || hdr[8] != (uint32_t)F->ent) {
         fprintf(stderr, "viper_nn: SCHEMA MISMATCH in %s (file %08x own %u ent %u, library %08x own %d ent %d)\n", what, hdr[1], hdr[7], hdr[8], viper_schema_hash(), V2_OWN_DIM, V2_ENT_DIM);
         return 0;
     }
-    if (version == VNN_VERSION5 && !shapes_ok(hdr, what)) return 0;
+    if (version == VNN_VERSION5) {                       /* one word of bins per head follows */
+        if (size < 4 + 4u * (size_t)(words + F->branches)) { fprintf(stderr, "viper_nn: %s is truncated\n", what); return 0; }
+        memcpy(hdr + words, p + 4 + 4 * words, 4u * (size_t)F->branches);
+        words += F->branches;
+        if (!shapes_ok(hdr, F, what)) return 0;
+    }
     ViperNNShape s; s.d_in = hdr[2]; s.d = hdr[3]; s.o = hdr[4]; s.h = hdr[5]; s.self_attn = hdr[6] & 1u; s.blocks = v4 ? hdr[9] : 0;
     s.ext = version == VNN_VERSION5 ? hdr[12] : 0;
-    s.film = (hdr[6] & VNN_FLAG_FILM) != 0; s.ln_gru = (hdr[6] & VNN_FLAG_LNGRU) != 0;
-    if ((hdr[6] & ~31u) || ((s.film || s.ln_gru) && version != VNN_VERSION5)) {
+    s.film = (hdr[6] & VNN_FLAG_FILM) != 0; s.ln_gru = (hdr[6] & VNN_FLAG_LNGRU) != 0; s.sam = F == &SITE;
+    if ((hdr[6] & ~31u) || ((s.film || s.ln_gru) && version != VNN_VERSION5) || (s.sam && (hdr[6] & 14u))) {
         fprintf(stderr, "viper_nn: %s sets flags %u this version does not define\n", what, hdr[6]); return 0;
     }
     uint32_t half = v4 ? hdr[10] : 0;
@@ -148,13 +185,15 @@ ViperNN* viper_nn_random(ViperNNShape s, uint32_t seed) {
 
 void viper_nn_free(ViperNN* nn) { if (nn) { free(nn->mem); free(nn); } }
 int viper_nn_hidden(const ViperNN* nn) { return (int)nn->s.h; }
+int viper_nn_is_sam(const ViperNN* nn) { return nn->s.sam != 0; }
 long viper_nn_params(const ViperNN* nn) { return nn->n; }
 long viper_nn_macs(const ViperNN* nn) {
-    const long di = nn->s.d_in, d = nn->s.d, o = nn->s.o, H = nn->s.h, N = VIPER_N_SLOTS;
-    long m = N * (di * V2_ENT_DIM + d * di + d * d);
+    const Iface* F = iface_of(nn->s);
+    const long di = nn->s.d_in, d = nn->s.d, o = nn->s.o, H = nn->s.h, N = F->slots;
+    long m = N * (di * F->ent + d * di + d * d);
     if (nn->s.self_attn) m += N * 4 * d * d + 2 * N * N * d;
-    m += o * (V2_OWN_DIM + (long)nn->s.ext) + o * o + d * (o + H) + 2 * N * d * d + d * d + N * d;
-    m += 3 * H * (o + d + H) + d * H + N * d + H + VNN_HEAD_BINS * (H + d) + VNN_HEAD_BINS * VNN_PREFIX / 2;
+    m += o * (F->own + (long)nn->s.ext) + o * o + d * (o + H) + 2 * N * d * d + d * d + N * d;
+    m += 3 * H * (o + d + H) + d * H + N * d + H + head_bins(F) * (H + d) + (long)head_bins(F) * head_prefix(F) / 2;
     m += (long)nn->s.blocks * 4 * H * H;
     if (nn->s.film) m += 2 * H * MODE_N + H;
     if (nn->s.ln_gru) m += 6 * 4 * H;
@@ -204,6 +243,8 @@ static void softmax_masked(float* s, const int* valid, int n) {
 static void step_core(const ViperNN* nn, const float* obs, const unsigned char* mask,
                       float* h, float* logits_out, int32_t* act_out, ViperNetTrace* trace, ViperNNLayers* layers) {
     const int di = (int)nn->s.d_in, d = (int)nn->s.d, o = (int)nn->s.o, H = (int)nn->s.h, ext = (int)nn->s.ext;
+    const Iface* F = iface_of(nn->s);
+    if (nn->s.sam) trace = NULL;                     /* the trace record is the pilot's */
     /* the ownship inputs: the ownship block, followed by the extension block when the brain reads it */
     const float* own = obs;
     float own_ext[V2_OWN_DIM + V2_EXT_DIM];
@@ -216,12 +257,12 @@ static void step_core(const ViperNN* nn, const float* obs, const unsigned char* 
     int valid[VIPER_N_SLOTS], any = 0;
     float a[VNN_MAX_D], b[VNN_MAX_D];
     for (int s = 0; s < VIPER_N_SLOTS; s++) {
-        const float* x = obs + V2_OWN_DIM + s * V2_ENT_DIM;
-        valid[s] = x[E_VALID] > 0.5f; any |= valid[s];
+        const float* x = obs + F->own + s * F->ent;
+        valid[s] = x[F->e_valid] > 0.5f; any |= valid[s];
         if (!valid[s]) { memset(E[s], 0, sizeof(float) * (size_t)d); continue; }
         int type = 0;
-        for (int t = 1; t < VNN_TYPES; t++) if (x[E_TYPE + t] > x[E_TYPE + type]) type = t;
-        matvec(nn->tw + (size_t)type * di * V2_ENT_DIM, nn->tb + type * di, x, a, di, V2_ENT_DIM); silu(a, di);
+        for (int t = 1; t < VNN_TYPES; t++) if (x[F->e_type + t] > x[F->e_type + type]) type = t;
+        matvec(nn->tw + (size_t)type * di * F->ent, nn->tb + type * di, x, a, di, F->ent); silu(a, di);
         matvec(nn->l1w, nn->l1b, a, b, d, di); silu(b, d);
         matvec(nn->l2w, nn->l2b, b, E[s], d, d);
         for (int k = 0; k < d; k++) E[s][k] += nn->temb[type * d + k];
@@ -244,7 +285,7 @@ static void step_core(const ViperNN* nn, const float* obs, const unsigned char* 
         for (int s = 0; s < VIPER_N_SLOTS; s++) if (valid[s]) for (int k = 0; k < d; k++) E[s][k] += out[s][k];
     }
     float o1[VNN_MAX_O], ov[VNN_MAX_O + VNN_MAX_H], x[VNN_MAX_O + VNN_MAX_D];
-    matvec(nn->o1w, nn->o1b, own, o1, o, V2_OWN_DIM + ext); silu(o1, o);
+    matvec(nn->o1w, nn->o1b, own, o1, o, F->own + ext); silu(o1, o);
     matvec(nn->o2w, nn->o2b, o1, ov, o, o); silu(ov, o);
     memcpy(ov + o, h, sizeof(float) * (size_t)H);
     float q[VNN_MAX_D], ctx[VNN_MAX_D], c[VNN_MAX_D];
@@ -338,39 +379,36 @@ static void step_core(const ViperNN* nn, const float* obs, const unsigned char* 
         memcpy(trace->probability, logits, VIPER_N_TGT * sizeof(float));
         softmax_masked(trace->probability, legal, VIPER_N_TGT);
     }
+    const int prefix = head_prefix(F);
     float u[VNN_MAX_H + VNN_MAX_D + VNN_PREFIX];
     memcpy(u, zv, sizeof(float) * (size_t)H);
     memcpy(u + H, tgt < VIPER_N_SLOTS ? E[tgt] : nn->nulle, sizeof(float) * (size_t)d);
     float* pre = u + H + d;
-    memset(pre, 0, sizeof(float) * VNN_PREFIX);
+    memset(pre, 0, sizeof(float) * (size_t)prefix);
     int off = 0;
-    const int uw = H + d + VNN_PREFIX;
-    for (int bch = 1; bch < VIPER_ACT_BRANCHES; bch++) {
-        int n = BINS[bch], pick = 0; best = -1e30f;
+    const int uw = H + d + prefix;
+    for (int bch = 1; bch < F->branches; bch++) {
+        int n = F->bins[bch], pick = 0; best = -1e30f;
         int traced_legal[VIPER_N_LOGITS];
         for (int k = 0; k < n; k++) {
             float v = dotf(nn->hw + (size_t)(off + k) * uw, u, uw) + nn->hb[off + k];
             logits[VIPER_N_TGT + off + k] = v;
-            int legal = 1;
-            if (bch == A_WPN) legal = mask[VM_WPN + tgt * VIPER_N_WPN + k];
-            else if (bch == A_REF) legal = mask[VM_REF + tgt * VIPER_N_REF + k];
-            else if (bch == A_SPEED) legal = mask[VM_SPEED + k];
-            else if (bch == A_CM) legal = mask[VM_CM + k];
+            const int legal = F->mask_at[bch] < 0 ? 1 : mask[F->mask_at[bch] + tgt * F->mask_per_target[bch] + k];
             if (trace) traced_legal[k] = legal;
             if (legal && v > best) { best = v; pick = k; }
         }
-        if ((bch == A_RADAR && !(nn->flags & 2u)) || (bch == A_COMMIT && !(nn->flags & 4u))) pick = 0;
+        if (!nn->s.sam && ((bch == A_RADAR && !(nn->flags & 2u)) || (bch == A_COMMIT && !(nn->flags & 4u)))) pick = 0;
         if (trace) {
             float* probability = trace->probability + VIPER_N_TGT + off;
             memcpy(probability, logits + VIPER_N_TGT + off, (size_t)n * sizeof(float));
             softmax_masked(probability, traced_legal, n);
         }
         act[bch] = pick;
-        if (off + pick < VNN_PREFIX) pre[off + pick] = 1.0f;
+        if (off + pick < prefix) pre[off + pick] = 1.0f;
         off += n;
     }
-    if (logits_out) memcpy(logits_out, logits, sizeof(logits));
-    if (act_out) memcpy(act_out, act, sizeof(act));
+    if (logits_out) memcpy(logits_out, logits, sizeof(float) * (size_t)F->n_logits);
+    if (act_out) memcpy(act_out, act, sizeof(int32_t) * (size_t)F->branches);
     if (trace) memcpy(trace->action, act, sizeof(act));
 }
 
@@ -393,6 +431,7 @@ static uint16_t trace_weight(float magnitude) {
 }
 
 void viper_nn_trace_weights(const ViperNN* nn, ViperNetWeights* w) {
+    if (nn->s.sam) { memset(w, 0, sizeof(*w)); return; }
     int o = (int)nn->s.o, d = (int)nn->s.d, h = (int)nn->s.h;
     w->encoder_count = o;
     w->hidden_count = h;

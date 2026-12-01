@@ -10,6 +10,7 @@
 #include "viper_env.h"
 #include "viper_sim.h"
 #include "viper_dlz_lut.h"
+#include "viper_sam.h"
 
 __device__ float viper_terrain_pool_dev[VIPER_TERRAIN_POOL * VIPER_TERRAIN_N * VIPER_TERRAIN_N];   // device mirror of the shared terrain pool
 __device__ float viper_dlz_table_dev[DLZ_SIZE];                                                    // device mirror of the DLZ table
@@ -23,6 +24,7 @@ __device__ ViperRealTerrain viper_real_terrain_dev;                             
 #include "gen/viper_rf.c"
 #include "gen/viper_sensors.c"
 #include "gen/viper_weapons.c"
+#include "gen/viper_sam.c"
 #include "gen/viper_dlz.c"
 #include "gen/viper_fpec.c"
 #include "gen/viper_fcc.c"
@@ -352,6 +354,75 @@ VEXPORT int viper_cuda_env_set_dr_scale(void* envs, int n, float dr, int reset, 
 }
 VEXPORT int viper_cuda_env_log(void* envs, int n, void* out, void* stream) {
     k_log<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (int32_t*)out); return (int)cudaGetLastError();
+}
+
+// ---- ground-defence operators (viper_sam.h): every array is [n_envs, VIPER_SAM_AGENTS, ...] ----
+__global__ void k_sam_external(ViperEnv* envs, int n, int on) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    ViperEnv* e = &envs[i];
+    e->sam_external = (uint8_t)on; viper_sam_reset_actions(e);
+    for (int s = 0; s < VIPER_MAX_SAMS; s++) e->sam_rew[s] = 0.0f;
+}
+__global__ void k_sam_obs(const ViperEnv* envs, int n, float* obs, unsigned char* mask) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n * VIPER_SAM_AGENTS) return;
+    viper_sam_write_obs(&envs[t / VIPER_SAM_AGENTS], t % VIPER_SAM_AGENTS, obs + (size_t)t * VIPER_SAM_OBS_DIM,
+                        mask + (size_t)t * VIPER_SAM_MASK_DIM);
+}
+__global__ void k_sam_teacher(const ViperEnv* envs, int n, int32_t* out) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n * VIPER_SAM_AGENTS) viper_sam_script_action(&envs[t / VIPER_SAM_AGENTS], t % VIPER_SAM_AGENTS, out + (size_t)t * VIPER_SAM_BRANCHES);
+}
+__global__ void k_sam_act(ViperEnv* envs, int n, const int32_t* act) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        for (int s = 0; s < VIPER_SAM_AGENTS; s++) viper_sam_set_action(&envs[i], s, act + ((size_t)i * VIPER_SAM_AGENTS + s) * VIPER_SAM_BRANCHES);
+}
+__global__ void k_sam_rew(ViperEnv* envs, int n, float* out) {            // each site's reward since the last call
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        for (int s = 0; s < VIPER_SAM_AGENTS; s++) { out[(size_t)i * VIPER_SAM_AGENTS + s] = envs[i].sam_rew[s]; envs[i].sam_rew[s] = 0.0f; }
+}
+VEXPORT unsigned viper_cuda_env_sam_schema(void) { return viper_sam_schema_hash(); }
+VEXPORT int viper_cuda_env_sam_external(void* envs, int n, int on, void* stream) {
+    k_sam_external<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, on); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_sam_obs(void* envs, int n, void* obs, void* mask, void* stream) {
+    k_sam_obs<<<(n * VIPER_SAM_AGENTS + 63) / 64, 64, 0, (cudaStream_t)stream>>>((const ViperEnv*)envs, n, (float*)obs, (unsigned char*)mask);
+    return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_sam_teacher(void* envs, int n, void* out, void* stream) {
+    k_sam_teacher<<<(n * VIPER_SAM_AGENTS + 63) / 64, 64, 0, (cudaStream_t)stream>>>((const ViperEnv*)envs, n, (int32_t*)out);
+    return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_sam_act(void* envs, int n, void* act, void* stream) {
+    k_sam_act<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (const int32_t*)act); return (int)cudaGetLastError();
+}
+VEXPORT int viper_cuda_env_sam_rewards(void* envs, int n, void* out, void* stream) {
+    k_sam_rew<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (float*)out); return (int)cudaGetLastError();
+}
+// the same on the host copies (CPU/CUDA equivalence gate)
+VEXPORT void viper_cuda_env_sam_obs_host(void* host_envs, int n, float* obs, unsigned char* mask) {
+    ViperEnv* E = (ViperEnv*)host_envs;
+    for (int t = 0; t < n * VIPER_SAM_AGENTS; t++)
+        viper_sam_write_obs(&E[t / VIPER_SAM_AGENTS], t % VIPER_SAM_AGENTS, obs + (size_t)t * VIPER_SAM_OBS_DIM, mask + (size_t)t * VIPER_SAM_MASK_DIM);
+}
+VEXPORT void viper_cuda_env_sam_teacher_host(void* host_envs, int n, int32_t* out) {
+    ViperEnv* E = (ViperEnv*)host_envs;
+    for (int t = 0; t < n * VIPER_SAM_AGENTS; t++)
+        viper_sam_script_action(&E[t / VIPER_SAM_AGENTS], t % VIPER_SAM_AGENTS, out + (size_t)t * VIPER_SAM_BRANCHES);
+}
+VEXPORT void viper_cuda_env_sam_act_host(void* host_envs, int n, const int32_t* act) {
+    ViperEnv* E = (ViperEnv*)host_envs;
+    for (int t = 0; t < n * VIPER_SAM_AGENTS; t++)
+        viper_sam_set_action(&E[t / VIPER_SAM_AGENTS], t % VIPER_SAM_AGENTS, act + (size_t)t * VIPER_SAM_BRANCHES);
+}
+VEXPORT void viper_cuda_env_sam_rewards_host(void* host_envs, int n, float* out) {
+    ViperEnv* E = (ViperEnv*)host_envs;
+    for (int t = 0; t < n * VIPER_SAM_AGENTS; t++) {
+        out[t] = E[t / VIPER_SAM_AGENTS].sam_rew[t % VIPER_SAM_AGENTS]; E[t / VIPER_SAM_AGENTS].sam_rew[t % VIPER_SAM_AGENTS] = 0.0f;
+    }
 }
 
 // ---- league hooks: externally driven red jets, entirely on the device ----

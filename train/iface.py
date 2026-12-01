@@ -25,6 +25,20 @@ LEGACY_BASE_DIM = 289
 LEGACY_OBS_DIM = LEGACY_BASE_DIM + MASK_DIM               # 605
 PRIV_DIM, AUX_DIM, N_METRICS = 220, 82, 27
 PRIVX_DIM = 80                       # optional privileged extension (viper_env_privx); not part of the schema
+
+# ground-defence operators (viper_sam.h): own interface and schema hash, one decision per site per second
+SAM_SCHEMA_HASH = 0x102F7288
+SAM_IFACE_VERSION = 1
+SAM_ACT_BINS = (17, 3, 2, 4)                              # target, radar (off search track), launch, shutdown (none 5 10 20 s)
+SAM_ACT_NAMES = ("tgt", "radar", "launch", "shut")
+SAM_N_LOGITS = sum(SAM_ACT_BINS)                          # 26
+SAM_HEAD_BINS = SAM_N_LOGITS - SAM_ACT_BINS[0]            # 9
+SAM_N_PREFIX = SAM_HEAD_BINS - SAM_ACT_BINS[-1]           # 5
+SAM_AGENTS, SAM_OWN_DIM, SAM_ENT_DIM, SAM_SLOTS = 6, 32, 32, 16
+SAM_OBS_DIM = SAM_OWN_DIM + SAM_SLOTS * SAM_ENT_DIM       # 544
+SAM_MASK_DIM = 58
+SAM_VM_TGT, SAM_VM_RADAR, SAM_VM_LAUNCH, SAM_VM_SHUT = 0, 17, 20, 54      # launch: two flags per target
+SAM_O_ALIVE = 30                                          # ownship input: the site is alive
 # the previous-choice inputs [first, past last) that training can drop: steering = reference, angle offsets and load factor
 PREV_INPUTS = {"steer": (128, 144), "weapon": (152, 158), "all": (128, 160)}
 METRIC_NAMES = ("success", "survived", "crash_reason", "gcas", "shots", "waste", "dup_harm", "fallback", "aam_kills", "msl_in",

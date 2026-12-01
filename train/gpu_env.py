@@ -12,7 +12,8 @@ import torch
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "train"))
-from iface import (OBS_DIM, LEGACY_OBS_DIM, MASK_DIM, NB, PRIV_DIM, PRIVX_DIM, AUX_DIM, N_METRICS, SCENARIOS, SCHEMA_HASH)  # noqa: E402
+from iface import (OBS_DIM, LEGACY_OBS_DIM, MASK_DIM, NB, PRIV_DIM, PRIVX_DIM, AUX_DIM, N_METRICS, SCENARIOS, SCHEMA_HASH,  # noqa: E402
+                   SAM_AGENTS, SAM_OBS_DIM, SAM_MASK_DIM, SAM_ACT_BINS, SAM_SCHEMA_HASH)
 
 DBG_DIM = 40
 _dll = None
@@ -39,6 +40,11 @@ def _lib():
             "viper_cuda_env_set_separation": [P, I, F, F, P], "viper_cuda_env_set_sam_doctrine": [P, I, I, F, P],
             "viper_cuda_env_set_rf": [P, I, U, ctypes.POINTER(F), P], "viper_cuda_env_set_cas_start": [P, I, F, F, F, P],
             "viper_cuda_env_bind_privx": [P, I, P, P], "viper_cuda_env_privx": [P, I, P, P],
+            "viper_cuda_env_sam_external": [P, I, I, P], "viper_cuda_env_sam_obs": [P, I, P, P, P],
+            "viper_cuda_env_sam_teacher": [P, I, P, P], "viper_cuda_env_sam_act": [P, I, P, P],
+            "viper_cuda_env_sam_rewards": [P, I, P, P], "viper_cuda_env_sam_obs_host": [P, I, P, P],
+            "viper_cuda_env_sam_teacher_host": [P, I, P], "viper_cuda_env_sam_act_host": [P, I, P],
+            "viper_cuda_env_sam_rewards_host": [P, I, P],
         }
         for name, args in sig.items():
             getattr(d, name).argtypes = args
@@ -48,6 +54,9 @@ def _lib():
             raise RuntimeError(f"viper_cuda_env_setup failed ({rc}): -2 = DLZ table missing (tools/build_dlz.ps1)")
         if d.viper_cuda_env_schema() != SCHEMA_HASH:
             raise RuntimeError(f"SCHEMA MISMATCH: library {d.viper_cuda_env_schema():08x} python {SCHEMA_HASH:08x} - rebuild bindings/cuda/build_env.ps1 (Linux: build_env.sh)")
+        d.viper_cuda_env_sam_schema.restype = ctypes.c_uint
+        if d.viper_cuda_env_sam_schema() != SAM_SCHEMA_HASH:
+            raise RuntimeError(f"SAM SCHEMA MISMATCH: library {d.viper_cuda_env_sam_schema():08x} python {SAM_SCHEMA_HASH:08x} - rebuild the CUDA env")
         _dll = d
     return _dll
 
@@ -234,11 +243,47 @@ class GpuVecEnv:
         self._chk(_lib().viper_cuda_env_set_sam_doctrine(self._ptr(), self.n, int(d), float(coast_s), self.stream))
 
     def set_rf(self, flags=15, notch_ms=0.0, clutter_db=0.0, jam_blue_w=0.0, jam_red_w=0.0, sidelobe_db=0.0,
-               cloud_base_m=0.0, cloud_top_m=0.0, cloud_beta=0.0, eccm_db=0.0):
-        """optional sensor physics, as in ViperVecEnv.set_rf"""
+               cloud_base_m=0.0, cloud_top_m=0.0, cloud_beta=0.0, eccm_db=0.0, start=0, count=None):
+        """optional sensor physics, as in ViperVecEnv.set_rf; start / count: for that block of envs only"""
+        count = self.n - start if count is None else count
+        assert 0 <= start and 0 <= count and start + count <= self.n
+        if not count:
+            return
         p = (ctypes.c_float * 9)(notch_ms, clutter_db, jam_blue_w, jam_red_w, sidelobe_db, cloud_base_m, cloud_top_m, cloud_beta,
                                  eccm_db)
-        self._chk(_lib().viper_cuda_env_set_rf(self._ptr(), self.n, int(flags), p, self.stream))
+        ptr = self._ptr() + int(start) * self.envs.shape[1]
+        self._chk(_lib().viper_cuda_env_set_rf(ptr, int(count), int(flags), p, self.stream))
+
+    # ---- ground-defence operators (core/include/viper_sam.h): every tensor is [n, SAM_AGENTS, ...] ----
+    def set_sam_external(self, on=True):
+        """the sites act on set_sam_actions() instead of their built-in logic; allocates the operator tensors"""
+        if not hasattr(self, "sam_obs_buf"):
+            rows = (self.n, SAM_AGENTS)
+            self.sam_obs_buf = torch.zeros(*rows, SAM_OBS_DIM, device="cuda")
+            self.sam_mask = torch.zeros(*rows, SAM_MASK_DIM, dtype=torch.uint8, device="cuda")
+            self.sam_act = torch.zeros(*rows, len(SAM_ACT_BINS), dtype=torch.int32, device="cuda")
+            self.sam_teach = torch.zeros_like(self.sam_act)
+            self.sam_rew = torch.zeros(*rows, device="cuda")
+        self._chk(_lib().viper_cuda_env_sam_external(self._ptr(), self.n, 1 if on else 0, self.stream))
+
+    def sam_obs(self):
+        """(observations, masks) of every site slot; observation value SAM_O_ALIVE is 1 for a living site"""
+        self._chk(_lib().viper_cuda_env_sam_obs(self._ptr(), self.n, self.sam_obs_buf.data_ptr(), self.sam_mask.data_ptr(), self.stream))
+        return self.sam_obs_buf, self.sam_mask
+
+    def sam_teacher(self):
+        """the scripted doctrine's actions on the current state"""
+        self._chk(_lib().viper_cuda_env_sam_teacher(self._ptr(), self.n, self.sam_teach.data_ptr(), self.stream))
+        return self.sam_teach
+
+    def set_sam_actions(self, act):
+        self.sam_act.copy_(act)
+        self._chk(_lib().viper_cuda_env_sam_act(self._ptr(), self.n, self.sam_act.data_ptr(), self.stream))
+
+    def sam_rewards(self):
+        """each site's reward since the last call"""
+        self._chk(_lib().viper_cuda_env_sam_rewards(self._ptr(), self.n, self.sam_rew.data_ptr(), self.stream))
+        return self.sam_rew
 
     def set_cas_start(self, offaxis_deg=0.0, inside_frac=0.0, eye_lo=0.0):
         """ground-attack training starts, as in ViperVecEnv.set_cas_start; from each env's next episode"""

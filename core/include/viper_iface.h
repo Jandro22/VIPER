@@ -167,9 +167,37 @@ enum {
 #define VIPER_AUX_PER_SLOT 5          /* true body-frame position 2 s ahead (3), alive (1), emitting (1) */
 #define VIPER_AUX_DIM (VIPER_N_SLOTS * VIPER_AUX_PER_SLOT + 2)                                            /* 82 */
 
+/* ---- ground-defence operator interface (viper_sam.h): one decision per site per second.  A brain for it uses the same
+ * network and file format as the pilot, with its own schema hash, so neither can be loaded as the other. ---- */
+#define VIPER_SAM_IFACE_VERSION 1
+#define VIPER_SAM_AGENTS   6                 /* VIPER_MAX_SAMS */
+#define VIPER_SAM_OWN_DIM  32
+#define VIPER_SAM_ENT_DIM  32                /* [0] valid, [1..8] type one-hot, as the pilot's entity slots */
+#define VIPER_SAM_SLOTS    16                /* VIPER_N_SLOTS */
+#define VIPER_SAM_OBS_DIM  (VIPER_SAM_OWN_DIM + VIPER_SAM_SLOTS * VIPER_SAM_ENT_DIM)                              /* 544 */
+/* entity slots by kind: aircraft slot = jet index, so the target head points straight at the aircraft */
+#define VIPER_SAM_SLOT_AIR   0               /* 8: aircraft */
+#define VIPER_SAM_SLOT_ARM   8               /* 2: anti-radiation missiles guiding on this site */
+#define VIPER_SAM_SLOT_ALLY 10               /* 3: other sites */
+#define VIPER_SAM_SLOT_OWN  13               /* 3: this site's interceptors in flight */
+enum { SAMT_AIRCRAFT = 0, SAMT_ARM, SAMT_ALLY, SAMT_INTERCEPTOR };
+enum { SA_TGT = 0, SA_RADAR, SA_LAUNCH, SA_SHUT, VIPER_SAM_BRANCHES };     /* action heads, target first */
+#define VIPER_SAM_N_TGT    17                /* 16 slots + none (VIPER_NONE_SLOT) */
+#define VIPER_SAM_N_RADAR   3
+enum { SAMR_OFF = 0, SAMR_SEARCH, SAMR_TRACK };
+#define VIPER_SAM_N_LAUNCH  2                /* hold, launch */
+#define VIPER_SAM_N_SHUT    4                /* no shutdown, or off for 5, 10 or 20 s */
+#define VIPER_SAM_N_LOGITS (VIPER_SAM_N_TGT + VIPER_SAM_N_RADAR + VIPER_SAM_N_LAUNCH + VIPER_SAM_N_SHUT)          /* 26 */
+#define VIPER_SAM_VM_TGT     0               /* mask: targets, radar modes, launch per target, shutdown lengths */
+#define VIPER_SAM_VM_RADAR  17
+#define VIPER_SAM_VM_LAUNCH 20
+#define VIPER_SAM_VM_SHUT   54
+#define VIPER_SAM_MASK_DIM  58
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+uint32_t viper_sam_schema_hash(void);
 uint32_t viper_schema_hash(void);
 #ifdef __cplusplus
 }

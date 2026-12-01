@@ -6,6 +6,7 @@
 #include "viper_types.h"
 #include "viper_math.h"
 #include "viper_sim.h"
+#include "viper_sam.h"
 #include "viper_fpec.h"
 #include "viper_fcc.h"
 #if !defined(__CUDACC__)
@@ -21,6 +22,16 @@ static float smooth_abs(float x) { return sqrtf(x * x + 0.01f) - 0.1f; }
 static float specific_energy(const JetState* j) { return -j->rb.pos.z + j->V * j->V / (2.0f * VIPER_G0); }
 static float clip1(float x) { return vclampf(x, -1.0f, 1.0f); }
 static int brain_substeps(const ViperEnv* e) { return e->substeps ? e->substeps : 20; }
+
+/* the ground-defence operator interface: its own hash, so its brains and the pilot's cannot be loaded as each other */
+uint32_t viper_sam_schema_hash(void) {
+    const uint32_t v[] = { 0x53414Du, VIPER_SAM_IFACE_VERSION, VIPER_SAM_OWN_DIM, VIPER_SAM_ENT_DIM, VIPER_SAM_SLOTS, VIPER_SAM_N_TGT,
+                           VIPER_SAM_N_RADAR, VIPER_SAM_N_LAUNCH, VIPER_SAM_N_SHUT, VIPER_SAM_MASK_DIM, VIPER_SAM_SLOT_ARM,
+                           VIPER_SAM_SLOT_ALLY, VIPER_SAM_SLOT_OWN };
+    uint32_t h = 2166136261u;
+    for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) { h ^= v[i]; h *= 16777619u; }
+    return h;
+}
 
 uint32_t viper_schema_hash(void) {
     const uint32_t v[] = {
@@ -640,6 +651,7 @@ void viper_env_reset(ViperEnv* e) {
     e->episode_level = e->curriculum_level;
     e->episode_success = 0;
     viper_scenario_generate(e);
+    viper_sam_reset_actions(e);                      /* externally controlled sites start searching, no target */
     e->tick = 0; e->time_s = 0.0f;
     e->log.ep_return = 0.0f; e->log.ep_len = 0;
     memset(e->trk_own, 0, sizeof(e->trk_own)); memset(e->trk_team, 0, sizeof(e->trk_team));

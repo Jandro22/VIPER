@@ -2,12 +2,12 @@
 # submit.sh - snapshot the code into a new run folder on scratch and submit one job, from a login node of the cluster.
 #   VIPER_ACCOUNT=<account> scripts/arc/submit.sh <queue> <job> [further sbatch options]
 #     queue   l40s | a30 (Falcon), a100 | h200 (TinkerCliffs), or a full partition name
-#     job     build_test | dlz | train
+#     job     build_test | dlz | train | sam_ew
 #   VIPER_ACCOUNT  required: your Slurm account
 #   VIPER_TIME, VIPER_CPUS, VIPER_QOS   job limits (defaults below; the partition's base QoS allows 7 days)
-#   VIPER_SEEDS    train: array of seeds (default 0-4)
-#   VIPER_CONFIG, VIPER_TRAIN_ARGS   train: config and further options, kept with the run
-#   VIPER_CONTINUE train: an earlier run folder to continue (its code snapshot, options and resume files are used)
+#   VIPER_SEEDS    train, sam_ew: array of seeds (default 0-4; sam_ew 0-2)
+#   VIPER_CONFIG, VIPER_TRAIN_ARGS   train, sam_ew: config and further options, kept with the run
+#   VIPER_CONTINUE train, sam_ew: an earlier run folder to continue (its code snapshot, options and resume files are used)
 #   VIPER_DLZ      launch-zone table to use instead of the committed one
 #   DRY_RUN=1      print the sbatch command without submitting
 set -euo pipefail
@@ -32,13 +32,14 @@ case "$JOB" in
     build_test) TIME=01:00:00 ;;
     dlz) TIME=02:00:00 ;;
     train) TIME=13:00:00; FLAGS+=(--array="${VIPER_SEEDS:-0-4}") ;;
+    sam_ew) TIME=08:00:00; FLAGS+=(--array="${VIPER_SEEDS:-0-2}") ;;
     *) echo "unknown job: $JOB" >&2; usage ;;
 esac
 : "${VIPER_ACCOUNT:?set VIPER_ACCOUNT to your Slurm account}"
 [ -z "${VIPER_QOS:-}" ] || FLAGS+=(--qos="$VIPER_QOS")
 
 if [ -n "${VIPER_CONTINUE:-}" ]; then
-    [ "$JOB" = train ] || { echo "VIPER_CONTINUE applies to train jobs" >&2; exit 2; }
+    [ "$JOB" = train ] || [ "$JOB" = sam_ew ] || { echo "VIPER_CONTINUE applies to train and sam_ew jobs" >&2; exit 2; }
     [ -f "$VIPER_CONTINUE/code.tar.gz" ] || { echo "not a run folder: $VIPER_CONTINUE" >&2; exit 2; }
     export VIPER_RUN="$(cd "$VIPER_CONTINUE" && pwd)"
     if [ -n "${VIPER_CONFIG:-}${VIPER_TRAIN_ARGS:-}${VIPER_DLZ:-}" ]; then
@@ -59,7 +60,7 @@ else
 fi
 
 LOG="%x-%j.out"
-[ "$JOB" != train ] || LOG="%x-%A_%a.out"
+case "$JOB" in train|sam_ew) LOG="%x-%A_%a.out" ;; esac
 CMD=(sbatch --account="$VIPER_ACCOUNT" --partition="$PARTITION" --gres=gpu:1 --cpus-per-task="${VIPER_CPUS:-$CPUS}"
      --time="${VIPER_TIME:-$TIME}" --job-name="viper-$JOB" --output="$VIPER_RUN/logs/$LOG" --export=ALL
      ${FLAGS[@]+"${FLAGS[@]}"} "$@" "$ROOT/scripts/arc/$JOB.sbatch")

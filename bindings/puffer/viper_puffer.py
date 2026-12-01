@@ -27,6 +27,11 @@ ACT_BINS = list(vb.ACT_BINS)
 N_BRANCH = vb.ACT_BRANCHES
 SCHEMA_HASH = vb.SCHEMA_HASH
 SCENARIOS = {"traffic": 0, "bvr": 1, "wvr": 2, "sead": 3, "cas": 4, "mixed": 5, "a2a": 6, "sead_cas": 7}
+# ground-defence operators (core/include/viper_sam.h): every array is [num_envs, SAM_AGENTS, ...]
+SAM_AGENTS, SAM_OBS_DIM, SAM_MASK_DIM = vb.SAM_AGENTS, vb.SAM_OBS_DIM, vb.SAM_MASK_DIM
+SAM_OWN_DIM, SAM_ENT_DIM, SAM_SLOTS = vb.SAM_OWN_DIM, vb.SAM_ENT_DIM, vb.SAM_SLOTS
+SAM_ACT_BINS = list(vb.SAM_ACT_BINS)
+SAM_SCHEMA_HASH = vb.SAM_SCHEMA_HASH
 METRIC_NAMES = ("success", "survived", "crash_reason", "gcas", "shots", "waste", "dup_harm", "fallback", "aam_kills", "msl_in",
                 "msl_defeated", "sam_time", "ccip_err", "min_agl", "first_shot", "fuel_end", "scen", "sam_kills", "sam_total",
                 "armor_kills", "armor_total", "red_shot", "blue_lost", "harm_shots", "depart", "nz_hold", "nz_peak")
@@ -169,6 +174,43 @@ class ViperVecEnv:
         """the privileged extension [total_agents, PRIVX_DIM] (critic only)"""
         out = np.zeros((self.total_agents, PRIVX_DIM), dtype=np.float32)
         vb.privileged_ext(self._h, out)
+        return out
+
+    # ---- ground-defence operators ----
+    def set_sam_external(self, on=True):
+        """the sites act on set_sam_actions / sam_brain_actions instead of their built-in logic"""
+        vb.set_sam_external(self._h, bool(on))
+
+    def sam_obs(self):
+        """(observations [num_envs, SAM_AGENTS, SAM_OBS_DIM], masks [.., SAM_MASK_DIM]); observation value 30 = alive"""
+        obs = np.zeros((self.num_envs, SAM_AGENTS, SAM_OBS_DIM), dtype=np.float32)
+        mask = np.zeros((self.num_envs, SAM_AGENTS, SAM_MASK_DIM), dtype=np.uint8)
+        vb.sam_obs(self._h, obs, mask)
+        return obs, mask
+
+    def sam_teacher(self):
+        """the scripted doctrine's actions [num_envs, SAM_AGENTS, 4]: target slot, radar, launch, shutdown length"""
+        out = np.zeros((self.num_envs, SAM_AGENTS, len(SAM_ACT_BINS)), dtype=np.int32)
+        vb.sam_teacher(self._h, out)
+        return out
+
+    def set_sam_actions(self, act):
+        vb.set_sam_actions(self._h, np.ascontiguousarray(act, dtype=np.int32))
+
+    def sam_rewards(self):
+        """each site's reward since the last call [num_envs, SAM_AGENTS]"""
+        out = np.zeros((self.num_envs, SAM_AGENTS), dtype=np.float32)
+        vb.sam_rewards(self._h, out)
+        return out
+
+    def load_sam_brain(self, path):
+        if not vb.load_sam_brain(str(path)):
+            raise ValueError(f"not a ground-defence brain: {path}")
+
+    def sam_brain_actions(self):
+        """every living site decides with the loaded C99 operator (call once per simulated second); returns the actions"""
+        out = np.zeros((self.num_envs, SAM_AGENTS, len(SAM_ACT_BINS)), dtype=np.int32)
+        vb.sam_brain_actions(self._h, out)
         return out
 
     # optional sensor physics (core/include/viper_rf.h, docs/PHYSICS_SOURCES.md)

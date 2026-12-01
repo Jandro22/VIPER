@@ -37,6 +37,15 @@ CHECKS = [
     ("extension version", yml("iface_ext_version"), {"header": define("VIPER_EXT_VERSION"), "library": lib.EXT_VERSION, "iface.py": iface.EXT_VERSION}),
     ("extension dim", yml("iface_ext_dim"), {"library": lib.EXT_DIM, "iface.py": iface.EXT_DIM}),
     ("total observation dim", yml("iface_obs_dim") + yml("iface_ext_dim"), {"library": lib.OBS_DIM, "iface.py": iface.OBS_DIM}),
+    # the ground-defence operator's interface (amendment 9)
+    ("site schema hash", yml("iface_sam_schema_hash"), {"library": lib.SAM_SCHEMA_HASH, "iface.py": iface.SAM_SCHEMA_HASH}),
+    ("site observation dim", yml("iface_sam_obs_dim"), {"library": lib.SAM_OBS_DIM, "iface.py": iface.SAM_OBS_DIM}),
+    ("site mask dim", yml("iface_sam_mask_dim"), {"header": define("VIPER_SAM_MASK_DIM"), "library": lib.SAM_MASK_DIM, "iface.py": iface.SAM_MASK_DIM}),
+    ("site action heads", iface.SAM_ACT_BINS, {"library": tuple(lib.SAM_ACT_BINS), "header": tuple(define(f"VIPER_SAM_N_{k}") for k in ("TGT", "RADAR", "LAUNCH", "SHUT"))}),
+    ("site slots and sizes", (iface.SAM_AGENTS, iface.SAM_OWN_DIM, iface.SAM_ENT_DIM, iface.SAM_SLOTS),
+     {"library": (lib.SAM_AGENTS, lib.SAM_OWN_DIM, lib.SAM_ENT_DIM, lib.SAM_SLOTS)}),
+    ("site mask offsets", (iface.SAM_VM_TGT, iface.SAM_VM_RADAR, iface.SAM_VM_LAUNCH, iface.SAM_VM_SHUT),
+     {"header": tuple(define(f"VIPER_SAM_VM_{k}") for k in ("TGT", "RADAR", "LAUNCH", "SHUT"))}),
     # not pre-registered (training only): the Python mirror against the library
     ("privileged extension dim", lib.vb.PRIVX_DIM, {"iface.py": iface.PRIVX_DIM}),
     ("previous steering inputs", (lib.vb.O_PREV_REF, lib.vb.O_PREV_SPD), {"iface.py": iface.PREV_INPUTS["steer"]}),

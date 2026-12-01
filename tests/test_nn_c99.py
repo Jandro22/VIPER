@@ -8,7 +8,6 @@ also given mission conditioning and self-attention at their zero start: each mus
 import ctypes
 import os
 import re
-import subprocess
 import sys
 import tempfile
 
@@ -22,31 +21,10 @@ from iface import OBS_DIM, BASE_OBS_DIM, MASK_DIM, NB, N_LOGITS, N_TGT, N_SLOTS,
 from models.entity_attention import ViperPolicy, load_policy, widen_for_ext  # noqa: E402
 from export_c99 import export  # noqa: E402
 from viper_puffer import ViperVecEnv  # noqa: E402
+from c99lib import build_nn_library  # noqa: E402
 
 tmp = tempfile.mkdtemp(prefix="vnn_")
-dll_path = os.path.join(ROOT, "build", "viper_nn.dll" if os.name == "nt" else "libviper_nn.so")
-os.makedirs(os.path.join(ROOT, "build", "o_nn"), exist_ok=True)
-if os.name != "nt":                                   # Linux (ARC): the same library with the system C compiler
-    srcs = [os.path.join(ROOT, "core", "src", f) for f in sorted(os.listdir(os.path.join(ROOT, "core", "src"))) if f.endswith(".c")]
-    cc = os.environ.get("CC", "cc")
-    r = subprocess.run([cc, "-O2", "-std=c11", "-mavx2", "-mfma", "-shared", "-fPIC", "-I", os.path.join(ROOT, "core", "include")] + srcs + ["-lm", "-o", dll_path],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        print(r.stderr[-3000:]); raise SystemExit("shared library build failed")
-bat = os.path.join(tmp, "b.bat")
-with open(bat, "w") as f:
-    f.write(f'@echo off\ncall "{os.path.join(ROOT, "tools", "vcvars.bat")}" || exit /b 1\n')
-    srcs = " ".join(f"core\\src\\{n}" for n in sorted(os.listdir(os.path.join(ROOT, "core", "src"))) if n.endswith(".c"))
-    f.write(f'cl /nologo /LD /std:c11 /O2 /fp:precise /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /Icore\\include {srcs} /Fobuild\\o_nn\\ /Fe:build\\viper_nn.dll '
-            '/link /EXPORT:viper_nn_load /EXPORT:viper_nn_step /EXPORT:viper_nn_free /EXPORT:viper_nn_hidden\n')
-r = subprocess.run(["cmd", "/c", bat], cwd=ROOT, capture_output=True, text=True) if os.name == "nt" else subprocess.CompletedProcess([], 0)
-if r.returncode != 0:
-    print(r.stdout[-3000:]); raise SystemExit("DLL build failed")
-C = ctypes.CDLL(dll_path)
-C.viper_nn_load.restype = ctypes.c_void_p; C.viper_nn_load.argtypes = [ctypes.c_char_p]
-C.viper_nn_step.argtypes = [ctypes.c_void_p] * 6
-C.viper_nn_step_traced.argtypes = [ctypes.c_void_p] * 7
-C.viper_nn_step_layers.argtypes = [ctypes.c_void_p] * 7
+C = build_nn_library()
 
 _H = open(os.path.join(ROOT, "core", "include", "viper_nn.h")).read()
 MAX_D, MAX_O, MAX_H, MAX_BLOCKS = (int(re.search(rf"#define {k} (\d+)", _H).group(1))

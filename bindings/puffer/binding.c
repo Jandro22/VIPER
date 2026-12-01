@@ -17,6 +17,7 @@
 #include "viper_vmap.h"
 #include "viper_live.h"
 #include "viper_nn.h"
+#include "viper_sam.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -59,8 +60,12 @@ typedef struct {
     ViperAcmi acmi; int acmi_env; uint32_t acmi_last;
     ViperBrainPilot* blue_pilot;    /* set_pilots: one C99 brain pilot per env for the agents, NULL = actions from Python */
     ViperBrainPilot* red_pilot;     /* set_pilots: one per env for the red jets (the env's red hook), NULL = scripted */
-    int job;                        /* what the worker pool runs: 0 step, 1 brain actions */
+    int job;                        /* what the worker pool runs: 0 step, 1 brain actions, 2 ground-defence brain actions */
+    float* sam_h;                   /* sam_brain_actions: memory [n_envs, VIPER_SAM_AGENTS, hidden] and, per env, the episode */
+    uint32_t* sam_ep; float* sam_t; /* count and time it belongs to (a new episode starts with fresh memory) */
 } Vec;
+
+static ViperNN* g_sam;              /* load_sam_brain: the ground-defence operator */
 
 typedef struct { int next, end; char pad[56]; } HomeBlock;     /* one cache line each */
 typedef struct { Pool* pl; int id; } PoolArg;
@@ -85,8 +90,19 @@ static void brain_env(Vec* v, int i) {
     }
 }
 
+/* the ground-defence operator deciding for every site of env i */
+static void sam_env(Vec* v, int i) {
+    ViperEnv* e = &v->envs[i];
+    const size_t n = (size_t)VIPER_SAM_AGENTS * viper_nn_hidden(g_sam);
+    float* h = v->sam_h + (size_t)i * n;
+    if (e->log.n_episodes != v->sam_ep[i] || e->time_s < v->sam_t[i]) memset(h, 0, n * sizeof(float));
+    v->sam_ep[i] = e->log.n_episodes; v->sam_t[i] = e->time_s;
+    viper_sam_think(e, g_sam, h);
+}
+
 static void step_range_serial(Vec* v, int start, int count) {
     if (v->job == 1) { for (int i = start; i < start + count; i++) brain_env(v, i); return; }
+    if (v->job == 2) { for (int i = start; i < start + count; i++) sam_env(v, i); return; }
     for (int i = start; i < start + count; i++) viper_env_step(&v->envs[i]);
 }
 
@@ -185,7 +201,7 @@ static void vec_free(Vec* v) {
     if (!v) return;
     viper_acmi_close(&v->acmi);
     pool_destroy(v->pool);
-    viper_free64(v->envs); free(v->blue_pilot); free(v->red_pilot);
+    viper_free64(v->envs); free(v->blue_pilot); free(v->red_pilot); free(v->sam_h); free(v->sam_ep); free(v->sam_t);
     if (v->b_obs.obj) PyBuffer_Release(&v->b_obs);
     if (v->b_act.obj) PyBuffer_Release(&v->b_act);
     if (v->b_rew.obj) PyBuffer_Release(&v->b_rew);
@@ -549,6 +565,7 @@ static PyObject* py_set_episodes(PyObject* self, PyObject* args) {
         viper_env_reset(e); viper_env_write_obs(e);
         if (v->blue_pilot) memset(v->blue_pilot[i].seen, 0, sizeof v->blue_pilot[i].seen);   /* new episode: fresh memory */
         if (v->red_pilot) memset(v->red_pilot[i].seen, 0, sizeof v->red_pilot[i].seen);
+        if (v->sam_t) v->sam_t[i] = 1.0e30f;                                        /* likewise the site operators */
     }
     PyBuffer_Release(&b);
     Py_RETURN_NONE;
@@ -598,6 +615,132 @@ static PyObject* py_brain_actions(PyObject* self, PyObject* args) {
     else step_range_serial(v, 0, v->n_envs);
     v->job = 0;
     Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
+}
+
+/* ---------------------------------------------------------------- ground-defence operators (viper_sam.h)
+ * Every array is [n_envs, VIPER_SAM_AGENTS, ...]: one row per site slot, whether or not the episode uses it. */
+#define SAM_ROWS(v) ((size_t)(v)->n_envs * VIPER_SAM_AGENTS)
+static int sam_buf(const Py_buffer* b, size_t need) {
+    if ((size_t)b->len == need) return 1;
+    PyErr_Format(PyExc_ValueError, "ground-defence buffer has %zd bytes, expected %zu", b->len, need);
+    return 0;
+}
+
+/* set_sam_external(handle, on): the sites' actions come from set_sam_actions / sam_brain_actions instead of the built-in
+ * logic; the held actions restart as "search, no target" */
+static PyObject* py_set_sam_external(PyObject* self, PyObject* args) {
+    PyObject* cap; int on; if (!PyArg_ParseTuple(args, "Op", &cap, &on)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) {
+        v->envs[i].sam_external = (uint8_t)on; viper_sam_reset_actions(&v->envs[i]);
+        memset(v->envs[i].sam_rew, 0, sizeof v->envs[i].sam_rew);
+    }
+    Py_RETURN_NONE;
+}
+
+/* sam_obs(handle, obs float32[.., VIPER_SAM_OBS_DIM], mask uint8[.., VIPER_SAM_MASK_DIM]) */
+static PyObject* py_sam_obs(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer bo, bm; if (!PyArg_ParseTuple(args, "Ow*w*", &cap, &bo, &bm)) return 0;
+    Vec* v = get_vec(cap);
+    const int ok = v && sam_buf(&bo, SAM_ROWS(v) * VIPER_SAM_OBS_DIM * sizeof(float)) && sam_buf(&bm, SAM_ROWS(v) * VIPER_SAM_MASK_DIM);
+    if (ok)
+        for (int i = 0; i < v->n_envs; i++)
+            for (int s = 0; s < VIPER_SAM_AGENTS; s++) {
+                const size_t r = (size_t)i * VIPER_SAM_AGENTS + s;
+                viper_sam_write_obs(&v->envs[i], s, (float*)bo.buf + r * VIPER_SAM_OBS_DIM, (unsigned char*)bm.buf + r * VIPER_SAM_MASK_DIM);
+            }
+    PyBuffer_Release(&bo); PyBuffer_Release(&bm);
+    if (!ok) return 0;
+    Py_RETURN_NONE;
+}
+
+/* sam_teacher(handle, out int32[.., 4]) : what the scripted doctrine would do, in the same actions */
+static PyObject* py_sam_teacher(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b; if (!PyArg_ParseTuple(args, "Ow*", &cap, &b)) return 0;
+    Vec* v = get_vec(cap);
+    const int ok = v && sam_buf(&b, SAM_ROWS(v) * VIPER_SAM_BRANCHES * sizeof(int32_t));
+    if (ok)
+        for (int i = 0; i < v->n_envs; i++)
+            for (int s = 0; s < VIPER_SAM_AGENTS; s++)
+                viper_sam_script_action(&v->envs[i], s, (int32_t*)b.buf + ((size_t)i * VIPER_SAM_AGENTS + s) * VIPER_SAM_BRANCHES);
+    PyBuffer_Release(&b);
+    if (!ok) return 0;
+    Py_RETURN_NONE;
+}
+
+/* set_sam_actions(handle, act int32[.., 4]) : held until the next call (a launch or shutdown order is used up once) */
+static PyObject* py_set_sam_actions(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b; if (!PyArg_ParseTuple(args, "Oy*", &cap, &b)) return 0;
+    Vec* v = get_vec(cap);
+    const int ok = v && sam_buf(&b, SAM_ROWS(v) * VIPER_SAM_BRANCHES * sizeof(int32_t));
+    if (ok)
+        for (int i = 0; i < v->n_envs; i++)
+            for (int s = 0; s < VIPER_SAM_AGENTS; s++)
+                viper_sam_set_action(&v->envs[i], s, (const int32_t*)b.buf + ((size_t)i * VIPER_SAM_AGENTS + s) * VIPER_SAM_BRANCHES);
+    PyBuffer_Release(&b);
+    if (!ok) return 0;
+    Py_RETURN_NONE;
+}
+
+/* sam_rewards(handle, out float32[n_envs, VIPER_SAM_AGENTS]) : each site's reward since the last call */
+static PyObject* py_sam_rewards(PyObject* self, PyObject* args) {
+    PyObject* cap; Py_buffer b; if (!PyArg_ParseTuple(args, "Ow*", &cap, &b)) return 0;
+    Vec* v = get_vec(cap);
+    const int ok = v && sam_buf(&b, SAM_ROWS(v) * sizeof(float));
+    if (ok)
+        for (int i = 0; i < v->n_envs; i++) {
+            memcpy((float*)b.buf + (size_t)i * VIPER_SAM_AGENTS, v->envs[i].sam_rew, VIPER_SAM_AGENTS * sizeof(float));
+            memset(v->envs[i].sam_rew, 0, sizeof v->envs[i].sam_rew);
+        }
+    PyBuffer_Release(&b);
+    if (!ok) return 0;
+    Py_RETURN_NONE;
+}
+
+/* load_sam_brain(path) -> bool: an exported operator (sam_ew.bin) for sam_brain_actions */
+static PyObject* py_load_sam_brain(PyObject* self, PyObject* args) {
+    const char* path; if (!PyArg_ParseTuple(args, "s", &path)) return 0;
+    ViperNN* nn = viper_nn_load(path);
+    if (!nn) Py_RETURN_FALSE;
+    if (!viper_nn_is_sam(nn)) { viper_nn_free(nn); Py_RETURN_FALSE; }
+    if (g_sam) viper_nn_free(g_sam);
+    g_sam = nn;
+    Py_RETURN_TRUE;
+}
+
+/* sam_brain_actions(handle, out int32[.., 4] or None): every living site decides with the loaded operator (call once per
+ * second of simulated time, with set_sam_external on); the held actions are also copied to out */
+static PyObject* py_sam_brain_actions(PyObject* self, PyObject* args) {
+    PyObject *cap, *out = Py_None; if (!PyArg_ParseTuple(args, "O|O", &cap, &out)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    if (!g_sam) { PyErr_SetString(PyExc_RuntimeError, "load_sam_brain first"); return 0; }
+    static int hidden;                                  /* of the brain the memory was sized for */
+    if (!v->sam_h || hidden != viper_nn_hidden(g_sam)) {
+        hidden = viper_nn_hidden(g_sam);
+        free(v->sam_h); free(v->sam_ep); free(v->sam_t);
+        v->sam_h = (float*)calloc(SAM_ROWS(v) * (size_t)hidden, sizeof(float));
+        v->sam_ep = (uint32_t*)calloc((size_t)v->n_envs, sizeof(uint32_t));
+        v->sam_t = (float*)calloc((size_t)v->n_envs, sizeof(float));
+        if (!v->sam_h || !v->sam_ep || !v->sam_t) return PyErr_NoMemory();
+    }
+    Py_BEGIN_ALLOW_THREADS
+    v->job = 2;
+    if (v->pool && v->n_envs > 1) pool_run(v->pool, 0, v->n_envs);
+    else step_range_serial(v, 0, v->n_envs);
+    v->job = 0;
+    Py_END_ALLOW_THREADS
+    if (out != Py_None) {
+        Py_buffer b;
+        if (PyObject_GetBuffer(out, &b, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) return 0;
+        const int ok = sam_buf(&b, SAM_ROWS(v) * VIPER_SAM_BRANCHES * sizeof(int32_t));
+        if (ok)
+            for (int i = 0; i < v->n_envs; i++)
+                memcpy((int32_t*)b.buf + (size_t)i * VIPER_SAM_AGENTS * VIPER_SAM_BRANCHES, v->envs[i].sam_act,
+                       VIPER_SAM_AGENTS * VIPER_SAM_BRANCHES * sizeof(int32_t));
+        PyBuffer_Release(&b);
+        if (!ok) return 0;
+    }
     Py_RETURN_NONE;
 }
 
@@ -772,6 +915,13 @@ static PyMethodDef methods[] = {
     { "privileged_ext", py_privileged_ext, METH_VARARGS, "privileged_ext(handle, out)" },
     { "set_sam_doctrine", py_set_sam_doctrine, METH_VARARGS, "set_sam_doctrine(handle, bits, coast_s=0)" },
     { "set_rf", py_set_rf, METH_VARARGS, "set_rf(handle, flags, notch, clutter, jam_blue, jam_red, sidelobe, base, top, beta, eccm)" },
+    { "set_sam_external", py_set_sam_external, METH_VARARGS, "set_sam_external(handle, on)" },
+    { "sam_obs", py_sam_obs, METH_VARARGS, "sam_obs(handle, obs, mask)" },
+    { "sam_teacher", py_sam_teacher, METH_VARARGS, "sam_teacher(handle, out)" },
+    { "set_sam_actions", py_set_sam_actions, METH_VARARGS, "set_sam_actions(handle, act)" },
+    { "sam_rewards", py_sam_rewards, METH_VARARGS, "sam_rewards(handle, out): rewards since the last call" },
+    { "load_sam_brain", py_load_sam_brain, METH_VARARGS, "load_sam_brain(path) -> bool" },
+    { "sam_brain_actions", py_sam_brain_actions, METH_VARARGS, "sam_brain_actions(handle, out=None)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
     { 0, 0, 0, 0 }
 };
@@ -802,6 +952,15 @@ PyMODINIT_FUNC PyInit_viper_binding(void) {
     PyModule_AddIntConstant(m, "ACT_BRANCHES", VIPER_ACT_BRANCHES);
     PyModule_AddIntConstant(m, "E_TYPE", E_TYPE);
     PyModule_AddIntConstant(m, "KC_MAX", VIPER_KC_MAX);
+    PyModule_AddIntConstant(m, "SAM_AGENTS", VIPER_SAM_AGENTS);       /* the ground-defence interface (viper_iface.h) */
+    PyModule_AddIntConstant(m, "SAM_OWN_DIM", VIPER_SAM_OWN_DIM);
+    PyModule_AddIntConstant(m, "SAM_ENT_DIM", VIPER_SAM_ENT_DIM);
+    PyModule_AddIntConstant(m, "SAM_SLOTS", VIPER_SAM_SLOTS);
+    PyModule_AddIntConstant(m, "SAM_OBS_DIM", VIPER_SAM_OBS_DIM);
+    PyModule_AddIntConstant(m, "SAM_MASK_DIM", VIPER_SAM_MASK_DIM);
+    PyModule_AddIntConstant(m, "SAM_IFACE_VERSION", VIPER_SAM_IFACE_VERSION);
+    PyModule_AddObject(m, "SAM_SCHEMA_HASH", PyLong_FromUnsignedLong(viper_sam_schema_hash()));
+    PyModule_AddObject(m, "SAM_ACT_BINS", Py_BuildValue("(iiii)", VIPER_SAM_N_TGT, VIPER_SAM_N_RADAR, VIPER_SAM_N_LAUNCH, VIPER_SAM_N_SHUT));
     PyModule_AddObject(m, "SCHEMA_HASH", PyLong_FromUnsignedLong(viper_schema_hash()));
     {
         static const int BINS[VIPER_ACT_BRANCHES] = { VIPER_N_TGT, VIPER_N_WPN, VIPER_N_REF, VIPER_N_DAZ, VIPER_N_DEL, VIPER_N_GFRAC, VIPER_N_SPEED,

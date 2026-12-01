@@ -1,0 +1,19 @@
+# Stage 6: the neural ground-defence operator (train/train_sam.py).  One decision per site per second; the attacking
+# aircraft are frozen: half the envs the scripted tactician, half the shipped neural pilot.
+name: sam_ew
+envs: 4096
+horizon: 64
+level: 4
+blue: mix
+blue_neural_frac: 0.5
+doctrine: 14          # coast-and-reacquire 2, multi-site handoff 4, longer-reach interceptor 8
+rf: 15                # terrain diffraction, radar equation, noise jamming, cloud
+jam_w: 1000
+jam_frac: 0.5
+hidden: 192           # about 300,000 weights
+blocks: 0
+bc_iters: 60          # imitate the scripted doctrine first
+bc_beta_end: 0.5
+silence_cost: 0.0     # the simulator's reward alone; see the README before launching
+total_decisions: 300000000
+minutes: 2800         # a stop in case the cluster is slow; both limits count over all sessions

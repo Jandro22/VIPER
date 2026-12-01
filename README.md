@@ -239,6 +239,30 @@ python train\uq_sweep.py screen --scenario sead --pilot scripted --seeds 128 --i
 
 Against a 1 kW self-protection jammer, a site's fire-control radar burns through at about 16 km (42 km without jamming). That comes from an anti-jamming margin of 20 dB that was set to give this distance, so vary it along with the jammer power. Over the island with all the physics on and the longer-reach interceptor, the jammer cuts site launches from 281 to 45 in 128 episodes. `tests/test_rf.c` checks each effect.
 
+### Neural ground-defence operator (optional, not yet trained)
+
+`env.set_sam_external(True)` hands the sites to an outside decision maker, the way opposing jets can already be flown from outside. Once a second each site sees its own state, the aircraft its radar or a neighbour's holds (or only a bearing, if it is silent and the aircraft is transmitting), inbound anti-radiation missiles, the other sites and its own interceptors. It answers with a target, a radar mode (off, search, track), hold or launch, and an optional 5, 10 or 20 s shutdown ([`core/include/viper_sam.h`](core/include/viper_sam.h)). The built-in doctrine can answer in the same actions. The default sites and the pilot's interface are unchanged.
+
+- **Reward:** health taken from attacking aircraft, plus 0.5 per aircraft brought down, minus 1 per site lost and 0.05 per interceptor.
+- **Network:** the pilot's design at about 300,000 weights ([`train/models/sam_policy.py`](train/models/sam_policy.py)). It exports as a VNN5 `.bin` with its own schema hash, and `libviper` runs it (`viper_sam_think`).
+- **Training:** [`train/train_sam.py`](train/train_sam.py) imitates the doctrine first, then runs PPO against the scripted tactician and the shipped neural pilot, with the longer-reach interceptor, coast, handoff, the sensor physics and jammers in half the episodes. **No operator has been trained.**
+- **Checks:** `tests/test_sam.c` (observation, actions, rewards), `tests/test_sam_nn.py` (PyTorch against C99), the external-action case of `tests/test_cuda_env_equivalence.py`, and `tests/test_sam_train.py` (train, resume, export, evaluate).
+
+[`train/eval_sam.py`](train/eval_sam.py), 128 episodes on the same seeds against the scripted tactician:
+
+| Sites | Reward per episode | Sites lost | Blue jet lost | Interceptors per episode | Attack succeeded |
+|---|---|---|---|---|---|
+| Every radar off | −0.46 | 21% | 0.0% | 0 | 6% |
+| Built-in logic | −2.07 | 95% | 4.7% | 1.05 | 91% |
+| The same doctrine through the new actions | −2.11 | 96% | 3.9% | 1.11 | 92% |
+
+- **The new interface reproduces the built-in sites** to within the noise of this sample.
+- **With this reward, hiding beats fighting.** A transmitting site is usually destroyed and rarely hits anything, so training is likely to learn to stay silent. `--silence-cost` subtracts a penalty for every second a living site's radar is off; it is 0 by default. Choose it, or accept silence as the answer, before a long run.
+
+```powershell
+python train\eval_sam.py --blue scripted --episodes 128
+```
+
 ## Showcase
 
 | Spectate with live neural brain graphs | Hologram replay of a 2v2 furball |
@@ -329,7 +353,7 @@ C tests:
 .\build.bat
 ```
 
-This writes the test programs to `build\`. CI runs on pushes to `master` and on pull requests: it runs the C tests (the slow flight controller gates in their own job), builds both executables, and checks the C99 pilot against PyTorch.
+This writes the test programs to `build\`. CI runs on pushes to `master` and on pull requests: it runs the C tests (the slow flight controller gates in their own job), builds both executables, and checks the C99 pilot and the ground-defence runtime against PyTorch.
 
 `test_dlz_drift` fails after any change to `viper_weapons.c` until the launch-zone table is rebuilt on a CUDA GPU (`tools\build_dlz.ps1`, or `scripts/build_dlz.sh` on Linux; under 2 minutes on the development laptop). If the weapon flight changed, the new table also changes the launch probabilities the pilots see.
 
@@ -358,6 +382,7 @@ export VIPER_ACCOUNT=<account>
 scripts/arc/submit.sh l40s build_test    # build everything and run the checks
 scripts/arc/submit.sh l40s dlz           # a new launch-zone table
 scripts/arc/submit.sh l40s train         # one array task per seed, 0 to 4
+scripts/arc/submit.sh a30 sam_ew         # the ground-defence operator, seeds 0 to 2, then its evaluation
 ```
 
 Each job snapshots the tracked files at submission, builds them on the node's local disk, and writes logs and checkpoints under `/scratch/$USER/viper/runs/`. Scratch is purged after 90 days, so copy out what you keep. The modules loaded are `Miniforge3` and `CUDA`; set `VIPER_MODULES` if `module spider cuda` shows another name.
