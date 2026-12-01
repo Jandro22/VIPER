@@ -33,6 +33,7 @@ void viper_env_write_obs(ViperEnv* e);            /* refresh observation + mask 
 void viper_env_write_obs_agent(ViperEnv* e, int jet, int legacy, float* out, unsigned char* mask);   /* any jet */
 void viper_env_privileged(const ViperEnv* e, int agent, float* out);   /* VIPER_PRIV_DIM, critic only (truth) */
 void viper_env_auxiliary(const ViperEnv* e, int agent, float* out);    /* VIPER_AUX_DIM belief targets */
+void viper_env_privx(const ViperEnv* e, int agent, float* out);        /* VIPER_PRIVX_DIM, critic only (truth) */
 void viper_env_metrics(const ViperEnv* e, float* out);                 /* VIPER_METRICS of the last finished episode */
 void viper_env_apply_action(ViperEnv* e, int jet, const int32_t* act, int legacy);  /* decode + mask + FCC / FPEC command */
 void viper_env_tick(ViperEnv* e);                 /* one 10 Hz FCC tick (10 physics ticks) of every jet = begin + 10 substeps + end */

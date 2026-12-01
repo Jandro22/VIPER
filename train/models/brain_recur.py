@@ -3,18 +3,40 @@
 Per step it is exactly ViperPolicy.recur():  q = wq([o, h]);  c = attention(q, K, V, valid);  h = GRUCell([o, wo(c) * any], h).
 Left to autograd, the 64-step loop spends almost all its time on bookkeeping for hundreds of small operations.  Here every
 product that does not need h is computed once for all steps, the loop does the dozen that do, and every weight gradient is one
-large matrix product after the loop.  Full float32 precision.  Checked against the autograd loop by tests/test_policy_fast.py."""
+large matrix product after the loop.  Full float32 precision.  Checked against the autograd loop by tests/test_policy_fast.py.
+With ln_gain / ln_bias (the layer-normalised GRU) each of the six H-wide gate pre-activations is normalised first."""
 import torch
 
 NEG = -1.0e4
+LN_EPS = 1.0e-5
+
+
+def layer_norm_parts(x, gain, bias):
+    """x [B, 3H]: each of its three H-wide parts normalised, then scaled and shifted by its own gain and bias [3H] ->
+    (result [B, 3H], the normalised values [B,3,H] and inverse deviations [B,3,1] that the backward pass needs)."""
+    B, n = x.shape
+    p = x.reshape(B, 3, n // 3)
+    d = p - p.mean(-1, keepdim=True)
+    inv = torch.rsqrt(d.square().mean(-1, keepdim=True) + LN_EPS)
+    unit = d * inv
+    return (unit * gain.view(3, -1) + bias.view(3, -1)).reshape(B, n), unit, inv
+
+
+def layer_norm_back(dy, unit, inv, gain):
+    """the gradient wrt layer_norm_parts' input, given dy [B,3H] wrt its result."""
+    B = dy.shape[0]
+    g = dy.reshape(B, 3, -1) * gain.view(3, -1)
+    return (inv * (g - g.mean(-1, keepdim=True) - unit * (g * unit).mean(-1, keepdim=True))).reshape(B, -1)
 
 
 class BrainUnroll(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, o, K, V, valid, h0, done_prev, wq_w, wq_b, wo_w, wo_b, w_ih, w_hh, b_ih, b_hh):
-        """o [T,B,O]; K, V [T,B,heads,slots,hd]; valid [T,B,slots] bool; h0 [B,H]; done_prev [T,B] -> H [T,B,H]."""
+    def forward(ctx, o, K, V, valid, h0, done_prev, wq_w, wq_b, wo_w, wo_b, w_ih, w_hh, b_ih, b_hh, ln_gain=None, ln_bias=None):
+        """o [T,B,O]; K, V [T,B,heads,slots,hd]; valid [T,B,slots] bool; h0 [B,H]; done_prev [T,B] -> H [T,B,H].
+        ln_gain, ln_bias [6H]: the normalised GRU's gains and shifts (both or neither)."""
         with torch.autocast("cuda", enabled=False):                      # callers train under bf16 autocast; this runs in float32
-            return BrainUnroll._forward(ctx, o, K, V, valid, h0, done_prev, wq_w, wq_b, wo_w, wo_b, w_ih, w_hh, b_ih, b_hh)
+            return BrainUnroll._forward(ctx, o, K, V, valid, h0, done_prev, wq_w, wq_b, wo_w, wo_b, w_ih, w_hh, b_ih, b_hh,
+                                        ln_gain, ln_bias)
 
     @staticmethod
     def backward(ctx, dH):
@@ -22,7 +44,7 @@ class BrainUnroll(torch.autograd.Function):
             return BrainUnroll._backward(ctx, dH)
 
     @staticmethod
-    def _forward(ctx, o, K, V, valid, h0, done_prev, wq_w, wq_b, wo_w, wo_b, w_ih, w_hh, b_ih, b_hh):
+    def _forward(ctx, o, K, V, valid, h0, done_prev, wq_w, wq_b, wo_w, wo_b, w_ih, w_hh, b_ih, b_hh, ln_gain, ln_bias):
         T, B, O = o.shape
         nh, S, hd = K.shape[2:]
         d, H = nh * hd, h0.shape[1]
@@ -39,7 +61,11 @@ class BrainUnroll(torch.autograd.Function):
         keep = (1.0 - done_prev.float()).unsqueeze(-1)                                    # [T,B,1]
         bad = ~valid[:, :, None, None, :]                                                 # [T,B,1,1,S]
         Kt = K.transpose(-1, -2)                                                          # [T,B,nh,hd,S]
+        norm = ln_gain is not None
+        if norm:
+            ln_gain, ln_bias = ln_gain.float(), ln_bias.float()
         steps = [[] for _ in range(8)]
+        ln_steps = [[] for _ in range(4)]
         out = []
         for t, (kp, qo_t, Kt_t, bad_t, V_t, any_t, xo_t) in enumerate(zip(keep.unbind(0), qo.unbind(0), Kt.unbind(0), bad.unbind(0),
                                                                           V.unbind(0), any_.unbind(0), xo.unbind(0))):
@@ -49,7 +75,13 @@ class BrainUnroll(torch.autograd.Function):
             w = torch.softmax((torch.matmul(q, Kt_t) * scale).masked_fill(bad_t, NEG), dim=-1)      # [B,nh,1,S]
             c = torch.matmul(w, V_t.view(B, nh, S, hd)).view(B, d)
             gx = xo_t + torch.addmm(m_b, c, Mt) * any_t
-            hr, hz, hn = gh[:, d:].chunk(3, dim=1)
+            gm = gh[:, d:]
+            if norm:
+                gm, uh, ih = layer_norm_parts(gm, ln_gain[3 * H:], ln_bias[3 * H:])
+                gx, ux, ix = layer_norm_parts(gx, ln_gain[:3 * H], ln_bias[:3 * H])
+                for lst, v in zip(ln_steps, (ux, ix, uh, ih)):
+                    lst.append(v)
+            hr, hz, hn = gm.chunk(3, dim=1)
             xr, xz, xn = gx.chunk(3, dim=1)
             r, z = torch.sigmoid(xr + hr), torch.sigmoid(xz + hz)
             n = torch.tanh(torch.addcmul(xn, r, hn))
@@ -58,14 +90,21 @@ class BrainUnroll(torch.autograd.Function):
             h = torch.lerp(n, h, z)
             out.append(h)
         H_all = torch.stack(out)
-        ctx.save_for_backward(o, K, V, valid, any_, keep, wq_w, wo_w, wo_b, w_o, w_c, M, W_h, *[torch.stack(s) for s in steps])
-        ctx.dims = (T, B, O, nh, S, hd, d, H)
+        saved = [o, K, V, valid, any_, keep, wq_w, wo_w, wo_b, w_o, w_c, M, W_h, *[torch.stack(s) for s in steps]]
+        if norm:
+            saved += [ln_gain, *[torch.stack(s) for s in ln_steps]]
+        ctx.save_for_backward(*saved)
+        ctx.dims = (T, B, O, nh, S, hd, d, H, norm)
         return H_all
 
     @staticmethod
     def _backward(ctx, dH):
-        (o, K, V, valid, any_, keep, wq_w, wo_w, wo_b, w_o, w_c, M, W_h, h_in, q, w, c, r, z, n, hn) = ctx.saved_tensors
-        T, B, O, nh, S, hd, d, H = ctx.dims
+        T, B, O, nh, S, hd, d, H, norm = ctx.dims
+        saved = ctx.saved_tensors
+        (o, K, V, valid, any_, keep, wq_w, wo_w, wo_b, w_o, w_c, M, W_h, h_in, q, w, c, r, z, n, hn) = saved[:21]
+        if norm:
+            ln_gain, ux, ix, uh, ih = saved[21:]
+            g_gain, g_bias = torch.zeros(6 * H, device=dH.device), torch.zeros(6 * H, device=dH.device)
         scale = hd ** -0.5
         dH = dH.float()
         q = q.view(T, B, nh, 1, hd)
@@ -84,6 +123,11 @@ class BrainUnroll(torch.autograd.Function):
             dz = g * kz * sz
             dgx = torch.cat([dr, dz, dn], dim=1)
             dghh = torch.cat([dr, dz, dn * r_t], dim=1)
+            if norm:                                                                      # back through the six normalisations
+                g_gain[:3 * H] += (dgx.view(B, 3, H) * ux[t]).sum(0).reshape(-1); g_bias[:3 * H] += dgx.sum(0)
+                g_gain[3 * H:] += (dghh.view(B, 3, H) * uh[t]).sum(0).reshape(-1); g_bias[3 * H:] += dghh.sum(0)
+                dgx = layer_norm_back(dgx, ux[t], ix[t], ln_gain[:3 * H])
+                dghh = layer_norm_back(dghh, uh[t], ih[t], ln_gain[3 * H:])
             dc = (dgx * any_t) @ M                                                        # [B,d]
             dw = torch.matmul(dc.view(B, nh, 1, hd), Vt_t.view(B, nh, hd, S))             # [B,nh,1,S]
             ds = w_t * (dw - (w_t * dw).sum(-1, keepdim=True)) * good_t
@@ -104,4 +148,5 @@ class BrainUnroll(torch.autograd.Function):
         d_o = (F(d_q) @ wq_w[:, :O] + F(d_gx) @ w_o).view(T, B, O)
         d_K = d_s.permute(0, 1, 2, 4, 3) * q * scale                                      # [T,B,nh,S,hd]
         d_V = w.permute(0, 1, 2, 4, 3) * d_c
-        return (d_o, d_K, d_V, None, carry, None, g_wq, g_wq_b, g_wo, g_wo_b, g_wih, g_whh, g_bih, g_bhh)
+        grads = (d_o, d_K, d_V, None, carry, None, g_wq, g_wq_b, g_wo, g_wo_b, g_wih, g_whh, g_bih, g_bhh)
+        return grads + (g_gain, g_bias) if norm else grads

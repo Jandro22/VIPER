@@ -308,6 +308,27 @@ v3_report: mixed_dr1.objective_completion
 iface_ext_version: 1
 iface_ext_dim: 15
 
+# ===================================================================================================================
+# AMENDMENT 8 - 2026-11-30.  A record and an exploratory registration.  No gate, reference, threshold or evaluation
+# setting changed.
+#
+# Record, environment of the v3 arm: the five v3 seeds of amendment 6 were submitted on 2026-11-30 from commit da821c1.
+# Between amendment 6 and that commit the simulator gained options that are off by default and one fix that is not: with
+# the target within 10 degrees of dead astern and the wings level, the side of a navigation turn followed round-off in the
+# roll angle (Linux and Windows builds disagreed); wings level now counts as banked right (core/src/viper_fcc.c).  Scripted
+# trajectories differ from the earlier build in such cases only; the scripted mission benchmark is unchanged.  The
+# reference values above were measured before the fix and were not re-measured.
+#
+# Exploratory ground-attack ablations (not gate arms; train/configs/ablate_cas.yaml, scripts/arc/ablations.sh): the base
+# arm and nine arms that each add one change to it (training starts, previous-choice dropout, switch weighting, all three,
+# self-attention, mission conditioning, layer-normalised GRU, distributional value, privileged extension), 3 seeds each
+# (protocol_exploratory_seeds), 2e8 decisions per seed.  Measure, fixed before any run: the ground-attack success of the
+# standard starts at full randomisation, averaged over the last three selection evaluations of a seed, then over seeds.
+# An arm that changes the pilot's shape and passes is not within the brain budget until measured so.  Any gate claim for a
+# combination chosen from these arms needs its own amendment and fresh evaluation seeds.
+ablation_seeds: 3
+ablation_decisions_per_seed: 200000000
+
 # ---- reference values and derived thresholds (written by train/make_refs.py) ----
 # evaluation seed base 8200019, 500 episodes per cell
 ref_v1_floor_traffic_dr1_win: 0.000000

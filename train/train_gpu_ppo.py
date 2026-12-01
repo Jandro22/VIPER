@@ -16,6 +16,13 @@
   --mix block), --dr-per-mission (each block's dr_scale climbs on its own success), --imitate-student-end (the student's share
   of an imitation block's episodes ramps up over the run) and --imitate-rl-from (from that fraction of the run the imitation
   blocks get the policy gradient too, the student flies all their episodes, and --imitate-rl-teacher anchors them to the script).
+* ablation options (all off by default, each independent):
+  ground attack     --cas-offaxis, --cas-inside, --cas-eye-lo (training starts, not used by the selection evaluation);
+                    --prev-dropout (share of the chosen blocks' episodes in which the previous-choice inputs the student sees
+                    are zeroed; the script still sees them); --change-weight (teacher-loss weight of the decisions where the
+                    script's target, weapon or steering reference changes)
+  actor             --self-attn, --film (mission conditioning, needs --ext), --ln-gru (layer-normalised GRU)
+  critic            --value-bins (HL-Gauss distributional value), --priv-ext (the privileged extension as extra inputs)
 
 usage: python train/train_gpu_ppo.py --config train/configs/v2_sead.yaml --out train/checkpoints/run.pt --minutes 20
 """
@@ -28,7 +35,8 @@ import numpy as np
 import torch
 
 from common import load_config, device, discount, ROOT
-from iface import OBS_DIM, BASE_OBS_DIM, MASK_DIM, NB, PRIV_DIM, AUX_DIM, SCHEMA_HASH, METRIC_NAMES, OWN_DIM, ENT_DIM, N_SLOTS, LEVELS
+from iface import (OBS_DIM, BASE_OBS_DIM, MASK_DIM, NB, PRIV_DIM, PRIVX_DIM, AUX_DIM, SCHEMA_HASH, METRIC_NAMES, OWN_DIM, ENT_DIM,
+                   N_SLOTS, LEVELS, PREV_INPUTS, A_TGT, A_WPN, A_REF)
 from gpu_env import GpuVecEnv
 from models.entity_attention import ViperPolicy, Critic, symlog, symexp, save_policy, load_policy, table_kl, widen_for_ext, SYSID_IDX
 from plr import PrioritizedLevelReplay
@@ -55,6 +63,18 @@ def parse_args(argv=None):
     ap.add_argument("--blocks", type=int, default=0, help="residual pre-norm MLP blocks between the GRU and the heads (0-4)")
     ap.add_argument("--ext", type=int, default=0, help="brain: also read the observation extension (mission, CAS release geometry); "
                     "with --init, a brain without it is widened with zero weights")
+    ap.add_argument("--film", type=int, default=0, help="brain: mission conditioning of the GRU output (needs --ext 1)")
+    ap.add_argument("--ln-gru", type=int, default=0, help="brain: layer-normalised GRU")
+    ap.add_argument("--value-bins", type=int, default=0, help="> 0: HL-Gauss distributional critic with this many cells of symlog value")
+    ap.add_argument("--value-vmax", type=float, default=4.0, help="with --value-bins: the cells cover symlog values in [-vmax, vmax]")
+    ap.add_argument("--priv-ext", type=int, default=0, help="the critic also reads the privileged extension (training only)")
+    ap.add_argument("--cas-offaxis", type=float, default=0.0, help="ground attack: start headings up to this many degrees off the run-in")
+    ap.add_argument("--cas-inside", type=float, default=0.0, help="ground attack: share of starts inside the release distance")
+    ap.add_argument("--cas-eye-lo", type=float, default=0.0, help="ground attack: > 0 draws each episode's visual range from this..1 times normal")
+    ap.add_argument("--prev-dropout", type=float, default=0.0, help="share of episodes in which the student sees the previous-choice inputs zeroed")
+    ap.add_argument("--prev-dropout-inputs", default="steer", choices=sorted(PREV_INPUTS), help="which previous-choice inputs are dropped")
+    ap.add_argument("--prev-dropout-blocks", default="cas", help="with --mix: the blocks it applies to (comma separated, or all)")
+    ap.add_argument("--change-weight", type=float, default=1.0, help="teacher-loss weight where the script changes target, weapon or reference")
     ap.add_argument("--sysid-coef", type=float, default=0.0, help="> 0: train the GRU to predict the hidden DR values (training-only head)")
     ap.add_argument("--mission-values", type=int, default=0, help="with --mix: one critic value head per mission block")
     ap.add_argument("--dr-per-mission", type=int, default=0, help="with --mix: a separate dr_scale curriculum per block (uses --dr-* settings)")
@@ -125,6 +145,10 @@ def parse_args(argv=None):
             raise SystemExit(f"unknown keys in {pre.config}: {unknown}")
         ap.set_defaults(**{k: v for k, v in cfg.items() if k in known})
     a = ap.parse_args(argv)
+    if a.film and not a.ext:
+        raise SystemExit("--film reads the mission from the observation extension: add --ext 1")
+    if not 0.0 <= a.prev_dropout <= 1.0 or a.change_weight <= 0.0:
+        raise SystemExit("--prev-dropout is a share (0 to 1) and --change-weight must be positive")
     if a.obs_mode == "legacy" and (a.teacher_coef > 0 or a.bc_iters > 0):
         raise SystemExit("script-from-obs gate: the tactician reads the v2 observation; it is not a legal teacher for the legacy observation (1a)")
     return a
@@ -166,6 +190,10 @@ def main(argv=None):
         if drc is not None:
             drc.load_state_dict(saved["curriculum"])
     dr = drc.scale if drc is not None else a.dr_scale
+    if a.priv_ext:
+        env.enable_privx()
+    if a.cas_offaxis > 0 or a.cas_inside > 0 or a.cas_eye_lo > 0:      # training starts only: the selection evaluation is unchanged
+        env.set_cas_start(a.cas_offaxis, a.cas_inside, a.cas_eye_lo)
     env.set_dr_scale(dr, reset=True)
     env.set_dr_scale_slice(0, int(a.dr0_frac * N), 0.0, reset=True)
     if mdr is not None:
@@ -177,31 +205,40 @@ def main(argv=None):
         mission_env[lo:hi] = k
     heads = len(env.blocks) if (mix and a.mission_values) else 1
 
+    def new_critic(own_dim):
+        return Critic(own_dim, heads=heads, bins=a.value_bins, vmax=a.value_vmax, priv_extra=PRIVX_DIM if a.priv_ext else 0).to(dev)
+
     if saved:
         net = ViperPolicy.from_config(saved["config"]).to(dev)
         net.load_state_dict(saved["model"])
         net.radar_head = saved["radar_head"]
-        critic = Critic(net.own_dim, heads=heads).to(dev)
+        critic = new_critic(net.own_dim)
         critic.load_state_dict(saved["critic"])
     elif a.init:
         net, ck = load_policy(a.init, dev)
-        if (a.blocks and not net.blocks) or (a.sysid_coef > 0 and not net.sysid):
-            if a.hidden_size and a.hidden_size != net.hidden:
-                raise SystemExit("--init: the hidden size of a warm start cannot change")
-            grown = ViperPolicy.from_config({**net.config(), "blocks": max(a.blocks, net.blocks), "sysid": a.sysid_coef > 0 or net.sysid}).to(dev)
-            missing, unexpected = grown.load_state_dict(net.state_dict(), strict=False)
-            assert not unexpected and all(k.startswith(("trunk_blocks.", "sysid_head.")) for k in missing), (missing, unexpected)
-            grown.radar_head, grown.commit_head = net.radar_head, net.commit_head
-            net = grown                                             # new residual blocks start as the identity
         if a.ext and not net.ext:
             net = widen_for_ext(net)                                # the new inputs start with zero weights
-        critic = Critic(net.own_dim, heads=heads).to(dev)
+        if a.ln_gru and not net.ln_gru:
+            raise SystemExit("--init: a warm start cannot switch to the layer-normalised GRU (it would change what the pilot does)")
+        if ((a.blocks and not net.blocks) or (a.sysid_coef > 0 and not net.sysid) or (a.film and net.film is None)
+                or (a.self_attn and not net.self_attn)):
+            if a.hidden_size and a.hidden_size != net.hidden:
+                raise SystemExit("--init: the hidden size of a warm start cannot change")
+            cfg = {**net.config(), "blocks": max(a.blocks, net.blocks), "sysid": a.sysid_coef > 0 or net.sysid,
+                   "film": bool(a.film) or net.film is not None, "self_attn": bool(a.self_attn) or net.self_attn}
+            grown = ViperPolicy.from_config(cfg).to(dev)
+            missing, unexpected = grown.load_state_dict(net.state_dict(), strict=False)
+            added = ("trunk_blocks.", "sysid_head.", "film.", "sq.", "sk.", "sv.", "so.")
+            assert not unexpected and all(k.startswith(added) for k in missing), (missing, unexpected)
+            grown.radar_head, grown.commit_head = net.radar_head, net.commit_head
+            net = grown                                 # new blocks, conditioning and self-attention all start as the identity
+        critic = new_critic(net.own_dim)
         if ck.get("critic") is not None:
             critic.load_from(ck["critic"])
     else:
         net = ViperPolicy(a.arch, a.obs_mode, width=a.width, self_attn=bool(a.self_attn), hidden_size=a.hidden_size or None,
-                          blocks=a.blocks, sysid=a.sysid_coef > 0, ext=bool(a.ext)).to(dev)
-        critic = Critic(net.own_dim, heads=heads).to(dev)
+                          blocks=a.blocks, sysid=a.sysid_coef > 0, ext=bool(a.ext), film=bool(a.film), ln_gru=bool(a.ln_gru)).to(dev)
+        critic = new_critic(net.own_dim)
     net.commit_head = bool(a.commit_head)
     H = net.hidden
     # The brain's update has fixed shapes, so it is recorded too; the legacy one skips empty entity slots (data-dependent).
@@ -255,7 +292,7 @@ def main(argv=None):
     D = env.obs_dim
     obs_b = torch.zeros(T, N, D, device=dev, dtype=torch.float16)
     mask_b = torch.zeros(T, N, MASK_DIM, device=dev, dtype=torch.uint8)
-    priv_b = torch.zeros(T, N, PRIV_DIM, device=dev, dtype=torch.float16)
+    priv_b = torch.zeros(T, N, PRIV_DIM + (PRIVX_DIM if a.priv_ext else 0), device=dev, dtype=torch.float16)
     aux_b = torch.zeros(T, N, AUX_DIM, device=dev, dtype=torch.float16)
     act_b = torch.zeros(T, N, NB, device=dev, dtype=torch.long)
     teach_b = torch.zeros(T, N, NB, device=dev, dtype=torch.long)
@@ -270,8 +307,16 @@ def main(argv=None):
     print(f"PPO v2: {N} envs x {T} ({a.hz} Hz, gamma {gamma:.5f} = {a.tau_h:g} s, lambda {lam:.4f}), {a.arch}/{a.obs_mode} {n_params / 1e3:.0f}k params, "
           f"scenario {a.scenario} level {a.level} dr {dr:g}", flush=True)
 
-    def critic_value(o, p):
-        return symexp(critic(o, p, mission_env).float())
+    def critic_value(o, p, px):
+        return symexp(critic(o, torch.cat([p, px], dim=-1) if a.priv_ext else p, mission_env).float())
+
+    def critic_state():
+        """refresh the critic-only state of the current step; returns what priv_b stores"""
+        env.privileged()
+        if not a.priv_ext:
+            return env.priv
+        env.privileged_ext()
+        return torch.cat([env.priv, env.privx], dim=-1)
 
     # per-decision network work, recorded once and replayed (fast.py): it reads the env's buffers, h and dp, all fixed tensors
     out_act = torch.zeros(N, NB, dtype=torch.long, device=dev)
@@ -282,12 +327,12 @@ def main(argv=None):
             core, hn = net.step(env.obs, h * (1.0 - dp).unsqueeze(-1))
             h.copy_(hn.float())
             acts, logp = net.act(core, env.mask)
-            out_act.copy_(acts); out_logp.copy_(logp); out_val.copy_(critic_value(env.obs, env.priv))
+            out_act.copy_(acts); out_logp.copy_(logp); out_val.copy_(critic_value(env.obs, env.priv, env.privx if a.priv_ext else None))
         net.balance = None
 
     def boot_work():
         with torch.no_grad(), no_cache_autocast():
-            boot_val.copy_(critic_value(env.fobs, env.fpriv))
+            boot_val.copy_(critic_value(env.fobs, env.fpriv, env.fprivx if a.priv_ext else None))
 
     policy = Recorded(policy_work, state=[h], enabled=a.graphs)
     boot = Recorded(boot_work, enabled=a.graphs)
@@ -336,6 +381,20 @@ def main(argv=None):
     any_imit = bool(imit.any())
     reinforce = (~imit).float()                                      # 1 where the policy gradient applies
     burn = torch.ones(T, 1, device=dev); burn[:min(a.burn_in, T - 1)] = 0.0
+    change_b = torch.ones(T, N, device=dev)                          # --change-weight: teacher-loss weight per decision
+    switch_heads = torch.tensor([A_TGT, A_WPN, A_REF], device=dev)
+    drop = torch.zeros(N, dtype=torch.bool, device=dev)              # --prev-dropout: episodes flown without those inputs
+    droppable = torch.zeros(N, dtype=torch.bool, device=dev)
+    drop_lo, drop_hi = PREV_INPUTS[a.prev_dropout_inputs]
+    if a.prev_dropout > 0:
+        if not mix or a.prev_dropout_blocks == "all":
+            droppable[:] = True
+        else:
+            for name in a.prev_dropout_blocks.split(","):
+                block = [b for b in env.blocks if b[0] == name]
+                if not block:
+                    raise SystemExit(f"--prev-dropout-blocks: no block {name} in --mix")
+                droppable[block[0][2]:block[0][3]] = True
     st = {k: torch.zeros((), device=dev) for k in ("vl", "pg", "ent", "kl", "clipfrac", "bc", "aux", "sysid")}
     sysid_idx = torch.tensor(SYSID_IDX, device=dev)
     rl_on = False                                                   # --imitate-rl-from has switched the imitation blocks to RL
@@ -349,8 +408,8 @@ def main(argv=None):
             Hs, E = net.unroll(o, h0_b[mb], dprev_b[:, mb])
             flat = Hs.reshape(T * B, H)
             mk = mask_b[:, mb].reshape(T * B, MASK_DIM)
-            v = critic(o, priv_b[:, mb].float(), mission_env[mb].expand(T, B)).float().reshape(-1)
-            vl = (w * (v - symlog(ret_b[:, mb].reshape(-1))).square()).sum() / wsum
+            each = critic.loss(o, priv_b[:, mb].float(), mission_env[mb].expand(T, B), symlog(ret_b[:, mb])).reshape(-1)
+            vl = (w * each).sum() / wsum
             loss = 0.5 * vl
             st["vl"].copy_(vl.detach())
             if not value_only:
@@ -370,8 +429,10 @@ def main(argv=None):
                         st["clipfrac"].copy_((wp * ((ratio - 1).abs() > a.clip)).sum() / psum)
                 if use_teacher:
                     tlp, _, _ = net.evaluate((flat, E), mk, teach_b[:, mb].reshape(T * B, NB))
-                    bc = -(w * tlp).sum() / wsum
-                    loss = loss - (w * teach_env[mb].expand(T, B).reshape(-1) * tlp).sum() / wsum
+                    wt = w * change_b[:, mb].reshape(-1)                               # all ones unless --change-weight
+                    tsum = wt.sum()
+                    bc = -(wt * tlp).sum() / tsum
+                    loss = loss - (wt * teach_env[mb].expand(T, B).reshape(-1) * tlp).sum() / tsum
                     st["bc"].copy_(bc.detach())
                 aux = net.aux_head(flat).float()
                 al = (w.unsqueeze(-1) * (aux - aux_b[:, mb].reshape(T * B, AUX_DIM).float()).square()).sum() / (wsum * AUX_DIM)
@@ -487,10 +548,13 @@ def main(argv=None):
         net.eval(); torch.cuda.synchronize(); t_r = time.time()
         with torch.no_grad():
             for t in range(T):
-                obs_b[t].copy_(env.obs); mask_b[t].copy_(env.mask); dprev_b[t] = dp
                 if need_teacher:
-                    teach_b[t].copy_(env.teacher_actions())
-                priv_b[t].copy_(env.privileged()); aux_b[t].copy_(env.auxiliary())
+                    teach_b[t].copy_(env.teacher_actions())          # before any dropout: the script sees every input
+                if a.prev_dropout > 0:                               # drawn per episode; the student's view only
+                    drop.copy_(torch.where(dp > 0, (torch.rand(N, device=dev) < a.prev_dropout) & droppable, drop))
+                    env.obs[:, drop_lo:drop_hi].mul_((~drop).unsqueeze(-1))
+                obs_b[t].copy_(env.obs); mask_b[t].copy_(env.mask); dprev_b[t] = dp
+                priv_b[t].copy_(critic_state()); aux_b[t].copy_(env.auxiliary())
                 policy()
                 val_b[t] = out_val; act_b[t] = out_act; logp_b[t] = out_logp
                 if bc_phase or (any_imit and not rl_on):  # DAgger: the teacher flies except for a share of whole student episodes
@@ -512,7 +576,12 @@ def main(argv=None):
                     tval_b[t] = boot_val
                 dp.copy_(((env.term | env.trunc) > 0).float()); done_b[t] = dp
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                last_val = critic_value(env.obs, env.privileged())
+                o_last = env.obs
+                if a.prev_dropout > 0:                               # a copy: the script reads env.obs at the next step
+                    o_last = env.obs.clone()
+                    o_last[:, drop_lo:drop_hi].mul_((~(drop & (dp <= 0))).unsqueeze(-1))
+                critic_state()
+                last_val = critic_value(o_last, env.priv, env.privx if a.priv_ext else None)
         torch.cuda.synchronize(); t_roll = time.time() - t_r
 
         # ---- GAE --------------------------------------------------------------------------------------------------------
@@ -529,6 +598,11 @@ def main(argv=None):
             ok_next = ok_mc[t + 1] if t + 1 < T else torch.zeros(N, dtype=torch.bool, device=dev)
             mc[t] = rew_b[t] + torch.where(cont, gamma * g_next, torch.zeros_like(g_next))
             ok_mc[t] = (term_b[t] > 0) | (cont & ok_next)
+        if a.change_weight != 1.0 and need_teacher:                  # the script's switches within an episode
+            heads_t = teach_b.index_select(-1, switch_heads)
+            switched = torch.zeros(T, N, dtype=torch.bool, device=dev)
+            switched[1:] = (heads_t[1:] != heads_t[:-1]).any(-1) & (dprev_b[1:] <= 0)
+            change_b.copy_(torch.where(switched, a.change_weight, 1.0))
         ret = adv + val_b
         if value_only:
             ret = torch.where(ok_mc, mc, ret)                      # Monte-Carlo targets on complete segments (initialisation only)

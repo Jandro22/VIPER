@@ -107,8 +107,8 @@ def heads(arch, om, commit):
         check(f"{arch} commit={commit}: sampled frequencies", err, 0.016)
 
 
-def recorded(arch, om):
-    net = make(arch, om).eval()
+def recorded(arch, om, **kw):
+    net = make(arch, om, **kw).eval()
     obs, mask, h0, _ = inputs(net, 1, 1024, 1.0)
     x, m = obs[0].clone(), mask.clone()
     h = h0.clone(); greedy = torch.zeros(1024, NB, dtype=torch.long, device="cuda"); sample = torch.zeros_like(greedy)
@@ -130,8 +130,8 @@ def recorded(arch, om):
         if k:
             same = max(same, (sample == before).float().mean().item())
         before = sample.clone()
-    check(f"{arch}: recorded step = plain step", diff, 1e-3)
-    check(f"{arch}: recorded sampling stays random (share of repeats)", same, 0.9)
+    check(f"{arch} {kw or ''}: recorded step = plain step", diff, 1e-3)
+    check(f"{arch} {kw or ''}: recorded sampling stays random (share of repeats)", same, 0.9)
 
 
 if __name__ == "__main__":
@@ -143,10 +143,12 @@ if __name__ == "__main__":
         sequence("legacy", "v2", occ)
     for occ in (0.3, 1.0, 8.0):
         sequence("brain", "v2", occ)
-    for kw in (dict(width=0.5), dict(width=2.0), dict(self_attn=True)):
+    for kw in (dict(width=0.5), dict(width=2.0), dict(self_attn=True), dict(ln_gru=True), dict(film=True, ext=True),
+               dict(hidden_size=192, blocks=1, self_attn=True, ext=True, film=True, ln_gru=True)):
         sequence("brain", "v2", 2.0, **kw)
     for arch, om in (("legacy", "legacy"), ("brain", "v2")):
         heads(arch, om, False); heads(arch, om, True)
         recorded(arch, om)
+    recorded("brain", "v2", self_attn=True, ext=True, film=True, ln_gru=True)
     print(f"{'FAIL: ' + ', '.join(fails) if fails else 'POLICY FAST PATHS: PASS'}")
     sys.exit(1 if fails else 0)

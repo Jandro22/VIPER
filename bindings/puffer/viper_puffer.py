@@ -22,6 +22,7 @@ OBS_DIM, OWN_DIM, ENT_DIM = vb.OBS_DIM, vb.OWN_DIM, vb.ENT_DIM
 BASE_OBS_DIM, EXT_DIM, EXT_VERSION = vb.BASE_OBS_DIM, vb.EXT_DIM, vb.EXT_VERSION     # the extension follows the entity slots
 LEGACY_BASE_DIM, LEGACY_OBS_DIM = vb.LEGACY_BASE_DIM, vb.LEGACY_OBS_DIM
 MASK_DIM, PRIV_DIM, AUX_DIM, N_METRICS = vb.MASK_DIM, vb.PRIV_DIM, vb.AUX_DIM, vb.METRICS
+PRIVX_DIM = vb.PRIVX_DIM                                          # optional privileged extension (critic only)
 ACT_BINS = list(vb.ACT_BINS)
 N_BRANCH = vb.ACT_BRANCHES
 SCHEMA_HASH = vb.SCHEMA_HASH
@@ -157,6 +158,18 @@ class ViperVecEnv:
         tracking the same jet can take over guidance, 8 a longer-reach interceptor (about 70 s of flight, launches to
         40 km; the pilots' site-range cues follow it)"""
         vb.set_sam_doctrine(self._h, int(d), float(coast_s))
+
+    def set_cas_start(self, offaxis_deg=0.0, inside_frac=0.0, eye_lo=0.0):
+        """ground-attack training starts, from the next reset (all zero: the original episodes): a start heading up to
+        offaxis_deg off the run-in, this share of jets starting inside the release distance, and each episode's visual
+        range for ground units drawn from eye_lo..1 times normal"""
+        vb.set_cas_start(self._h, float(offaxis_deg), float(inside_frac), float(eye_lo))
+
+    def privileged_ext(self):
+        """the privileged extension [total_agents, PRIVX_DIM] (critic only)"""
+        out = np.zeros((self.total_agents, PRIVX_DIM), dtype=np.float32)
+        vb.privileged_ext(self._h, out)
+        return out
 
     # optional sensor physics (core/include/viper_rf.h, docs/PHYSICS_SOURCES.md)
     RF_DIFFRACTION, RF_RADAR, RF_JAMMING, RF_CLOUD, RF_ALL = 1, 2, 4, 8, 15

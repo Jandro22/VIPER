@@ -10,6 +10,12 @@ These rules apply to every coding agent working here. They exist so that wall-cl
 - Run the fast local checks, push, and move on or report. Look at CI status only on a later turn, and only if asked.
 - Make local commits as needed, then push once at the end of a milestone. Back-to-back pushes cancel each other's CI runs.
 
+### ARC (Slurm) jobs
+
+- Submit and move on: never block on a Slurm job, whether it is training, a sweep or `build_test`. Report the job IDs and
+  run folders, and read their results only on a later turn.
+- A quick one-off look (queued, running or failed at start) is fine; polling or sleeping until a job ends is not.
+
 ### Local compute on the laptop
 
 - No single test, sweep, diagnostic or training smoke run may exceed 90 seconds of wall-clock time without the user's

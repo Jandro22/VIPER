@@ -110,7 +110,8 @@ void viper_sensors_update(ViperEnv* e) {
                 if (kind == EK_MISSILE && e->missiles[c - ENT_MISSILE0].team == j->team) seen = 0;
                 break;
             case EK_HOSTILE_GND: case EK_FRIENDLY_GND:
-                seen = (r < EYE_RANGE * optic * viper_rf_optic_factor(e, j->rb.pos, p) &&
+                seen = (r < EYE_RANGE * optic * (e->cas_eye > 0.0f && j->team == 0 ? e->cas_eye : 1.0f) *
+                            viper_rf_optic_factor(e, j->rb.pos, p) &&
                         viper_los_clear_k(&e->world, j->rb.pos, p, VIPER_K_OPTIC));
                 break;
             default: break;

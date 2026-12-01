@@ -22,6 +22,7 @@ struct ViperNN {
           *gih, *ghh, *gbih, *gbhh, *pw, *nullw, *nulle, *hw, *hb;
     /* residual pre-norm MLP blocks on the GRU output (VNN4): z += W2 silu(W1 LayerNorm(z)), inner width 2H */
     float *lng[VNN_MAX_BLOCKS], *lnb[VNN_MAX_BLOCKS], *b1w[VNN_MAX_BLOCKS], *b1b[VNN_MAX_BLOCKS], *b2w[VNN_MAX_BLOCKS], *b2b[VNN_MAX_BLOCKS];
+    float *fw, *fb, *gg, *gb;       /* mission conditioning [2H x MODE_N], [2H]; GRU normalisation gains and shifts [6H] */
 };
 
 static long layout(ViperNN* nn, float* base) {
@@ -39,13 +40,15 @@ static long layout(ViperNN* nn, float* base) {
     for (uint32_t k = 0; k < nn->s.blocks; k++) {             /* after the heads: a VNN3 layout is a prefix of this one */
         TAKE(lng[k], H); TAKE(lnb[k], H); TAKE(b1w[k], 2 * H * H); TAKE(b1b[k], 2 * H); TAKE(b2w[k], H * 2 * H); TAKE(b2b[k], H);
     }
+    if (nn->s.film) { TAKE(fw, 2 * H * MODE_N); TAKE(fb, 2 * H); }
+    if (nn->s.ln_gru) { TAKE(gg, 6 * H); TAKE(gb, 6 * H); }
 #undef TAKE
     return at;
 }
 
 static int shape_ok(ViperNNShape s) {
     return s.d_in > 0 && s.d_in <= VNN_MAX_D && s.d >= 4 && s.d <= VNN_MAX_D && s.d % 4 == 0 && s.o > 0 && s.o <= VNN_MAX_O && s.h > 0 && s.h <= VNN_MAX_H
-           && s.blocks <= VNN_MAX_BLOCKS && (s.ext == 0 || s.ext == V2_EXT_DIM);
+           && s.blocks <= VNN_MAX_BLOCKS && (s.ext == 0 || s.ext == V2_EXT_DIM) && (!s.film || s.ext);
 }
 
 static ViperNN* alloc_nn(ViperNNShape s) {
@@ -102,6 +105,10 @@ static ViperNN* parse_brain(const unsigned char* p, size_t size, const char* wha
     if (version == VNN_VERSION5 && !shapes_ok(hdr, what)) return 0;
     ViperNNShape s; s.d_in = hdr[2]; s.d = hdr[3]; s.o = hdr[4]; s.h = hdr[5]; s.self_attn = hdr[6] & 1u; s.blocks = v4 ? hdr[9] : 0;
     s.ext = version == VNN_VERSION5 ? hdr[12] : 0;
+    s.film = (hdr[6] & VNN_FLAG_FILM) != 0; s.ln_gru = (hdr[6] & VNN_FLAG_LNGRU) != 0;
+    if ((hdr[6] & ~31u) || ((s.film || s.ln_gru) && version != VNN_VERSION5)) {
+        fprintf(stderr, "viper_nn: %s sets flags %u this version does not define\n", what, hdr[6]); return 0;
+    }
     uint32_t half = v4 ? hdr[10] : 0;
     if (half > 1) { fprintf(stderr, "viper_nn: %s has an unknown weight precision %u\n", what, half); return 0; }
     ViperNN* nn = alloc_nn(s);
@@ -149,6 +156,8 @@ long viper_nn_macs(const ViperNN* nn) {
     m += o * (V2_OWN_DIM + (long)nn->s.ext) + o * o + d * (o + H) + 2 * N * d * d + d * d + N * d;
     m += 3 * H * (o + d + H) + d * H + N * d + H + VNN_HEAD_BINS * (H + d) + VNN_HEAD_BINS * VNN_PREFIX / 2;
     m += (long)nn->s.blocks * 4 * H * H;
+    if (nn->s.film) m += 2 * H * MODE_N + H;
+    if (nn->s.ln_gru) m += 6 * 4 * H;
     return m;
 }
 
@@ -175,6 +184,15 @@ static void matvec(const float* W, const float* b, const float* x, float* y, int
 }
 static void silu(float* x, int n) { for (int i = 0; i < n; i++) x[i] = x[i] / (1.0f + expf(-x[i])); }
 static float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+/* layer normalisation of one H-wide part with its gain and shift (eps as torch's LayerNorm) */
+static void layer_norm(float* x, const float* g, const float* b, int n) {
+    float mean = 0.0f, var = 0.0f;
+    for (int i = 0; i < n; i++) mean += x[i];
+    mean /= (float)n;
+    for (int i = 0; i < n; i++) { float d = x[i] - mean; var += d * d; }
+    const float inv = 1.0f / sqrtf(var / (float)n + 1e-5f);
+    for (int i = 0; i < n; i++) x[i] = (x[i] - mean) * inv * g[i] + b[i];
+}
 static void softmax_masked(float* s, const int* valid, int n) {
     float mx = -1e30f;
     for (int i = 0; i < n; i++) if (valid[i] && s[i] > mx) mx = s[i];
@@ -249,6 +267,11 @@ static void step_core(const ViperNN* nn, const float* obs, const unsigned char* 
     float gi[3 * VNN_MAX_H], gh[3 * VNN_MAX_H], hn[VNN_MAX_H];
     matvec(nn->gih, nn->gbih, x, gi, 3 * H, o + d);
     matvec(nn->ghh, nn->gbhh, h, gh, 3 * H, H);
+    if (nn->s.ln_gru)                                /* parts in order: input r, z, n, then memory r, z, n */
+        for (int p = 0; p < 3; p++) {
+            layer_norm(gi + p * H, nn->gg + p * H, nn->gb + p * H, H);
+            layer_norm(gh + p * H, nn->gg + (3 + p) * H, nn->gb + (3 + p) * H, H);
+        }
     for (int k = 0; k < H; k++) {
         float r = sigm(gi[k] + gh[k]), z = sigm(gi[H + k] + gh[H + k]);
         float n = tanhf(gi[2 * H + k] + r * gh[2 * H + k]);
@@ -274,9 +297,16 @@ static void step_core(const ViperNN* nn, const float* obs, const unsigned char* 
     /* residual blocks: the heads read z; the recurrent state stays hn */
     float zbuf[VNN_MAX_H];
     const float* zv = hn;
+    if (nn->s.film) {                                /* z = h (1 + g(mission)) + b(mission) */
+        float gbv[2 * VNN_MAX_H];
+        matvec(nn->fw, nn->fb, obs + V2_OBS_DIM + X_MISSION, gbv, 2 * H, MODE_N);
+        for (int i = 0; i < H; i++) zbuf[i] = hn[i] * (1.0f + gbv[i]) + gbv[H + i];
+        if (layers) memcpy(layers->conditioned, zbuf, sizeof(float) * (size_t)H);
+        zv = zbuf;
+    }
     if (nn->s.blocks) {
         float y[VNN_MAX_H], t[2 * VNN_MAX_H], r[VNN_MAX_H];
-        memcpy(zbuf, hn, sizeof(float) * (size_t)H);
+        if (!nn->s.film) memcpy(zbuf, hn, sizeof(float) * (size_t)H);
         for (uint32_t k = 0; k < nn->s.blocks; k++) {
             float mean = 0.0f, var = 0.0f;
             for (int i = 0; i < H; i++) mean += zbuf[i];

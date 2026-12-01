@@ -2,7 +2,8 @@
 schema hash, then the weights in the library's order.  A brain with none of the amendment 6 options is written as VNN3,
 byte for byte as before; residual blocks, a hidden size other than 128 x width, or --fp16 give a VNN4 file (float16 halves the
 size; the runtime widens it to float32 at load).  A brain that reads the observation extension, or --v5, gives VNN5: VNN4 plus
-a declaration of every input and output shape, which the runtime checks against its own.
+a declaration of every input and output shape, which the runtime checks against its own.  Mission conditioning (flag bit
+8) and the layer-normalised GRU (bit 16) are VNN5 only; their weights follow the blocks.
 usage: python train/export_c99.py ckpt.pt out.bin [--fp16] [--v5]"""
 import os
 import struct
@@ -27,8 +28,13 @@ def export(net, path, fp16=False, v5=False):
     t += [net.gru.weight_ih, net.gru.weight_hh, net.gru.bias_ih, net.gru.bias_hh, net.wp.weight, net.null_w, net.null_e, net.head_w, net.head_b]
     for blk in net.trunk_blocks:
         t += [blk.ln.weight, blk.ln.bias] + L(blk.w1) + L(blk.w2)
-    flags = int(net.self_attn) | (2 if net.radar_head else 0) | (4 if net.commit_head else 0)
-    v5 = bool(v5) or net.ext
+    if net.film is not None:
+        t += L(net.film)
+    if net.ln_gru:
+        t += [net.ln_gain, net.ln_bias]
+    flags = (int(net.self_attn) | (2 if net.radar_head else 0) | (4 if net.commit_head else 0) | (8 if net.film is not None else 0)
+             | (16 if net.ln_gru else 0))
+    v5 = bool(v5) or net.ext or net.ln_gru                    # the newer flag bits are only defined in VNN5
     v4 = bool(fp16) or net.blocks > 0 or net.hidden != int(128 * net.width)
     head = [SCHEMA_HASH, net.d_in, net.d, net.o, net.hidden, flags, OWN_DIM, ENT_DIM]
     with open(path, "wb") as f:

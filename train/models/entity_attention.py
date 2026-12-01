@@ -12,6 +12,10 @@ Amendment 6 options of the brain (all default off, so every earlier checkpoint l
   hidden_size   GRU width independent of `width` (C99 runtime up to 512)
   blocks        residual pre-norm MLP blocks between the GRU and the heads: z = h + W2 silu(W1 LayerNorm(h)), inner 2H; the
                 recurrent state stays h, so the hand-written recurrence (brain_recur.py) is untouched
+  film          mission conditioning (needs ext): z = h (1 + g(m)) + b(m), g and b linear in the mission one-hot, starting
+                at zero (identity), applied to the GRU output before the blocks and the heads
+  ln_gru        layer-normalised GRU: each of the six H-wide gate pre-activations (input and memory part of reset, update
+                and candidate) is normalised with its own gain and bias
   sysid         training-only head predicting the hidden domain-randomisation values (wind, mass, air density, DR scale)
                 from the GRU state - online system identification; never exported
 
@@ -25,8 +29,8 @@ import torch.nn.functional as F
 
 from iface import (ACT_BINS, NB, N_LOGITS, N_TGT, N_WPN, N_REF, HEAD_BINS, N_PREFIX, MASK_DIM, VM_WPN, VM_REF, VM_SPEED, VM_CM,
                    N_SLOTS, OWN_DIM, ENT_DIM, OBS_DIM, BASE_OBS_DIM, EXT_DIM, E_VALID, E_TYPE, N_TYPES, LEGACY_BASE_DIM, LEGACY_OBS_DIM,
-                   PRIV_DIM, AUX_DIM, A_TGT, A_WPN, A_REF, A_SPEED, A_CM, A_RADAR, A_COMMIT)
-from models.brain_recur import BrainUnroll
+                   PRIV_DIM, AUX_DIM, A_TGT, A_WPN, A_REF, A_SPEED, A_CM, A_RADAR, A_COMMIT, N_MISSIONS)
+from models.brain_recur import BrainUnroll, layer_norm_parts
 
 # gru_sequence() hands cuDNN the GRUCell's separate weight tensors on purpose (checkpoints keep the cell's names); the
 # per-call copy is small.  The warning also reaches stderr, which a redirecting PowerShell script treats as a failure.
@@ -219,10 +223,12 @@ class SoftMoE(nn.Module):
 # ------------------------------------------------------------------ policy
 class ViperPolicy(nn.Module):
     def __init__(self, arch="brain", obs_mode="v2", width=1.0, self_attn=False, hidden=128, d=64, ctx=128, trunk=256,
-                 hidden_size=None, blocks=0, sysid=False, ext=False):
+                 hidden_size=None, blocks=0, sysid=False, ext=False, film=False, ln_gru=False):
         super().__init__()
         assert arch in ("brain", "legacy") and obs_mode in ("v2", "legacy")
         assert not (ext and arch != "brain"), "only the typed-entity brain reads the observation extension"
+        assert not ((film or ln_gru) and arch != "brain"), "mission conditioning and the normalised GRU are brain options"
+        assert not (film and not ext), "mission conditioning reads the mission from the observation extension (ext)"
         self.ext = bool(ext)                                       # brain: also read the extension block with the ownship block
         assert not (arch == "brain" and obs_mode == "legacy"), "the typed-entity brain reads the v2 observation"
         self.arch, self.obs_mode, self.width, self.self_attn = arch, obs_mode, float(width), bool(self_attn)
@@ -269,6 +275,13 @@ class ViperPolicy(nn.Module):
             self.own_dim = OWN_DIM if obs_mode == "v2" else LEG_HEAD
         self.obs_dim = OBS_DIM if obs_mode == "v2" else LEGACY_OBS_DIM
         self.aux_head = nn.Linear(self.hidden, AUX_DIM)
+        self.film = None
+        if film:
+            self.film = nn.Linear(N_MISSIONS, 2 * self.hidden)
+            nn.init.zeros_(self.film.weight); nn.init.zeros_(self.film.bias)
+        self.ln_gru = bool(ln_gru)
+        if self.ln_gru:
+            self.ln_gain = nn.Parameter(torch.ones(6 * self.hidden)); self.ln_bias = nn.Parameter(torch.zeros(6 * self.hidden))
         self.blocks = int(blocks) if arch == "brain" else 0
         self.trunk_blocks = nn.ModuleList(ResidualBlock(self.hidden) for _ in range(self.blocks))
         self.sysid = bool(sysid)
@@ -289,10 +302,21 @@ class ViperPolicy(nn.Module):
             c["sysid"] = True
         if self.ext:
             c["ext"] = True
+        if self.film is not None:
+            c["film"] = True
+        if self.ln_gru:
+            c["ln_gru"] = True
         return c
 
-    def trunk(self, h):
-        """the residual blocks between the recurrent state and the heads (identity when there are none)."""
+    def mission_of(self, obs):
+        """the mission one-hot of an observation with the extension (None without mission conditioning)."""
+        return None if self.film is None else obs[..., BASE_OBS_DIM:BASE_OBS_DIM + N_MISSIONS]
+
+    def trunk(self, h, mission=None):
+        """between the recurrent state and the heads: mission conditioning, then the residual blocks (identity without them)."""
+        if self.film is not None:
+            g, b = F.linear(mission.to(h.dtype), self.film.weight.to(h.dtype), self.film.bias.to(h.dtype)).chunk(2, dim=-1)
+            h = h * (1.0 + g) + b
         for blk in self.trunk_blocks:
             h = blk(h)
         return h
@@ -372,12 +396,22 @@ class ViperPolicy(nn.Module):
             c = c.clone(); c[:, self.knockout_head] = 0
         c = self.wo(c.flatten(-2)) * valid.any(-1, keepdim=True).to(o.dtype)
         self.last_context = c.detach()                                                          # for the C99 layer comparison
-        return self.gru(torch.cat([o, c], dim=-1), h)
+        if not self.ln_gru:
+            return self.gru(torch.cat([o, c], dim=-1), h)
+        with torch.autocast(h.device.type, enabled=False):                                      # float32, like brain_recur
+            H = self.hidden
+            x, h = torch.cat([o, c], dim=-1).float(), h.float()
+            gi = layer_norm_parts(F.linear(x, self.gru.weight_ih, self.gru.bias_ih), self.ln_gain[:3 * H], self.ln_bias[:3 * H])[0]
+            gh = layer_norm_parts(F.linear(h, self.gru.weight_hh, self.gru.bias_hh), self.ln_gain[3 * H:], self.ln_bias[3 * H:])[0]
+            (ir, iz, i_n), (hr, hz, hn) = gi.chunk(3, dim=-1), gh.chunk(3, dim=-1)
+            r, z = torch.sigmoid(ir + hr), torch.sigmoid(iz + hz)
+            n = torch.tanh(i_n + r * hn)
+            return torch.lerp(n, h, z)
 
     def step(self, obs, h):
         f = self.encode(obs)
         h2 = self.recur(f, h)
-        return (self.trunk(h2), f.get("E")), h2
+        return (self.trunk(h2, self.mission_of(obs)), f.get("E")), h2
 
     def unroll(self, obs, h0, done_prev):
         """obs [T,B,obs_dim], h0 [B,H], done_prev [T,B] (1 = hidden reset before step t) -> (H [T,B,H], E [T*B,16,d] or None)."""
@@ -387,9 +421,11 @@ class ViperPolicy(nn.Module):
             return gru_sequence(self.gru, f["z"].reshape(T, B, -1), h0, done_prev), None
         if self.arch == "brain" and self.fused_gru and getattr(self, "knockout_head", None) is None:
             seq = lambda v: v.reshape(T, B, *v.shape[1:])
+            norm = (self.ln_gain, self.ln_bias) if self.ln_gru else ()
             H = BrainUnroll.apply(seq(f["o"]), seq(f["K"]), seq(f["V"]), seq(f["valid"]), h0, done_prev, self.wq.weight, self.wq.bias,
-                                  self.wo.weight, self.wo.bias, self.gru.weight_ih, self.gru.weight_hh, self.gru.bias_ih, self.gru.bias_hh)
-            return self.trunk(H), f["E"]
+                                  self.wo.weight, self.wo.bias, self.gru.weight_ih, self.gru.weight_hh, self.gru.bias_ih, self.gru.bias_hh,
+                                  *norm)
+            return self.trunk(H, self.mission_of(obs)), f["E"]
         per_t = {k: v.reshape(T, B, *v.shape[1:]) for k, v in f.items()}
         h = h0
         out = []
@@ -397,7 +433,7 @@ class ViperPolicy(nn.Module):
             h = h * (1.0 - done_prev[t]).unsqueeze(-1).to(h.dtype)
             h = self.recur({k: v[t] for k, v in per_t.items()}, h)
             out.append(h)
-        return self.trunk(torch.stack(out)), f.get("E")
+        return self.trunk(torch.stack(out), self.mission_of(obs)), f.get("E")
 
     # ---- heads ----
     def _tgt_logits(self, h, E):
@@ -496,26 +532,65 @@ def table_kl(ref, cur):
 
 class Critic(nn.Module):
     """Asymmetric critic (training only): ownship observation + privileged truth state -> symlog(value).
-    heads > 1: one value per mission; forward() then takes each row's mission index."""
+    heads > 1: one value per mission; forward() then takes each row's mission index.
+    bins > 0: HL-Gauss distributional value - each head is a categorical distribution over `bins` equal cells of symlog value
+    in [-vmax, vmax], trained by cross-entropy against a Gaussian 0.75 cells wide around the target; forward() is its mean.
+    priv_extra: that many more privileged inputs (the privileged extension, concatenated to `priv` by the caller)."""
 
-    def __init__(self, own_dim, width=256, heads=1):
+    def __init__(self, own_dim, width=256, heads=1, bins=0, vmax=4.0, priv_extra=0):
         super().__init__()
-        self.own_dim, self.heads = own_dim, int(heads)
-        self.net = nn.Sequential(nn.Linear(own_dim + PRIV_DIM, width), nn.SiLU(), nn.Linear(width, width), nn.SiLU(), nn.Linear(width, self.heads))
+        self.own_dim, self.heads, self.bins, self.vmax, self.priv_extra = own_dim, int(heads), int(bins), float(vmax), int(priv_extra)
+        self.net = nn.Sequential(nn.Linear(own_dim + PRIV_DIM + self.priv_extra, width), nn.SiLU(), nn.Linear(width, width), nn.SiLU(),
+                                 nn.Linear(width, self.heads * max(1, self.bins)))
         nn.init.zeros_(self.net[-1].weight); nn.init.zeros_(self.net[-1].bias)
+        if self.bins:
+            edges = torch.linspace(-self.vmax, self.vmax, self.bins + 1)
+            self.register_buffer("edges", edges, persistent=False)
+            self.register_buffer("centres", 0.5 * (edges[:-1] + edges[1:]), persistent=False)
+
+    def _head(self, obs, priv, mission):
+        """the chosen head's raw output: [...] (scalar critic) or [..., bins]."""
+        v = self.net(torch.cat([obs[..., :self.own_dim], priv], dim=-1))
+        if not self.bins:
+            if self.heads == 1:
+                return v.squeeze(-1)
+            return torch.gather(v, -1, mission.unsqueeze(-1).long()).squeeze(-1)
+        v = v.unflatten(-1, (self.heads, self.bins))
+        if self.heads == 1:
+            return v.squeeze(-2)
+        return torch.gather(v, -2, mission[..., None, None].long().expand(*mission.shape, 1, self.bins)).squeeze(-2)
 
     def forward(self, obs, priv, mission=None):
-        v = self.net(torch.cat([obs[..., :self.own_dim], priv], dim=-1))
-        if self.heads == 1:
-            return v.squeeze(-1)
-        return torch.gather(v, -1, mission.unsqueeze(-1).long()).squeeze(-1)
+        v = self._head(obs, priv, mission)
+        return (torch.softmax(v.float(), dim=-1) * self.centres).sum(-1) if self.bins else v
+
+    def hl_gauss(self, target):
+        """the target distribution over the cells for symlog values `target` [...] -> [..., bins]."""
+        sigma = 0.75 * 2.0 * self.vmax / self.bins
+        t = target.float().clamp(-self.vmax, self.vmax).unsqueeze(-1)
+        cdf = torch.erf((self.edges - t) / (math.sqrt(2.0) * sigma))
+        return (cdf[..., 1:] - cdf[..., :-1]) / (cdf[..., -1:] - cdf[..., :1])
+
+    def loss(self, obs, priv, mission, target):
+        """per-element value loss against symlog targets: squared error, or cross-entropy with the HL-Gauss target."""
+        v = self._head(obs, priv, mission)
+        if not self.bins:
+            return (v.float() - target).square()
+        return -(self.hl_gauss(target) * F.log_softmax(v.float(), dim=-1)).sum(-1)
 
     def load_from(self, state):
-        """a checkpoint's critic, widened if it had fewer value heads (each new head starts as a copy of head 0)."""
+        """a checkpoint's critic: extra privileged inputs start with zero weights; a different number of value heads copies
+        head 0; a different kind of output (scalar against distribution, or another cell count) starts afresh."""
+        state = dict(state)
+        w0 = state["net.0.weight"]
+        if w0.shape[1] < self.net[0].in_features:
+            state["net.0.weight"] = torch.cat([w0, w0.new_zeros(w0.shape[0], self.net[0].in_features - w0.shape[1])], dim=1)
         w, b = state["net.4.weight"], state["net.4.bias"]
-        if w.shape[0] != self.heads:
-            state = dict(state)
-            state["net.4.weight"] = w[:1].repeat(self.heads, 1); state["net.4.bias"] = b[:1].repeat(self.heads)
+        if w.shape[0] != self.net[-1].out_features:
+            if not self.bins and w.shape[0] < 32:                       # scalar heads: widen from head 0
+                state["net.4.weight"] = w[:1].repeat(self.heads, 1); state["net.4.bias"] = b[:1].repeat(self.heads)
+            else:
+                state["net.4.weight"] = self.net[-1].weight.detach().clone(); state["net.4.bias"] = self.net[-1].bias.detach().clone()
         self.load_state_dict(state)
 
 

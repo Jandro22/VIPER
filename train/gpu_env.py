@@ -12,7 +12,7 @@ import torch
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "train"))
-from iface import (OBS_DIM, LEGACY_OBS_DIM, MASK_DIM, NB, PRIV_DIM, AUX_DIM, N_METRICS, SCENARIOS, SCHEMA_HASH)  # noqa: E402
+from iface import (OBS_DIM, LEGACY_OBS_DIM, MASK_DIM, NB, PRIV_DIM, PRIVX_DIM, AUX_DIM, N_METRICS, SCENARIOS, SCHEMA_HASH)  # noqa: E402
 
 DBG_DIM = 40
 _dll = None
@@ -37,7 +37,8 @@ def _lib():
             "viper_cuda_terrain_query": [I, F, F, F, I, P, P, P],
             "viper_cuda_env_load_vmap": [ctypes.c_char_p], "viper_cuda_env_set_vmap": [P, I, I, I, I, P],
             "viper_cuda_env_set_separation": [P, I, F, F, P], "viper_cuda_env_set_sam_doctrine": [P, I, I, F, P],
-            "viper_cuda_env_set_rf": [P, I, U, ctypes.POINTER(F), P],
+            "viper_cuda_env_set_rf": [P, I, U, ctypes.POINTER(F), P], "viper_cuda_env_set_cas_start": [P, I, F, F, F, P],
+            "viper_cuda_env_bind_privx": [P, I, P, P], "viper_cuda_env_privx": [P, I, P, P],
         }
         for name, args in sig.items():
             getattr(d, name).argtypes = args
@@ -238,6 +239,21 @@ class GpuVecEnv:
         p = (ctypes.c_float * 9)(notch_ms, clutter_db, jam_blue_w, jam_red_w, sidelobe_db, cloud_base_m, cloud_top_m, cloud_beta,
                                  eccm_db)
         self._chk(_lib().viper_cuda_env_set_rf(self._ptr(), self.n, int(flags), p, self.stream))
+
+    def set_cas_start(self, offaxis_deg=0.0, inside_frac=0.0, eye_lo=0.0):
+        """ground-attack training starts, as in ViperVecEnv.set_cas_start; from each env's next episode"""
+        self._chk(_lib().viper_cuda_env_set_cas_start(self._ptr(), self.n, float(offaxis_deg), float(inside_frac), float(eye_lo),
+                                                      self.stream))
+
+    def enable_privx(self):
+        """allocate the privileged extension and have every env write it for its terminal states (truncation bootstrap)"""
+        self.privx = torch.zeros(self.n, PRIVX_DIM, device="cuda")
+        self.fprivx = torch.zeros(self.n, PRIVX_DIM, device="cuda")
+        self._chk(_lib().viper_cuda_env_bind_privx(self._ptr(), self.n, self.fprivx.data_ptr(), self.stream))
+
+    def privileged_ext(self):
+        self._chk(_lib().viper_cuda_env_privx(self._ptr(), self.n, self.privx.data_ptr(), self.stream))
+        return self.privx
 
     def set_separation(self, min_m=0.0, max_m=0.0):
         """BVR / WVR start separation, m, from the next episode of each env (max 0 = the scenario's own range)"""

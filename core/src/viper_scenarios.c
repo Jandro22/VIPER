@@ -274,6 +274,18 @@ static void gen_sead(ViperEnv* e) {
     e->max_ticks = 3000;
 }
 
+/* training starts for ground attack (ViperEnv.cas): already inside the ballistic release distance, or pointed away from
+ * the run-in.  alt is the height above the ground at the start.  No random draw unless an option is on. */
+static void cas_start(ViperEnv* e, Vec3 c, float alt, float spd, float* x, float* y, float* hdg) {
+    if (e->cas.inside_frac > 0.0f && viper_rndf(e, 0.0f, 1.0f) < e->cas.inside_frac) {
+        const float reach = spd * sqrtf(2.0f * fmaxf(alt, 200.0f) / VIPER_G0);          /* drag neglected, as the tactician does */
+        const float d = viper_rndf(e, 0.2f, 1.0f) * reach;
+        const float dx = *x - c.x, dy = *y - c.y, r = fmaxf(sqrtf(dx * dx + dy * dy), 1.0f);
+        *x = c.x + dx / r * d; *y = c.y + dy / r * d;
+    }
+    if (e->cas.offaxis_deg > 0.0f) *hdg += viper_rndf(e, -1.0f, 1.0f) * e->cas.offaxis_deg * 0.017453293f;
+}
+
 static void gen_cas(ViperEnv* e) {
     int n = e->n_agents;
     e->n_jets = (uint8_t)n;
@@ -311,6 +323,7 @@ static void gen_cas(ViperEnv* e) {
         float alt = 3000.0f + e->dr_eff * (viper_rndf(e, 600.0f, 7000.0f) - 3000.0f), spd = 220.0f + e->dr_eff * (viper_rndf(e, 170.0f, 300.0f) - 220.0f);
         if (e->dr_eff > 0.0f && viper_rndf(e, 0.0f, 1.0f) < 0.4f) { alt = viper_rndf(e, 400.0f, 1800.0f); spd = viper_rndf(e, 200.0f, 300.0f); }   /* mountain-valley CAS ingress */
         float hdg = atan2f(c.y - y, c.x - x) + e->dr_eff * viper_rndf(e, -0.03f, 0.03f);      /* run-in pointed at the target (a CAS pass is flown from an IP, not from a random heading) */
+        cas_start(e, c, alt, spd, &x, &y, &hdg);
         spawn_air(e, i, x, y, alt, hdg, spd, 0, 0, 2, 0, 4);
         randomize_combat_aircraft(e, &e->jets[i], 0, SCEN_CAS);
         agent_intent(e, i, MODE_CAS, c, alt + ground_msl(e, x, y), spd, 1);
@@ -391,7 +404,9 @@ static void gen_cas_legacy(ViperEnv* e) {
         e->ground[g].type = GU_FRIENDLY_TROOPS; e->ground[g].alive = 1;
     }
     for (int i = 0; i < n; i++) {
-        spawn_air(e, i, c.x - ingress - 600.0f * (float)i, c.y + ((float)i - 0.5f * (float)(n - 1)) * 300.0f, 3000.0f, 0.0f, 220.0f, 0, 0, 2, 0, 4);
+        float x = c.x - ingress - 600.0f * (float)i, y = c.y + ((float)i - 0.5f * (float)(n - 1)) * 300.0f, hdg = 0.0f;
+        cas_start(e, c, 3000.0f, 220.0f, &x, &y, &hdg);
+        spawn_air(e, i, x, y, 3000.0f, hdg, 220.0f, 0, 0, 2, 0, 4);
         agent_intent(e, i, MODE_CAS, v3(c.x, c.y, 0), 3000.0f, 220.0f, 1);
     }
     e->max_ticks = 3000;
@@ -452,5 +467,6 @@ void viper_scenario_generate(ViperEnv* e) {
     case SCEN_CAS: if (!new_geom) gen_cas_legacy(e); else gen_cas(e); break;
     default: gen_traffic_ops(e); break;
     }
+    e->cas_eye = s == SCEN_CAS && e->cas.eye_lo > 0.0f ? viper_rndf(e, fminf(e->cas.eye_lo, 1.0f), 1.0f) : 0.0f;
     for (int i = 0; i < e->n_jets; i++) e->jets[i].alive = 1;
 }

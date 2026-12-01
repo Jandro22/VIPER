@@ -13,7 +13,8 @@ import torch
 
 KIND, VERSION = "viper-resume", 1
 # options that fix the shape or meaning of the saved state: a resumed run must repeat them
-FIXED = ("arch", "obs_mode", "width", "self_attn", "hidden_size", "blocks", "ext", "mission_values", "commit_head", "envs",
+FIXED = ("arch", "obs_mode", "width", "self_attn", "hidden_size", "blocks", "ext", "film", "ln_gru", "value_bins", "value_vmax",
+         "priv_ext", "mission_values", "commit_head", "envs",
          "scenario", "level", "mix", "mixed_frac", "hz", "frame", "seed", "league", "opponent", "plr", "dr_per_mission", "imitate")
 # options that may differ between sessions without a note
 SESSION = ("resume", "config", "out", "log_jsonl", "session_iters", "save_every_minutes", "init")

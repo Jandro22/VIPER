@@ -72,7 +72,29 @@ The C99 runtime reads the new format (VNN4: residual blocks, a GRU up to 512 wid
 
 The simulator now writes 15 extra inputs after the original 1,627: the mission, and for ground attack the bomb release geometry (fine along-track and cross-track error, time to release, whether the release point is past, and height against the 3,600 m floor). The original inputs, the actions and the shipped pilot are unchanged. A pilot trained with `--ext 1` reads the extra inputs and is exported as VNN5, whose header declares every input and output shape; the runtime refuses a file whose shapes differ from its own. `--init` with `--ext 1` widens an earlier pilot with zero weights, so it starts out choosing exactly the same actions. No pilot has been trained on these inputs yet.
 
-`tests/test_nn_c99.py` checks every format against PyTorch, stage by stage: entity tokens, ownship encoding, attention result, memory, each residual block and the outputs.
+`tests/test_nn_c99.py` checks every format against PyTorch, stage by stage: entity tokens, ownship encoding, attention result, memory, mission conditioning, each residual block and the outputs.
+
+### Training options under test
+
+All off by default. Each is a separate option of `train/train_gpu_ppo.py`, so it can be tried on its own.
+
+| Option | What it does |
+|---|---|
+| `--cas-offaxis 120`, `--cas-inside 0.3` | Ground-attack training starts: heading up to 120° off the run-in; 30% of starts already inside the release distance |
+| `--cas-eye-lo 0.5` | Draws each ground-attack episode's visual range from 0.5 to 1 times normal. Ground targets are briefed, so this changes how a target is reported, not whether it is known |
+| `--prev-dropout 0.5` | In half the episodes the pilot sees its previous steering choices as zeros (the scripted teacher still sees them) |
+| `--change-weight 3` | Triples the imitation weight where the teacher changes target, weapon or steering reference |
+| `--self-attn 1` | Self-attention over the entity tokens |
+| `--film 1` | Mission conditioning: the mission one-hot scales and shifts the memory output (needs `--ext 1`) |
+| `--ln-gru 1` | Layer-normalised GRU |
+| `--value-bins 101` | HL-Gauss distributional critic (training only) |
+| `--priv-ext 1` | The critic also reads 80 further hidden values: site timers and multipliers, randomisation, switches (training only) |
+
+The selection evaluation always flies the standard starts. The scripted pilot wins 91 to 95% of 128 ground-attack episodes on the new starts (93% on the standard ones).
+
+**Brain budget** (p99 0.125 ms per decision), measured pinned to one performance core of the development laptop, whose clock speed varies between runs. For the v3 shape reading the extension, median decision times are 0.053 ms; mission conditioning and the normalised GRU add 1 to 3%; self-attention adds about 40% (0.074 ms), with a p99 of 0.125 to 0.136 ms in two runs, so it is at the budget rather than clearly inside it.
+
+`scripts/arc/ablations.sh` queues the registered ground-attack ablations (amendment 8): ten arms, three seeds each.
 
 ### Uncertainty sweeps
 

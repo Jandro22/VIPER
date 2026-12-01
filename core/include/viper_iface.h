@@ -148,6 +148,12 @@ enum {
 /* observation buffers are always allocated at the full size; legacy mode uses the first VL_OBS_DIM floats */
 #define VIPER_OBS_DIM (V2_OBS_DIM + V2_EXT_DIM)
 
+/* optional extension of the privileged state (viper_env_privx), read only by critics that ask for it: ground-site
+ * hidden figures and timers, own-jet randomisation, uncertainty multipliers and the optional physics switches.  It has no
+ * part in the schema hash and no brain file reads it. */
+#define VIPER_PRIVX_DIM 80
+#define VIPER_PRIVX_SAM 8     /* values per ground site, sites first */
+
 /* ---- privileged (critic-only, truth) state and auxiliary belief targets ---- */
 #define VP_OWN 12
 #define VP_RED 4

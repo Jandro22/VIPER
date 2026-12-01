@@ -44,11 +44,15 @@ int main(int argc, char** argv) {
         memcpy(sixteen + V2_OWN_DIM + k * V2_ENT_DIM, sixteen + V2_OWN_DIM, sizeof(float) * V2_ENT_DIM);   /* worst case: all 16 slots valid */
     printf("[gate i: brain micro-benchmark, single thread; worst case 16 valid entities (this scene has %d)]  budget p99 <= %.3f ms\n", nent, BUDGET_P99_MS);
     float* lat = (float*)malloc(sizeof(float) * (size_t)calls);
-    static const ViperNNShape SHAPES[8] = { { 24, 64, 128, 128, 0, 0 }, { 24, 64, 128, 128, 1, 0 }, { 12, 32, 64, 64, 0, 0 }, { 48, 128, 256, 256, 0, 0 },
-                                            { 24, 64, 128, 192, 0, 1 }, { 24, 64, 128, 192, 1, 1 }, { 24, 64, 128, 256, 0, 1 }, { 24, 64, 128, 256, 1, 2 } };
-    static const char* NM[8] = { "target (width 1)", "target + self-attention", "width 0.5", "width 2",
-                                 "H192 + 1 block", "H192 + 1 block + self-att", "H256 + 1 block", "H256 + 2 blocks + self-att" };
-    for (int v = 0; v < 8; v++) {
+    static const ViperNNShape SHAPES[14] = { { 24, 64, 128, 128, 0, 0 }, { 24, 64, 128, 128, 1, 0 }, { 12, 32, 64, 64, 0, 0 }, { 48, 128, 256, 256, 0, 0 },
+                                            { 24, 64, 128, 192, 0, 1 }, { 24, 64, 128, 192, 1, 1 }, { 24, 64, 128, 256, 0, 1 }, { 24, 64, 128, 256, 1, 2 },
+                                            /* the ablation arms: the v3 shape reading the extension, one option at a time, then all */
+                                            { 24, 64, 128, 192, 0, 1, 15 }, { 24, 64, 128, 192, 1, 1, 15 }, { 24, 64, 128, 192, 0, 1, 15, 1, 0 },
+                                            { 24, 64, 128, 192, 0, 1, 15, 0, 1 }, { 24, 64, 128, 192, 1, 1, 15, 1, 1 }, { 24, 64, 128, 128, 0, 0, 15 } };
+    static const char* NM[14] = { "target (width 1)", "target + self-attention", "width 0.5", "width 2",
+                                 "H192 + 1 block", "H192 + 1 block + self-att", "H256 + 1 block", "H256 + 2 blocks + self-att",
+                                 "v3 + ext", "v3 + ext + self-att", "v3 + ext + FiLM", "v3 + ext + LN-GRU", "v3 + ext + all three", "target + ext" };
+    for (int v = 0; v < 14; v++) {
         ViperNN* nn = viper_nn_random(SHAPES[v], 7u);
         float h[VNN_MAX_H]; memset(h, 0, sizeof(h)); int32_t act[VIPER_ACT_BRANCHES];
         int n = v == 0 ? calls : calls / 10; long sink = 0;
@@ -58,7 +62,7 @@ int main(int argc, char** argv) {
         double tot = (now_s() - t0) / n * 1000.0;
         qsort(lat, (size_t)n, sizeof(float), cmpf);
         printf("  %-24s params %7ld  MACs %7ld  calls %7d  mean %.4f ms  p50 %.4f ms  p99 %.4f ms  (%.1f GMAC/s) %s  [%ld]\n", NM[v], viper_nn_params(nn), viper_nn_macs(nn), n, tot,
-               lat[n / 2], lat[(int)(n * 0.99)], viper_nn_macs(nn) / (lat[n / 2] * 1e6), v == 0 ? (lat[(int)(n * 0.99)] <= BUDGET_P99_MS ? "PASS" : "FAIL") : "", sink & 1);
+               lat[n / 2], lat[(int)(n * 0.99)], viper_nn_macs(nn) / (lat[n / 2] * 1e6), (lat[(int)(n * 0.99)] <= BUDGET_P99_MS ? "within" : "OVER"), sink & 1);
         if (v == 0) over = lat[(int)(n * 0.99)] > BUDGET_P99_MS;
         viper_nn_free(nn);
     }

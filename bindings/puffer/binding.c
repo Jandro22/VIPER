@@ -700,6 +700,30 @@ static PyObject* py_set_rf(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+/* set_cas_start(handle, offaxis_deg, inside_frac, eye_lo): ground-attack training starts (ViperCasStart), from the next reset */
+static PyObject* py_set_cas_start(PyObject* self, PyObject* args) {
+    PyObject* cap; ViperCasStart c; if (!PyArg_ParseTuple(args, "Offf", &cap, &c.offaxis_deg, &c.inside_frac, &c.eye_lo)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    for (int i = 0; i < v->n_envs; i++) v->envs[i].cas = c;
+    Py_RETURN_NONE;
+}
+
+/* privileged_ext(handle, out float32[n_envs * n_agents, VIPER_PRIVX_DIM]) */
+static PyObject* py_privileged_ext(PyObject* self, PyObject* args) {
+    PyObject *cap, *out; if (!PyArg_ParseTuple(args, "OO", &cap, &out)) return 0;
+    Vec* v = get_vec(cap); if (!v) return 0;
+    Py_buffer b;
+    if (PyObject_GetBuffer(out, &b, PyBUF_WRITABLE | PyBUF_C_CONTIGUOUS) < 0) return 0;
+    if ((size_t)b.len != (size_t)v->n_envs * v->n_agents * VIPER_PRIVX_DIM * sizeof(float)) {
+        PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "bad privileged extension buffer size"); return 0;
+    }
+    for (int i = 0; i < v->n_envs; i++)
+        for (int a = 0; a < v->n_agents; a++)
+            viper_env_privx(&v->envs[i], a, (float*)b.buf + ((size_t)i * v->n_agents + a) * VIPER_PRIVX_DIM);
+    PyBuffer_Release(&b);
+    Py_RETURN_NONE;
+}
+
 static PyObject* py_scenario_of(PyObject* self, PyObject* args) {
     PyObject* cap; if (!PyArg_ParseTuple(args, "O", &cap)) return 0;
     Vec* v = get_vec(cap); if (!v) return 0;
@@ -744,6 +768,8 @@ static PyMethodDef methods[] = {
     { "set_vmap", py_set_vmap, METH_VARARGS, "set_vmap(handle, on)" },
     { "set_terrain_los", py_set_terrain_los, METH_VARARGS, "set_terrain_los(handle, on)" },
     { "set_separation", py_set_separation, METH_VARARGS, "set_separation(handle, min_m, max_m)" },
+    { "set_cas_start", py_set_cas_start, METH_VARARGS, "set_cas_start(handle, offaxis_deg, inside_frac, eye_lo)" },
+    { "privileged_ext", py_privileged_ext, METH_VARARGS, "privileged_ext(handle, out)" },
     { "set_sam_doctrine", py_set_sam_doctrine, METH_VARARGS, "set_sam_doctrine(handle, bits, coast_s=0)" },
     { "set_rf", py_set_rf, METH_VARARGS, "set_rf(handle, flags, notch, clutter, jam_blue, jam_red, sidelobe, base, top, beta, eccm)" },
     { "close", py_close, METH_VARARGS, "close(handle) - stop worker threads" },
@@ -760,12 +786,18 @@ PyMODINIT_FUNC PyInit_viper_binding(void) {
     PyModule_AddIntConstant(m, "EXT_DIM", V2_EXT_DIM);
     PyModule_AddIntConstant(m, "EXT_VERSION", VIPER_EXT_VERSION);
     PyModule_AddIntConstant(m, "OWN_DIM", V2_OWN_DIM);
+    PyModule_AddIntConstant(m, "O_PREV_REF", O_PREV_REF);       /* the previous-choice inputs (training dropout) */
+    PyModule_AddIntConstant(m, "O_PREV_SPD", O_PREV_SPD);
+    PyModule_AddIntConstant(m, "O_PREV_WPN", O_PREV_WPN);
+    PyModule_AddIntConstant(m, "O_PREV_TGT", O_PREV_TGT);
+    PyModule_AddIntConstant(m, "O_PMASK_SPD", O_PMASK_SPD);
     PyModule_AddIntConstant(m, "ENT_DIM", V2_ENT_DIM);
     PyModule_AddIntConstant(m, "LEGACY_BASE_DIM", VL_BASE_DIM);
     PyModule_AddIntConstant(m, "LEGACY_OBS_DIM", VL_OBS_DIM);
     PyModule_AddIntConstant(m, "MASK_DIM", VIPER_MASK_DIM);
     PyModule_AddIntConstant(m, "PRIV_DIM", VIPER_PRIV_DIM);
     PyModule_AddIntConstant(m, "AUX_DIM", VIPER_AUX_DIM);
+    PyModule_AddIntConstant(m, "PRIVX_DIM", VIPER_PRIVX_DIM);
     PyModule_AddIntConstant(m, "METRICS", VIPER_METRICS);
     PyModule_AddIntConstant(m, "ACT_BRANCHES", VIPER_ACT_BRANCHES);
     PyModule_AddIntConstant(m, "E_TYPE", E_TYPE);

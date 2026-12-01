@@ -37,10 +37,15 @@ CHECKS = [
     ("extension version", yml("iface_ext_version"), {"header": define("VIPER_EXT_VERSION"), "library": lib.EXT_VERSION, "iface.py": iface.EXT_VERSION}),
     ("extension dim", yml("iface_ext_dim"), {"library": lib.EXT_DIM, "iface.py": iface.EXT_DIM}),
     ("total observation dim", yml("iface_obs_dim") + yml("iface_ext_dim"), {"library": lib.OBS_DIM, "iface.py": iface.OBS_DIM}),
+    # not pre-registered (training only): the Python mirror against the library
+    ("privileged extension dim", lib.vb.PRIVX_DIM, {"iface.py": iface.PRIVX_DIM}),
+    ("previous steering inputs", (lib.vb.O_PREV_REF, lib.vb.O_PREV_SPD), {"iface.py": iface.PREV_INPUTS["steer"]}),
+    ("previous weapon inputs", (lib.vb.O_PREV_WPN, lib.vb.O_PREV_TGT), {"iface.py": iface.PREV_INPUTS["weapon"]}),
+    ("all previous-choice inputs", (lib.vb.O_PREV_REF, lib.vb.O_PMASK_SPD), {"iface.py": iface.PREV_INPUTS["all"]}),
 ]
 for name, pinned, others in CHECKS:
     bad = {k: v for k, v in others.items() if v != pinned}
     FAILS += bool(bad)
-    print(f"  [{'FAIL' if bad else 'ok  '}] {name:28s} prereg {pinned}  " + "  ".join(f"{k} {v}" for k, v in others.items()))
+    print(f"  [{'FAIL' if bad else 'ok  '}] {name:28s} pinned {pinned}  " + "  ".join(f"{k} {v}" for k, v in others.items()))
 print("INTERFACE PIN:", "FAIL" if FAILS else "PASS")
 sys.exit(1 if FAILS else 0)

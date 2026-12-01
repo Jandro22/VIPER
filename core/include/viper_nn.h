@@ -1,6 +1,6 @@
 /* viper_nn.h - dependency-free C99 forward pass of the exported tactical brain (design doc section 7):
- * type-specific entity projections -> shared MLP + type embedding -> [self-attention] -> ownship cross-attention -> GRU ->
- * [residual pre-norm MLP blocks] -> pointer target head and autoregressive masked heads.  One policy, one .bin; the file
+ * type-specific entity projections -> shared MLP + type embedding -> [self-attention] -> ownship cross-attention -> GRU
+ * [layer-normalised] -> [mission conditioning] -> [residual pre-norm MLP blocks] -> pointer target head and autoregressive masked heads.  One policy, one .bin; the file
  * carries the interface schema hash and loading fails loudly on a mismatch.
  * Files: VNN3 (float32, no residual blocks; every brain trained before amendment 6), VNN4 (adds the number of residual
  * blocks and the stored precision, float32 or float16; half weights are widened to float32 at load) and VNN5 (VNN4 plus a
@@ -30,8 +30,12 @@ extern "C" {
 #define VNN_API
 #endif
 typedef struct ViperNN ViperNN;
-/* blocks: residual MLP blocks after the GRU.  ext: extension inputs read with the ownship block (0 or V2_EXT_DIM) */
-typedef struct { uint32_t d_in, d, o, h, self_attn, blocks, ext; } ViperNNShape;
+/* blocks: residual MLP blocks after the GRU.  ext: extension inputs read with the ownship block (0 or V2_EXT_DIM).
+ * film: the mission one-hot of the extension scales and shifts the GRU output (needs ext).  ln_gru: each gate
+ * pre-activation of the GRU is layer-normalised.  Both are declared by flag bits that only VNN5 files may set. */
+typedef struct { uint32_t d_in, d, o, h, self_attn, blocks, ext, film, ln_gru; } ViperNNShape;
+#define VNN_FLAG_FILM  8u
+#define VNN_FLAG_LNGRU 16u
 /* the output of each stage of one decision, for layer-by-layer comparison with the training network */
 typedef struct {
     float tokens[VIPER_N_SLOTS][VNN_MAX_D];   /* entity tokens after the type embedding (and self-attention); empty slots 0 */
@@ -39,6 +43,7 @@ typedef struct {
     float context[VNN_MAX_D];                 /* cross-attention result */
     float hidden[VNN_MAX_H];                  /* new GRU state */
     float block[VNN_MAX_BLOCKS][VNN_MAX_H];   /* after each residual block */
+    float conditioned[VNN_MAX_H];             /* after mission conditioning (zero without it) */
 } ViperNNLayers;
 typedef struct {
     int encoder_count, hidden_count;

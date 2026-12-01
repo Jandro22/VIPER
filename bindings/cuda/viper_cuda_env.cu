@@ -100,6 +100,29 @@ __global__ void k_vmap(ViperEnv* envs, int n, int on, int los, int reset) {
 VEXPORT int viper_cuda_env_set_vmap(void* envs, int n, int on, int los, int reset, void* stream) {
     k_vmap<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, on, los, reset); return (int)cudaGetLastError();
 }
+__global__ void k_cas_start(ViperEnv* envs, int n, ViperCasStart c) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) envs[i].cas = c;
+}
+VEXPORT int viper_cuda_env_set_cas_start(void* envs, int n, float offaxis, float inside, float eye_lo, void* stream) {
+    ViperCasStart c; c.offaxis_deg = offaxis; c.inside_frac = inside; c.eye_lo = eye_lo;
+    k_cas_start<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, c); return (int)cudaGetLastError();
+}
+// the privileged extension: where each env writes it at an episode end (0 = not wanted), and the current state's
+__global__ void k_bind_privx(ViperEnv* envs, int n, float* fprivx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) envs[i].final_privx = fprivx ? fprivx + (size_t)i * VIPER_PRIVX_DIM : 0;
+}
+VEXPORT int viper_cuda_env_bind_privx(void* envs, int n, void* fprivx, void* stream) {
+    k_bind_privx<<<(n + 127) / 128, 128, 0, (cudaStream_t)stream>>>((ViperEnv*)envs, n, (float*)fprivx); return (int)cudaGetLastError();
+}
+__global__ void k_privx(const ViperEnv* envs, int n, float* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) viper_env_privx(&envs[i], 0, out + (size_t)i * VIPER_PRIVX_DIM);
+}
+VEXPORT int viper_cuda_env_privx(void* envs, int n, void* out, void* stream) {
+    k_privx<<<(n + 63) / 64, 64, 0, (cudaStream_t)stream>>>((const ViperEnv*)envs, n, (float*)out); return (int)cudaGetLastError();
+}
 __global__ void k_sam_doctrine(ViperEnv* envs, int n, int d, float coast) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { envs[i].sam_doctrine = (uint8_t)d; envs[i].sam_coast_s = coast; }
@@ -176,6 +199,7 @@ VEXPORT void viper_cuda_env_bind_host(void* host_envs, int n, float* obs, unsign
         e->final_observations = fobs + (size_t)i * VIPER_OBS_DIM;
         e->final_masks = fmask + (size_t)i * VIPER_MASK_DIM;
         e->final_privileged = fpriv + (size_t)i * VIPER_PRIV_DIM;
+        e->final_privx = 0;                 // a copied device state may point at device memory
         viper_env_write_obs(e);
     }
 }

@@ -6,7 +6,8 @@
   2. Free-running report: the plain C core (Python extension) started from the same seeds; observations within 3e-2 and masks
      identical over the first 15 decisions, and the first divergence step beyond that (closed-loop flight dynamics amplify
      round-off).
-  3. The same two checks over the Isle of Man (BVR, SEAD, CAS): real terrain, land placement and exact line of sight on the GPU.
+  3. The same two checks over the Isle of Man (BVR, SEAD, CAS): real terrain, land placement and exact line of sight on the GPU,
+     with the optional ground-defence bits, sensor physics and ground-attack starts (those compare the privileged extension too).
 usage: python tests/test_cuda_env_equivalence.py [n_envs=64] [steps=100]"""
 import os
 import sys
@@ -32,7 +33,7 @@ fails = 0
 dll = _lib()
 
 
-def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0):
+def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0, starts=False):
     gpu = GpuVecEnv(N, scn, level, seed=seed)
     cpu = ViperVecEnv(N, 1, SCENARIOS[scn], level, seed=seed, num_threads=8)
     if doctrine:
@@ -43,6 +44,13 @@ def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0):
         gpu.set_rf(rf, jam_blue_w=200.0, jam_red_w=200.0, cloud_base_m=2500.0, cloud_top_m=4500.0)
         cpu.set_rf(rf, jam_blue_w=200.0, jam_red_w=200.0, cloud_base_m=2500.0, cloud_top_m=4500.0)
         torch.cuda.synchronize()
+    if starts:                      # the ground-attack training starts, and the critic's privileged extension compared too
+        gpu.set_cas_start(120.0, 0.5, 0.5)
+        cpu.set_cas_start(120.0, 0.5, 0.5)
+        gpu.enable_privx()
+        gpu.set_dr_scale(1.0, reset=True)
+        cpu.set_dr_scale(1.0, reset=True)
+        torch.cuda.synchronize()
     if island:                      # both restart every env over the Isle of Man, the same way (viper_env_reset)
         gpu.use_island(True)
         cpu.use_island(True)
@@ -51,6 +59,7 @@ def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0):
     sz = dll.viper_cuda_env_sizeof()
     host = aligned_envs(N, sz)
     dll.viper_cuda_env_init_host(host.ctypes.data, N, seed, SCENARIOS[scn], level)
+    worst_x = 0.0
     hb = dict(obs=np.zeros((N, OBS_DIM), np.float32), mask=np.zeros((N, MASK_DIM), np.uint8), act=np.zeros((N, NB), np.int32),
               rew=np.zeros(N, np.float32), term=np.zeros(N, np.uint8), trunc=np.zeros(N, np.uint8),
               fobs=np.zeros((N, OBS_DIM), np.float32), fmask=np.zeros((N, MASK_DIM), np.uint8), fpriv=np.zeros((N, PRIV_DIM), np.float32))
@@ -91,6 +100,8 @@ def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0):
             comp = ds[same]
             worst_s = max(worst_s, float(np.quantile(comp.max(1), 1.0)))
             n_cmp[0] += same.sum(); n_cmp[1] += (comp.max(1) > 1.0).sum()
+        if starts and s < CHECK and live.any():
+            worst_x = max(worst_x, float(np.abs(gpu.privileged_ext().cpu().numpy() - cpu.privileged_ext())[live].max()))
         if live.any():
             mo = float(do[live].max())
             if s < CHECK:
@@ -104,7 +115,7 @@ def run(scn, level=2, seed=11, island=False, doctrine=0, rf=0):
                     print(f"    decision {s}: env {i} obs[{k}] gpu {gpu.obs_full[i, k].item():.5f} cpu {cpu.observations[i, k]:.5f}")
         live &= ~ended
     cpu.close()
-    return worst_s, worst_o, worst_r, mask_bad, n_cmp, first_o
+    return worst_s, max(worst_o, worst_x), worst_r, mask_bad, n_cmp, first_o
 
 
 cases = [(s, False, 0, 0) for s in ("traffic", "bvr", "wvr", "sead", "cas")] + [(s, True, 0, 0) for s in ("bvr", "sead", "cas")]
@@ -112,12 +123,13 @@ cases.append(("sead", False, 1, 0))                    # SAM discipline
 cases.append(("sead", False, 7, 0))                    # discipline + coast + handoff
 cases.append(("sead", False, 15, 0))                   # ... with the longer-reach interceptor
 cases += [(s, True, 15, 15) for s in ("bvr", "sead", "cas")] + [("wvr", False, 0, 15)]     # optional sensor physics
-for scn, island, doctrine, rf in cases:
-    ws, wo, wr, mb, nc, fo = run(scn, island=island, doctrine=doctrine, rf=rf)
+cases = [c + (False,) for c in cases] + [("cas", False, 0, 0, True), ("cas", True, 0, 0, True)]  # ground-attack training starts
+for scn, island, doctrine, rf, starts in cases:
+    ws, wo, wr, mb, nc, fo = run(scn, island=island, doctrine=doctrine, rf=rf, starts=starts)
     frac = nc[1] / max(1, nc[0])
     ok = frac <= 1e-3 and wo <= 3e-2 and mb == 0
     fails += 0 if ok else 1
-    scn = scn + ("+isle" if island else "") + (f"+doc{doctrine}" if doctrine else "") + ("+rf" if rf else "")
+    scn = scn + ("+isle" if island else "") + (f"+doc{doctrine}" if doctrine else "") + ("+rf" if rf else "") + ("+starts" if starts else "")
     print(f"[{'PASS' if ok else 'FAIL'}] {scn:16s} same-state:{nc[0] - nc[1]}/{nc[0]} env-decisions within tolerance (outliers {frac:.2e}, limit 1e-3; worst {ws:.2f} x tol) | "
           f"free-running vs C core, first {CHECK}: obs diff {wo:.2e} (tol 3e-2), reward diff {wr:.2e}, mask bytes differing {mb}; first obs divergence at decision {fo} of {STEPS}")
 print("CPU/CUDA EQUIVALENCE:", "PASS" if not fails else f"FAIL ({fails})")

@@ -1,0 +1,48 @@
+# Ground-attack ablation base (amendment 8 of train/prereg.yaml; exploratory, no gate): the v3 recipe's brain and ground-attack
+# schedule on ground attack alone, 2e8 decisions, reading the observation extension.  Each arm adds options on the command line
+# (scripts/arc/ablations.sh lists them); one run per training seed (--seed 0..2).
+name: ablate_cas
+seed: 0
+envs: 4096
+horizon: 64
+burn_in: 8
+minutes: 150
+total_steps: 200000000
+epochs: 2
+minibatches: 8
+lr: 0.00025
+tau_h: 40.0
+tau_lambda: 5.0
+plr: 0
+eval_every: 20
+eval_envs: 512
+scenario: cas           # label only: the block below is what is flown
+mix: cas:1.0
+eval_scenarios: cas     # the standard starts at full randomisation, whatever the training starts are
+arch: brain
+obs_mode: v2
+hz: 5
+league: 0
+bc_iters: 60
+bc_beta_end: 0.3
+critic_pretrain_iters: 5
+teacher_coef: 0.5
+teacher_decay_iters: 250
+lr_drops: 0.65:0.4,0.85:0.15
+hidden_size: 192
+blocks: 1
+sysid_coef: 0.1
+mission_values: 1
+dr_per_mission: 1
+dr_start: 0.5
+dr_step: 0.1
+dr_thresh: 0.5
+dr_window: 400
+dr_cooldown: 10
+dr_force_by: 0.5
+imitate: cas
+imitate_student: 0.35
+imitate_student_end: 0.8
+imitate_rl_from: 0.6
+imitate_rl_teacher: 0.3
+ext: 1

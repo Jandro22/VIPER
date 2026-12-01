@@ -483,6 +483,33 @@ void viper_env_privileged(const ViperEnv* e, int agent, float* out) {
         }
 }
 
+/* critic-only extension: what the simulator knows and neither the observation nor the privileged state shows.  Layout:
+ * VIPER_PRIVX_SAM values per site (alive, range and kill multipliers, state timers), then own-jet randomisation, the
+ * uncertainty multipliers, the ground-defence and sensor-physics switches and the ground-attack visual range. */
+void viper_env_privx(const ViperEnv* e, int agent, float* out) {
+    memset(out, 0, sizeof(float) * VIPER_PRIVX_DIM);
+    if (agent < 0 || agent >= e->n_jets) return;
+    for (int s = 0; s < VIPER_MAX_SAMS; s++) {
+        const SamState* sm = &e->sams[s];
+        float* q = out + s * VIPER_PRIVX_SAM;
+        if (!sm->alive) continue;
+        q[0] = 1.0f; q[1] = 3.0f * (sm->range_mult - 1.0f); q[2] = 3.0f * (sm->pk_mult - 1.0f); q[3] = fminf(sm->dwell, 4.0f) / 4.0f;
+        q[4] = fminf(fmaxf(sm->cool, 0.0f), 6.0f) / 6.0f; q[5] = clip1(sm->blink_left / 22.0f); q[6] = sm->blink_off / 14.0f;
+        q[7] = clip1(sm->timer / 22.0f);
+    }
+    const JetState* j = &e->jets[agent];
+    float* p = out + VIPER_MAX_SAMS * VIPER_PRIVX_SAM;
+    p[0] = 3.0f * (j->thrust_health - 1.0f); p[1] = 3.0f * (j->weapon_range_mult - 1.0f); p[2] = 3.0f * (j->weapon_pk_mult - 1.0f);
+    p[3] = j->store_asym; p[4] = 4.0f * j->cg_offset_m;
+    p[5] = VIPER_UQ_M(e->uq.blue_jet_pk_mult) - 1.0f; p[6] = VIPER_UQ_M(e->uq.red_jet_pk_mult) - 1.0f; p[7] = VIPER_UQ_M(e->uq.sam_pk_mult) - 1.0f;
+    p[8] = VIPER_UQ_M(e->uq.blue_radar_range_mult) - 1.0f; p[9] = VIPER_UQ_M(e->uq.red_radar_range_mult) - 1.0f;
+    p[10] = VIPER_UQ_M(e->uq.sam_radar_range_mult) - 1.0f; p[11] = VIPER_UQ_M(e->uq.blue_ir_range_mult) - 1.0f;
+    p[12] = VIPER_UQ_M(e->uq.red_ir_range_mult) - 1.0f; p[13] = e->uq.datalink_drop;
+    for (int b = 0; b < 4; b++) { p[14 + b] = (float)((e->sam_doctrine >> b) & 1u); p[18 + b] = (float)((e->rf.flags >> b) & 1u); }
+    p[22] = clip1(e->rf.jam_erp_w[0] / 5000.0f); p[23] = clip1(e->rf.jam_erp_w[1] / 5000.0f);
+    p[24] = e->cas_eye > 0.0f ? e->cas_eye : 1.0f; p[25] = e->sam_coast_s / 12.0f;
+}
+
 void viper_env_auxiliary(const ViperEnv* e, int agent, float* out) {
     memset(out, 0, sizeof(float) * VIPER_AUX_DIM);
     if (agent < 0 || agent >= e->n_jets) return;
@@ -982,6 +1009,8 @@ void viper_env_step(ViperEnv* e) {
             for (int i = 0; i < n; i++) write_agent_buffers(e, i, e->final_observations, e->final_masks);
         if (e->final_privileged)
             for (int i = 0; i < n; i++) viper_env_privileged(e, i, e->final_privileged + (size_t)i * VIPER_PRIV_DIM);
+        if (e->final_privx)
+            for (int i = 0; i < n; i++) viper_env_privx(e, i, e->final_privx + (size_t)i * VIPER_PRIVX_DIM);
         for (int i = 0; i < n; i++)
             if (!e->agent[i].done) { if (truncate) e->truncations[i] = 1; else e->terminals[i] = 1; }
         {

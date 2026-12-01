@@ -338,6 +338,13 @@ typedef struct {
     float eccm_db;                     /* radars' margin against noise jamming, dB off the jammer-to-noise ratio (20) */
 } ViperRF;
 
+/* Ground-attack training starts (all zero: the original episodes, with no random draws). */
+typedef struct {
+    float offaxis_deg;   /* the start heading is up to this far off the original run-in, either side */
+    float inside_frac;   /* share of jets that start closer to the strike point than their ballistic release distance */
+    float eye_lo;        /* > 0: each ground-attack episode draws the visual range for ground units from eye_lo..1 times normal */
+} ViperCasStart;
+
 /* Kill-chain events of one episode: when each step of find -> launch -> outcome happened. */
 enum { KC_DETECT = 1, KC_LAUNCH = 2, KC_HIT = 3, KC_MISS = 4, KC_KILL = 5 };
 #define VIPER_KC_MAX 96
@@ -460,6 +467,9 @@ typedef struct ViperEnv {
     uint8_t  sam_doctrine;                         /* VIPER_SAM_* bits, 0: the original SAM batteries */
     float    sam_coast_s;                          /* VIPER_SAM_COAST: longest coast without a track, s (0 = 8) */
     ViperRF  rf;                                   /* optional sensor physics; all zero = off */
+    ViperCasStart cas;                             /* ground-attack training starts; all zero = off */
+    float    cas_eye;                              /* this episode's drawn visual-range factor (0: not drawn) */
+    float*   final_privx;                          /* optional: the privileged extension of the terminal state */
 } ViperEnv;
 
 /* ground-defence behaviour bits (ViperEnv.sam_doctrine) */

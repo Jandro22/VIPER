@@ -1,9 +1,10 @@
 """test_nn_c99.py - PyTorch brain versus the C99 runtime (viper_nn.dll): same observations, masks and recurrent state give the
 same logits and the same greedy masked actions, stage by stage (entity tokens, ownship encoding, attention context, GRU state,
-each residual block); a corrupted schema hash or shape declaration must fail to load.  Builds the DLL itself.
+mission conditioning, each residual block); a corrupted schema hash, shape declaration or flag must fail to load.  Builds the
+DLL itself.
 usage: python tests/test_nn_c99.py [checkpoint.pt]      (no argument: randomly weighted networks of every shape)
-With a checkpoint: the checkpoint as exported, then widened to read the observation extension with zero weights (VNN5),
-which must choose exactly the actions of the original."""
+With a checkpoint: the checkpoint as exported, then widened to read the observation extension with zero weights (VNN5), then
+also given mission conditioning and self-attention at their zero start: each must choose exactly the actions of the original."""
 import ctypes
 import os
 import re
@@ -50,7 +51,7 @@ C.viper_nn_step_layers.argtypes = [ctypes.c_void_p] * 7
 _H = open(os.path.join(ROOT, "core", "include", "viper_nn.h")).read()
 MAX_D, MAX_O, MAX_H, MAX_BLOCKS = (int(re.search(rf"#define {k} (\d+)", _H).group(1))
                                    for k in ("VNN_MAX_D", "VNN_MAX_O", "VNN_MAX_H", "VNN_MAX_BLOCKS"))
-LAYER_FLOATS = N_SLOTS * MAX_D + MAX_O + MAX_D + MAX_H + MAX_BLOCKS * MAX_H      # ViperNNLayers
+LAYER_FLOATS = N_SLOTS * MAX_D + MAX_O + MAX_D + MAX_H + MAX_BLOCKS * MAX_H + MAX_H      # ViperNNLayers
 LAYER_TOL = 2e-4
 
 # realistic observations from the simulator (every mission, so the extension block is exercised)
@@ -79,8 +80,9 @@ def split_layers(buf, d, o, h, blocks):
     own = buf[at:at + MAX_O][:o]; at += MAX_O
     context = buf[at:at + MAX_D][:d]; at += MAX_D
     hidden = buf[at:at + MAX_H][:h]; at += MAX_H
-    block = buf[at:at + MAX_BLOCKS * MAX_H].reshape(MAX_BLOCKS, MAX_H)[:blocks, :h]
-    return {"tokens": tokens, "own": own, "context": context, "hidden": hidden, "blocks": block}
+    block = buf[at:at + MAX_BLOCKS * MAX_H].reshape(MAX_BLOCKS, MAX_H)[:blocks, :h]; at += MAX_BLOCKS * MAX_H
+    conditioned = buf[at:at + MAX_H][:h]
+    return {"tokens": tokens, "own": own, "context": context, "hidden": hidden, "blocks": block, "conditioned": conditioned}
 
 
 def compare(net, path, label, want_magic, reference=None):
@@ -100,6 +102,10 @@ def compare(net, path, label, want_magic, reference=None):
             core, h = net.step(o, h)
             ref_layers = {"tokens": f["E"], "own": f["o"], "context": net.last_context, "hidden": h}
             z, blocks = h, []
+            if net.film is not None:
+                g, b = net.film(net.mission_of(o)).chunk(2, dim=-1)
+                z = h * (1.0 + g) + b
+                ref_layers["conditioned"] = z
             for blk in net.trunk_blocks:
                 z = blk(z); blocks.append(z)
             a, _ = net.act(core, m, deterministic=True)
@@ -131,7 +137,7 @@ def compare(net, path, label, want_magic, reference=None):
                                    la.ctypes.data, buf.ctypes.data)
             assert (la.tobytes(), ll.tobytes(), lh_.tobytes()) == (act.tobytes(), logits.tobytes(), hi.tobytes()), "layer dump changed inference"
             got = split_layers(buf, net.d, net.o, net.hidden, net.blocks)
-            for name in ("tokens", "own", "context", "hidden"):
+            for name in ("tokens", "own", "context", "hidden") + (("conditioned",) if net.film is not None else ()):
                 want = ref_layers[name][i].float().numpy()
                 layer_err[name] = max(layer_err.get(name, 0.0), float(np.abs(got[name] - want).max()))
             for k in range(net.blocks):
@@ -166,15 +172,24 @@ if CHECKPOINT:
         path = os.path.join(tmp, "wide.bin")
         n = export(wide, path)
         compare(wide, path, f"the same, widened to read the extension, {n:,} weights", "VNN5", reference=original)
+        grown = ViperPolicy.from_config({**wide.config(), "film": True, "self_attn": True}).eval()
+        missing, unexpected = grown.load_state_dict(wide.state_dict(), strict=False)
+        assert not unexpected and all(k.startswith(("film.", "sq.", "sk.", "sv.", "so.")) for k in missing)
+        grown.radar_head, grown.commit_head = wide.radar_head, wide.commit_head
+        n = export(grown, path)
+        compare(grown, path, f"and given mission conditioning and self-attention at zero, {n:,} weights", "VNN5", reference=original)
 else:
-    # (width, self_attn, hidden_size, residual blocks, float16 file, reads the extension, force a v5 header)
-    CASES = ((1.0, False, None, 0, False, False, False), (1.0, True, None, 0, False, False, False),
-             (0.5, False, None, 0, False, False, False), (2.0, False, None, 0, False, False, False),
-             (1.0, False, 384, 2, False, False, False), (1.0, True, 256, 1, True, False, False),
-             (2.0, True, 512, 2, True, False, False), (1.0, False, None, 0, False, True, False),
-             (1.0, True, 192, 1, True, True, False), (1.0, False, 192, 1, False, False, True))
-    for width, sa, hs, blocks, fp16, ext, v5 in CASES:
-        net = ViperPolicy("brain", width=width, self_attn=sa, hidden_size=hs, blocks=blocks, ext=ext).eval()
+    # (width, self_attn, hidden_size, residual blocks, float16 file, reads the extension, force v5, conditioning, norm GRU)
+    CASES = ((1.0, False, None, 0, False, False, False, False, False), (1.0, True, None, 0, False, False, False, False, False),
+             (0.5, False, None, 0, False, False, False, False, False), (2.0, False, None, 0, False, False, False, False, False),
+             (1.0, False, 384, 2, False, False, False, False, False), (1.0, True, 256, 1, True, False, False, False, False),
+             (2.0, True, 512, 2, True, False, False, False, False), (1.0, False, None, 0, False, True, False, False, False),
+             (1.0, True, 192, 1, True, True, False, False, False), (1.0, False, 192, 1, False, False, True, False, False),
+             (1.0, False, 192, 1, False, True, False, True, False), (1.0, False, None, 0, False, True, False, True, False),
+             (1.0, False, 192, 1, False, False, False, False, True), (1.0, True, 192, 1, False, True, False, True, True),
+             (2.0, False, 512, 2, True, True, False, True, True))
+    for width, sa, hs, blocks, fp16, ext, v5, film, ln in CASES:
+        net = ViperPolicy("brain", width=width, self_attn=sa, hidden_size=hs, blocks=blocks, ext=ext, film=film, ln_gru=ln).eval()
         with torch.no_grad():
             for p in net.parameters():
                 p.add_(torch.randn_like(p) * 0.05)
@@ -183,9 +198,9 @@ else:
                 for p in net.parameters():
                     p.copy_(p.half().float())
         n = export(net, path, fp16=fp16, v5=v5)
-        magic = "VNN5" if ext or v5 else ("VNN4" if fp16 or blocks or net.hidden != int(128 * width) else "VNN3")
+        magic = "VNN5" if ext or v5 or ln else ("VNN4" if fp16 or blocks or net.hidden != int(128 * width) else "VNN3")
         compare(net, path, f"width {width} self_attn {sa} hidden {net.hidden} blocks {blocks} {'fp16' if fp16 else 'fp32'} "
-                f"ext {int(ext)}, {n:,} weights", magic)
+                f"ext {int(ext)} film {int(film)} ln {int(ln)}, {n:,} weights", magic)
 
 
 def rejected(data, what):
@@ -203,5 +218,7 @@ export(v5net, path)
 for word, what in ((11, "a different extension version"), (12, "a different extension size"), (18 + 3, "a different action head size")):
     bad = bytearray(open(path, "rb").read()); bad[4 + 4 * word] ^= 0x01
     rejected(bad, what)
+bad = bytearray(open(path, "rb").read()); bad[4 + 4 * 6] ^= 0x20
+rejected(bad, "an undefined flag")
 print("C99 PARITY:", "PASS" if not fails else f"FAIL ({fails})")
 sys.exit(1 if fails else 0)
